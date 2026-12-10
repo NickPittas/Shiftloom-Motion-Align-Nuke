@@ -1,0 +1,40 @@
+# Nuke 17.1 plug-in target (plan R6 sec. 8.1 / T13). Included only when SHIFTLOOM_MA_BUILD_NUKE=ON.
+#
+# The NDK is consumed only from the explicit -DNuke_DIR=<Nuke install>/cmake config directory (no global search).
+# The module links libDDImage from the same install so every host symbol it uses is resolved at link time
+# (--no-undefined on Linux); it is a MODULE with no "lib" prefix, as add_nuke_plugin defines.
+
+find_package(Nuke CONFIG REQUIRED NO_DEFAULT_PATH)
+get_filename_component(SHIFTLOOM_MA_NUKE_ROOT "${Nuke_DIR}" DIRECTORY)
+find_library(SHIFTLOOM_MA_DDIMAGE DDImage PATHS "${SHIFTLOOM_MA_NUKE_ROOT}" NO_DEFAULT_PATH REQUIRED)
+
+add_nuke_plugin(ShiftloomMotionAlignNuke17_1
+  nuke/Plugin.cpp
+  nuke/MotionAlignNuke.cpp)
+target_include_directories(ShiftloomMotionAlignNuke17_1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# Engine TUs come only from the shared PIC static target (compiled once, hidden visibility, OpenCV private). Loading the module
+# runs no fast-policy initialization and sets no OpenCV or host setting; only an explicit initializeFastPolicy() call does.
+target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_ma_engine "${SHIFTLOOM_MA_DDIMAGE}")
+shiftloom_ma_apply_policy(ShiftloomMotionAlignNuke17_1)
+if(UNIX AND NOT APPLE)
+  # Private shared OpenCV bundle beside the module: literal $ORIGIN runpath (module-relative loader recipe) and the three
+  # private libraries copied next to the module under their sonames. Nothing is installed outside the build/package folder.
+  set_target_properties(ShiftloomMotionAlignNuke17_1 PROPERTIES
+    BUILD_WITH_INSTALL_RPATH ON
+    INSTALL_RPATH "$ORIGIN"
+    INSTALL_RPATH_USE_LINK_PATH OFF)
+  target_link_options(ShiftloomMotionAlignNuke17_1 PRIVATE -Wl,--enable-new-dtags)
+  foreach(_cvlib opencv_core opencv_imgproc opencv_video)
+    add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_SONAME_FILE:${_cvlib}>" "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/"
+      VERBATIM)
+  endforeach()
+  unset(_cvlib)
+  target_compile_definitions(ShiftloomMotionAlignNuke17_1 PRIVATE _GLIBCXX_USE_CXX11_ABI=1)
+  target_compile_options(ShiftloomMotionAlignNuke17_1 PRIVATE -Wno-deprecated-declarations)
+  target_link_options(ShiftloomMotionAlignNuke17_1 PRIVATE -Wl,--no-undefined)
+endif()
+if(MSVC)
+  # Nuke SDK headers (fnVC.h) require C++ exception handling; scoped to this target only.
+  target_compile_options(ShiftloomMotionAlignNuke17_1 PRIVATE /EHsc)
+endif()
