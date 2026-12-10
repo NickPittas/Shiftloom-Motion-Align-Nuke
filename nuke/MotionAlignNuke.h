@@ -8,6 +8,7 @@
 #include <DDImage/Op.h>
 #include <DDImage/Row.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -132,6 +133,26 @@ public:
   Witness publicationWitness(int opInput, std::int64_t frame, int view, const FrameMeta& captured, const HostRange& capturedRange,
                              bool savedHaveHash, std::uint64_t savedHash);
 
+  // ---- Match mask: optional third NODE input (graph input 2; split to zero op inputs, so op inputs stay Target 0 / donors 1,2) ----
+  // The mask is reached ONLY through Execute::generateOpGraphForInput(owner, 2, ctx), never through flat generateOp(2) (flat 2 is donor B).
+  static constexpr int kMaskNodeInput = 2;
+  // True when node input 2 is connected (graph lookup only; no evaluation, no pixel read).
+  bool maskConnected() const;
+  struct MaskFrame {
+    bool haveHash = false;
+    std::uint64_t hash = 0;
+    bool hasAlpha = false;
+    std::int64_t width = 0, height = 0;  // the mask Iop's own full format extent
+  };
+  // Graph-only probe (no pixel reads) of the mask at the requested native Target frame/view: validity, meaningful hash, alpha presence,
+  // format. The returned op's own frame is NOT compared (Roto / TimeOffset are evaluated by the host graph); the view must match.
+  MaskFrame probeMask(std::int64_t frame, int view);
+  // Reads Chan_Alpha only (bbox ∩ format, zeros elsewhere, float coverage clamped to [0,1]) of the mask at the requested native Target
+  // frame/view into `rasterScratch` (caller-owned, reused), area-resamples to the 640x360 top-down uint8 `plane` (kProxyWidth*kProxyHeight
+  // bytes, written fully: all zeros when the mask carries no alpha). The mask format may differ from the Target's if the display aspect
+  // (format x pixel aspect) is equal (makeGeometry rule; otherwise HostAcquireError). Throws ma::Cancelled / HostAcquireError.
+  MaskFrame acquireMask(const FrameMeta& targetMeta, std::int64_t frame, int view, std::vector<float>& rasterScratch, std::uint8_t* plane);
+
   void setTimers(HostTimers* t) { timers_ = t; }
 
 private:
@@ -183,18 +204,29 @@ struct ViewRecord {
   // Graph hashes captured by Analyze, one per frame (index = frame - first), for the connected Target and Source at this view.
   // Compared with the live input hashes on every use; records saved without them are refused (run Analyze again).
   std::vector<std::uint64_t> targetHash, sourceHash;
-  FastSolveResult result;  // recipes + policy + shots (parsed/serialized with serializeFastRecipe)
+  // v3 only (empty in v2): MA1E pixel identity of every captured frame (same index as the hashes). Lets a render accept a changed
+  // graph hash only when the live pixels/geometry reproduce the saved identity.
+  std::vector<Digest> targetDigest, sourceDigest;
+  // recipes + policy + shots (parsed/serialized with serializeFastRecipe). `result.timing` is carried only by v4 records (one entry per
+  // Target ordinal; `held` is rebuilt from the recipes on load); it is empty for v2/v3 records and when the timing stage did not run.
+  FastSolveResult result;
 };
 
 struct RecordState {
   std::string id;  // hex SHA-256 of the saved text (keys frame caches)
   AnalysisColor color = AnalysisColor::LinearRec709;
   std::string colorIdentity;
+  Rational fps{0, 1};  // v3: frame rate the identities were captured with (v2: unset); canonicalizes the live identity
   std::map<int, ViewRecord> views;
+  mutable std::atomic<bool> fallbackLogged{false};  // one stderr line per loaded record when the pixel-identity fallback first succeeds
 };
 
+// Human status of a loaded record, per view: counts, and (when the record carries timing data) reliable/direct versus approximate,
+// filled (no evidence), held and unguided native Target-frame ranges. Pure function of the record; safe to call on any thread.
+std::string describeRecord(const RecordState& st);
+
 // Saved text <-> state. The text is base64 of a deterministic record (no raw newlines in the knob value).
-std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, const std::vector<ViewRecord>& views);
+std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, const Rational& fps, const std::vector<ViewRecord>& views);
 // Parses, then checks fastPolicyMatches(saved policy) for every view (needs ensureFastPolicy). nullptr + `why` on any failure.
 // Parsed states are cached by text identity so Op copies share one immutable state.
 std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::string& why);
@@ -220,8 +252,10 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
 // renderer will read. Throws HostAcquireError when a required input is missing or in error (no substitute pixels).
 void requestRenderInputs(const RenderJob& job, int count);
 // Compares the recipe's captured graph hashes with the live inputs (Target, donor A, donor B when used). Throws
-// HostAcquireError naming the changed role/frame, or a missing hash/binding.
-void verifyLiveBindings(const RenderJob& job);
+// HostAcquireError for a missing input/hash/binding or a changed hash of a record without pixel digests (v2). For a v3 record a
+// changed hash whose saved digest exists is not an error: its bit is returned (1 Target, 2 donor A, 4 donor B) and the render
+// must prove the live pixels equal the saved digest before using the recipe. No pixel reads here.
+unsigned verifyLiveBindings(const RenderJob& job);
 // Drops every cached active frame (after a publish or when an analysis starts). Renders in flight keep their own references.
 void releaseRenderCaches();
 

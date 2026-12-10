@@ -45,6 +45,12 @@ const char* analysisColorName(AnalysisColor c);
 void buildAnalysisQ8(const float* pixels, int channels, int width, int height, bool rowsBottomUp, AnalysisColor color,
                      std::uint8_t* q8, bool& nonFinite);
 
+// Match-mask plane for the fast timing stage (Nuke "Match mask"): one single-channel float alpha raster (`rowsBottomUp` as for
+// buildAnalysisQ8) already clamped by the caller to [0,1] is area-resampled (cv::resize INTER_AREA) to the 640x360 top-down grid and
+// quantized once to 8 bit (round(coverage*255)). The mask raster may have any size whose display aspect equals the Target's (the caller
+// checks); coverage is normalized display coverage. `nonFinite` is set when any input sample is non-finite (it contributes 0).
+void buildMaskPlane8(const float* alpha, int width, int height, bool rowsBottomUp, std::uint8_t* out640x360, bool& nonFinite);
+
 // Yf = (0.2126R + 0.7152G + 0.0722B) * 255, written float32 order.
 float lumaYf(float r, float g, float b);
 // clamp to [0,255], saturate_cast<uchar>(cvRound(.)).

@@ -1,14 +1,14 @@
 # Install Shiftloom Motion Align for Nuke 17.1 on Linux
 
-This package is for Linux x86-64. The plug-in was built and verified in Nuke 17.1v1.
+This is a local package for Linux x86-64, built against the Nuke 17.1v1 SDK. It is not for Windows, macOS or other Nuke versions.
 
 ## 1. Extract the plug-in
 
-Download `ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-136c57f4.zip` to the destination PC. From the directory containing the ZIP, run:
+Copy `ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip` to the destination PC. If upgrading, exit Nuke after your work has finished and move the existing `~/.nuke/ShiftloomMotionAlign` folder to a backup location outside Nuke's plug-in path. From the directory containing the ZIP, run:
 
 ```sh
 mkdir -p "$HOME/.nuke"
-unzip -n ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-136c57f4.zip -d "$HOME/.nuke"
+unzip -n ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip -d "$HOME/.nuke"
 ```
 
 The module should now be at `~/.nuke/ShiftloomMotionAlign/ShiftloomMotionAlignNuke17_1.so`. Keep the three bundled OpenCV libraries beside it. To verify the installed files, run:
@@ -45,6 +45,20 @@ Restart Nuke. Choose **Shiftloom → Motion Align** in the Nodes menu, or press 
 
 ## 4. Connect and analyze
 
-Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). The verified setup uses full-resolution, directly connected Reads with their input colorspaces set correctly, Raw disabled, and the project's color management set to **Nuke** with a **linear** working space. Click **Analyze** over the full Target range, then use an ordinary Write node for the result.
+Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). The supported setup uses full-resolution, directly connected Reads with their input colorspaces set correctly, Raw disabled, and the project's color management set to **Nuke** with a **linear** working space. Click **Analyze** over the full Target range, then use an ordinary Write node for the result. By default Target and Source are each analyzed as a single shot; tick **Detect cuts** before Analyze only when the footage contains real cuts that should be matched shot by shot (the number of detected shots must then match). The setting applies to the next Analyze and does not change an existing result.
+
+### Optional: Match mask
+
+The node has an optional third input, **Match mask**. Original footage goes to **Target**, generated footage to **Source**, and an optional Roto (animated on the Target timeline) goes to **Match mask**; its alpha marks the region whose motion should drive the timing.
+
+- The mask steers frame timing only. On a confident match the output is the full Source frame, RGB and alpha; the mask is never applied to the output.
+- It is optional. With nothing connected, or with a mask that is empty, black or one constant value, matching uses the whole frame.
+- With **Detect cuts** off the timing stage always runs; with it on it runs only when the mask actually varies in at least one frame.
+- Frames where the match is uncertain are listed in **Status** after Analyze (and again when the node is reopened): *approximate*, *no match, filled*, *held* (the previous Source moment repeats, so the picture pauses there) and, when a mask is used, *unguided* frame ranges, together with how many frames are *reliable (clean direct)*.
+- The result saved in the script is used as it is when you render. Editing or disconnecting the mask does not change it: click **Analyze** again after changing the guide.
+
+### If Analyze refuses a Raw Read
+
+If Analyze refuses a Raw Read, turn Raw off on that Read. With Continue on error enabled for both attempts, running Analyze again on the same node succeeded. If it was disabled and Status still shows the old refusal, create a fresh Motion Align node, reconnect Target/Source/Match mask, and Analyze again. A new success Status confirms recomputation. A refused or repeated Analyze that did no work does not remove an alignment saved earlier; that saved alignment can still render.
 
 For a one-session load, run the `init.py` snippet in Nuke's Script Editor and then run `nuke.createNode("ShiftloomMotionAlign")`.

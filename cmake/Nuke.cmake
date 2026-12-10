@@ -14,7 +14,9 @@ add_nuke_plugin(ShiftloomMotionAlignNuke17_1
 target_include_directories(ShiftloomMotionAlignNuke17_1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # Engine TUs come only from the shared PIC static target (compiled once, hidden visibility, OpenCV private). Loading the module
 # runs no fast-policy initialization and sets no OpenCV or host setting; only an explicit initializeFastPolicy() call does.
-target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_ma_engine "${SHIFTLOOM_MA_DDIMAGE}")
+# The Analyze solve runs on a helper thread (std::thread) so the Analyze thread can drive host progress and cancel.
+find_package(Threads REQUIRED)
+target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_ma_engine "${SHIFTLOOM_MA_DDIMAGE}" Threads::Threads)
 shiftloom_ma_apply_policy(ShiftloomMotionAlignNuke17_1)
 if(UNIX AND NOT APPLE)
   # Private shared OpenCV bundle beside the module: literal $ORIGIN runpath (module-relative loader recipe) and the three

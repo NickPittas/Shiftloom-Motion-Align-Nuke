@@ -8,7 +8,8 @@
 //  * One `Execute` per HostFrameAcquirer. Per frame: `Execute::generateOp(owner, opInput, frame, view)`
 //    where `owner` is the analysis op itself and `opInput` is the FLATTENED op input index (Target 0, Source donor
 //    A 1, donor B 2). The returned `Op*` is the ONLY pixel source: `validate`, `request`, `Interest` and
-//    `Row::get` all go to that returned Iop; `input0()` and `generateOpGraphForInput` are never used.
+//    `Row::get` all go to that returned Iop; `input0()` is never used. The only other graph entry is the optional Match mask: Execute::generateOpGraphForInput(owner, 2, ctx)
+//    (node input 2, zero op inputs), used by acquireMask/probeMask and never by validate/request/render.
 //  * The context actually generated is read back from the returned op's outputContext() and must equal the
 //    requested frame and view; otherwise the acquisition fails (invalid context). Format, bbox/origin, pixel
 //    aspect, proxy scale, view name and channels come from that returned op, never from the owner.
@@ -247,6 +248,119 @@ HostFrameAcquirer::Witness HostFrameAcquirer::publicationWitness(int opInput, st
   Witness w;
   w.representativeFrame = ctx.frame() != static_cast<double>(frame);  // accepted only here, only after every check above
   return w;
+}
+
+bool HostFrameAcquirer::maskConnected() const {
+  using namespace DD::Image;
+  const OpGraphLocation loc = owner_->nodeInputConnection(kMaskNodeInput, Op::OUTPUT_OP);
+  return loc.op != nullptr;
+}
+
+namespace {
+// Generates and validates the Match-mask graph at the requested native Target frame/view. The caller owns the Execute scope reset.
+DD::Image::Iop* generateMaskIop(DD::Image::Execute& exec, DD::Image::Op* owner, const std::function<bool()>& cancelled, std::int64_t frame, int view,
+                                DD::Image::Op*& opOut) {
+  using namespace DD::Image;
+  const std::string at = "Match mask at Target frame " + std::to_string(frame);
+  if (owner->aborted() || (cancelled && cancelled())) throw Cancelled{};
+  OpGraphLocation loc = exec.generateOpGraphForInput(owner, HostFrameAcquirer::kMaskNodeInput, acquisitionContext(owner, frame, view));
+  Op* op = loc.op;
+  if (!op) throw HostAcquireError(at + ": the Match mask input is not connected or returned no op");
+  Iop* iop = op->iop();
+  if (!iop) throw HostAcquireError(at + ": the Match mask is not an image");
+  op->validate(true);
+  if (owner->aborted() || (cancelled && cancelled())) throw Cancelled{};
+  if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error");
+  // Only the view is checked: the host graph (Roto animation, TimeOffset, ...) decides which frame it evaluates.
+  if (op->outputContext().view() != view) throw HostAcquireError(at + ": the Match mask returned a different view");
+  opOut = op;
+  return iop;
+}
+}  // namespace
+
+HostFrameAcquirer::MaskFrame HostFrameAcquirer::probeMask(std::int64_t frame, int view) {
+  using namespace DD::Image;
+  ResetGuard guard{exec_};
+  Op* op = nullptr;
+  Iop* iop = generateMaskIop(exec_, owner_, cancelled_, frame, view, op);
+  MaskFrame m;
+  m.haveHash = op->haveHash();
+  m.hash = op->hash().value();
+  m.hasAlpha = (iop->channels() & Chan_Alpha);
+  m.width = iop->format().width();
+  m.height = iop->format().height();
+  return m;
+}
+
+HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm, std::int64_t frame, int view, std::vector<float>& buf, std::uint8_t* plane) {
+  using namespace DD::Image;
+  if (!plane) throw HostAcquireError("Match mask: no destination plane");
+  ResetGuard guard{exec_};  // runs last, after the Interest below is gone
+  Op* op = nullptr;
+  Iop* iop = generateMaskIop(exec_, owner_, cancelled_, frame, view, op);
+  const std::string at = "Match mask at Target frame " + std::to_string(frame);
+  if (!op->haveHash()) throw HostAcquireError(at + ": the Match mask has no meaningful hash; frame not accepted");
+  MaskFrame mf;
+  mf.haveHash = true;
+  mf.hash = op->hash().value();
+  const Format& fmt = iop->format();
+  mf.width = fmt.width();
+  mf.height = fmt.height();
+  mf.hasAlpha = (iop->channels() & Chan_Alpha);
+  const OutputContext& ctx = op->outputContext();
+  if (ctx.translate_x() != 0.0f || ctx.translate_y() != 0.0f) throw HostAcquireError(at + ": proxy translation is not representable");
+  // Same display aspect as the Target (format x pixel aspect), exactly the rule the renderer applies between Target and Source.
+  FrameMeta mm;
+  mm.format[0] = 0; mm.format[1] = 0; mm.format[2] = fmt.width(); mm.format[3] = fmt.height();
+  mm.par = exactPositiveRational(fmt.pixel_aspect(), "Match mask pixel aspect");
+  try {
+    (void)makeGeometry(tm, mm);
+  } catch (const std::exception& e) {
+    throw HostAcquireError(at + ": the Match mask does not fit the Target (" + e.what() + "); put the mask in the Target format");
+  }
+  std::memset(plane, 0, kProxyWidth * kProxyHeight);
+  if (!mf.hasAlpha) return mf;  // no alpha: unguided, nothing to read
+  const std::int64_t w = mm.format[2], h = mm.format[3];
+  if (w > std::numeric_limits<int>::max() / 4 || h > std::numeric_limits<int>::max() / 4) throw HostAcquireError(at + ": the Match mask extent exceeds the supported range");
+  const std::uint64_t floats = checkedMul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h));
+  try {
+    buf.assign(static_cast<std::size_t>(floats), 0.0f);
+  } catch (const std::bad_alloc&) {
+    throw HostAcquireError(at + ": not enough memory for the Match mask (" + std::to_string(checkedMul(floats, 4)) + " bytes)");
+  }
+  const Iop::Info& info = iop->info();
+  const std::int64_t rl = std::max<std::int64_t>(info.x(), 0), rb = std::max<std::int64_t>(info.y(), 0);
+  const std::int64_t rr = std::min<std::int64_t>(info.r(), w), rt = std::min<std::int64_t>(info.t(), h);
+  if (rl < rr && rb < rt) {
+    const ChannelSet want(Chan_Alpha);
+    const int ix = static_cast<int>(rl), iy = static_cast<int>(rb), ir = static_cast<int>(rr), it = static_cast<int>(rt);
+    iop->request(ix, iy, ir, it, want, 1);
+    struct OptInterest {
+      DD::Image::Interest* p = nullptr;
+      ~OptInterest() { delete p; }
+    } interest;
+    interest.p = new Interest(*iop, ix, iy, ir, it, want, true);
+    interest.p->unlock();
+    for (std::int64_t y = rb; y < rt; ++y) {
+      if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
+      if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error while reading");
+      Row row(ix, ir);
+      row.get(*iop, static_cast<int>(y), ix, ir, want);
+      if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
+      if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error while reading");
+      const float* src = row[Chan_Alpha];
+      float* dst = buf.data() + static_cast<std::size_t>(y * w);
+      for (std::int64_t x = rl; x < rr; ++x) {
+        if (!std::isfinite(src[x])) throw HostAcquireError(at + ": the Match mask alpha is not finite");
+        dst[x] = src[x];
+      }
+    }
+  }
+  if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error after reading");
+  bool nonFinite = false;
+  buildMaskPlane8(buf.data(), static_cast<int>(w), static_cast<int>(h), true, plane, nonFinite);
+  if (nonFinite) throw HostAcquireError(at + ": the Match mask alpha is not finite");
+  return mf;
 }
 
 AcquiredFrame HostFrameAcquirer::acquire(const HostFrameRequest& req, const NativeRowSink& sink) {
@@ -581,7 +695,9 @@ bool ensureFastPolicy(std::string& why) {
 
 namespace {
 
-const char kRecordMagic[] = "shiftloom.motion_alignment.nuke_record v2";
+const char kRecordMagic[] = "shiftloom.motion_alignment.nuke_record v3";
+const char kRecordMagicV4[] = "shiftloom.motion_alignment.nuke_record v4";  // v3 + one strict per-view timing line (tier + guided per Target frame)
+const char kRecordMagicV2[] = "shiftloom.motion_alignment.nuke_record v2";
 const char kRecordMagicV1[] = "shiftloom.motion_alignment.nuke_record v1";
 const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -646,12 +762,38 @@ bool pctUnescape(const std::string& s, std::string& o) {
   return true;
 }
 
+// Per Target frame one character: tier 1..6 -> '1'..'6' (frame not guided) or 'a'..'f' (frame guided). NotRun (0) is never written.
+char timingChar(const FastTiming& t) {
+  const int tier = static_cast<int>(t.tier);
+  return static_cast<char>((t.guided ? 'a' : '1') + (tier - 1));
+}
+bool timingFromChar(char c, FastTiming& t) {
+  int tier = 0;
+  bool guided = false;
+  if (c >= '1' && c <= '6') tier = c - '1' + 1;
+  else if (c >= 'a' && c <= 'f') { tier = c - 'a' + 1; guided = true; }
+  else return false;
+  t.tier = static_cast<FastTimingTier>(tier);
+  t.guided = guided;
+  t.held = false;
+  return true;
+}
+
 }  // namespace
 
-std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, const std::vector<ViewRecord>& views) {
+std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, const Rational& fps, const std::vector<ViewRecord>& views) {
   std::ostringstream o;
-  o << kRecordMagic << "\n";
+  bool anyTiming = false;
+  for (const ViewRecord& v : views) {
+    if (v.result.timing.empty()) continue;
+    if (v.result.timing.size() != v.result.recipes.size()) throw std::runtime_error("record: timing data does not cover every Target frame");
+    for (const FastTiming& t : v.result.timing)
+      if (t.tier == FastTimingTier::NotRun) throw std::runtime_error("record: timing tier not set");
+    anyTiming = true;
+  }
+  o << (anyTiming ? kRecordMagicV4 : kRecordMagic) << "\n";  // an unmasked/no-timing result keeps writing the existing v3 text
   o << "color " << static_cast<int>(color) << " " << pctEscape(colorIdentity) << "\n";
+  o << "fps " << fps.num << " " << fps.den << "\n";
   o << "views " << views.size() << "\n";
   for (const ViewRecord& v : views) {
     const std::string text = serializeFastRecipe(v.result);
@@ -662,6 +804,18 @@ std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, 
       const std::vector<std::uint64_t>& hs = role == 0 ? v.targetHash : v.sourceHash;
       o << "hashes " << (role == 0 ? "target" : "source") << " " << hs.size();
       for (std::uint64_t h : hs) o << " " << std::hex << h << std::dec;
+      o << "\n";
+    }
+    for (int role = 0; role < 2; ++role) {
+      const std::vector<Digest>& ds = role == 0 ? v.targetDigest : v.sourceDigest;
+      o << "digests " << (role == 0 ? "target" : "source") << " " << ds.size();
+      for (const Digest& d : ds) o << " " << toHex(d);
+      o << "\n";
+    }
+    if (anyTiming) {
+      o << "timing " << v.result.timing.size() << " ";
+      if (v.result.timing.empty()) o << "-";
+      for (const FastTiming& t : v.result.timing) o << timingChar(t);
       o << "\n";
     }
   }
@@ -710,7 +864,9 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
   };
   if (!std::getline(is, line)) return bad("unsupported format");
   if (line == kRecordMagicV1) return bad("it carries no input bindings");
-  if (line != kRecordMagic) return bad("unsupported format");
+  const bool v4 = line == kRecordMagicV4;
+  const bool v3 = v4 || line == kRecordMagic;  // v4 carries everything v3 does (fps, digests) plus the timing line
+  if (!v3 && line != kRecordMagicV2) return bad("unsupported format");
   auto st = std::make_shared<RecordState>();
   st->id = id;
   int colorInt = 0;
@@ -720,6 +876,16 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
     std::string tag, ident;
     if (!(ls >> tag >> colorInt >> ident) || tag != "color" || colorInt < 0 || colorInt > 2 || !pctUnescape(ident, st->colorIdentity)) return bad("color line");
     st->color = static_cast<AnalysisColor>(colorInt);
+  }
+  if (v3) {
+    // Frame rate the identities were captured with: positive, reduced, bounded so every identity timing rebuilds without overflow.
+    if (!std::getline(is, line)) return bad("fps line");
+    std::istringstream ls(line);
+    std::string tag, extra;
+    std::int64_t num = 0, den = 0;
+    if (!(ls >> tag >> num >> den) || tag != "fps" || (ls >> extra) || num <= 0 || den <= 0 || num > (std::int64_t(1) << 40) || den > (std::int64_t(1) << 31) || gcd64(num, den) != 1)
+      return bad("fps line");
+    st->fps = Rational{num, den};
   }
   std::size_t nviews = 0;
   {
@@ -738,6 +904,12 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
           v.sourceFormat[1] >> bytes) ||
         tag != "view" || !pctUnescape(vname, v.viewName) || bytes == 0 || bytes > raw.size())
       return bad("view line");
+    {
+      // Range endpoints must fit the host's signed 32-bit frame domain before any subtraction or timing rebuild.
+      const std::int64_t lim = std::int64_t(1) << 31;
+      for (std::int64_t e : {v.targetFirst, v.targetLast, v.sourceFirst, v.sourceLast})
+        if (e < -lim || e >= lim) return bad("frame range");
+    }
     std::string recipeText(bytes, '\0');
     is.read(&recipeText[0], static_cast<std::streamsize>(bytes));
     if (static_cast<std::size_t>(is.gcount()) != bytes) return bad("truncated recipe");
@@ -751,15 +923,72 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
       std::size_t n = 0;
       std::vector<std::uint64_t>& dst = role == 0 ? v.targetHash : v.sourceHash;
       const std::int64_t expect = role == 0 ? v.targetLast - v.targetFirst + 1 : v.sourceLast - v.sourceFirst + 1;
-      if (!(hs >> tag >> who >> n) || tag != "hashes" || who != (role == 0 ? "target" : "source") || expect <= 0 || n != static_cast<std::size_t>(expect)) return bad("hash line");
+      if (!(hs >> tag >> who >> n) || tag != "hashes" || who != (role == 0 ? "target" : "source") || expect <= 0 || n != static_cast<std::size_t>(expect) || n > line.size() / 2) return bad("hash line");
       dst.resize(n);
       for (std::size_t q = 0; q < n; ++q)
         if (!(hs >> std::hex >> dst[q] >> std::dec)) return bad("hash value");
+      if (v3 && (hs >> std::ws, !hs.eof())) return bad("hash line");
+    }
+    if (v3) {
+      for (int role = 0; role < 2; ++role) {
+        if (!std::getline(is, line)) return bad("digest line");
+        std::istringstream ds(line);
+        std::string tag, who;
+        std::size_t n = 0;
+        std::vector<Digest>& dst = role == 0 ? v.targetDigest : v.sourceDigest;
+        const std::int64_t expect = role == 0 ? v.targetLast - v.targetFirst + 1 : v.sourceLast - v.sourceFirst + 1;
+        if (!(ds >> tag >> who >> n) || tag != "digests" || who != (role == 0 ? "target" : "source") || expect <= 0 || n != static_cast<std::size_t>(expect) || n > line.size() / 65)
+          return bad("digest line");
+        dst.resize(n);
+        for (std::size_t q = 0; q < n; ++q) {
+          std::string hex;
+          if (!(ds >> hex) || hex.size() != 64) return bad("digest value");
+          for (std::size_t c = 0; c < 64; ++c) {
+            const char ch = hex[c];
+            const int nib = (ch >= '0' && ch <= '9') ? ch - '0' : (ch >= 'a' && ch <= 'f') ? ch - 'a' + 10 : -1;
+            if (nib < 0) return bad("digest value");
+            if (c % 2 == 0) dst[q][c / 2] = static_cast<std::uint8_t>(nib << 4);
+            else dst[q][c / 2] = static_cast<std::uint8_t>(dst[q][c / 2] | nib);
+          }
+        }
+        if (ds >> std::ws, !ds.eof()) return bad("digest line");
+      }
+    }
+    if (v4) {
+      if (!std::getline(is, line)) return bad("timing line");
+      std::istringstream ts(line);
+      std::string tag, codes, extra;
+      std::size_t n = 0;
+      if (!(ts >> tag >> n >> codes) || tag != "timing" || (ts >> extra)) return bad("timing line");
+      if (n == 0) {
+        if (codes != "-") return bad("timing line");
+      } else {
+        if (n != v.result.recipes.size() || codes.size() != n) return bad("timing line");
+        v.result.timing.assign(n, FastTiming());
+        for (std::size_t q = 0; q < n; ++q)
+          if (!timingFromChar(codes[q], v.result.timing[q])) return bad("timing value");
+        // held (API definition): not Accepted/Timed, not the first frame of its Target shot, and the same effective Source phase as the
+        // previous ordinal: donorIndex[0] for direct/single warp, d0 + (d1 - d0) * (1 - blendWeight) for a blend (an advancing blend is not held).
+        auto phase = [](const FastRecipe& r) {
+          if (r.method != FastMethod::DoubleWarp) return static_cast<double>(r.donorIndex[0]);
+          const int d0 = static_cast<int>(r.donorIndex[0]), d1 = static_cast<int>(r.donorIndex[1]);
+          return d0 + static_cast<double>(d1 - d0) * (1.0 - r.blendWeight);
+        };
+        std::vector<char> shotBegin(n, 0);
+        for (const ShotSpan& sp : v.result.targetShots)
+          if (sp.begin < n) shotBegin[sp.begin] = 1;
+        for (std::size_t q = 1; q < n; ++q) {
+          FastTiming& ft = v.result.timing[q];
+          ft.held = ft.tier != FastTimingTier::Accepted && ft.tier != FastTimingTier::Timed && !shotBegin[q] &&
+                    phase(v.result.recipes[q - 1]) == phase(v.result.recipes[q]);
+        }
+      }
     }
     if (st->views.count(v.view)) return bad("duplicate view");
     const int key = v.view;
     st->views.emplace(key, std::move(v));
   }
+  if (v3 && is.peek() != std::char_traits<char>::eof()) return bad("trailing data");
   // Reopen / live policy binding: every view's saved policy must equal the current private policy.
   std::string perr;
   if (!ensureFastPolicy(perr)) {
@@ -778,6 +1007,71 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
   g_records.emplace_front(cacheKey, out);
   while (g_records.size() > 4) g_records.pop_back();
   return out;
+}
+
+namespace {
+
+// "3, 40, 43-45" over ascending native frames; every range is listed.
+std::string frameRanges(const std::vector<std::int64_t>& frames) {
+  std::string out;
+  for (std::size_t i = 0; i < frames.size();) {
+    std::size_t j = i;
+    while (j + 1 < frames.size() && frames[j + 1] == frames[j] + 1) ++j;
+    if (!out.empty()) out += ", ";
+    out += frames[i] == frames[j] ? std::to_string(frames[i]) : std::to_string(frames[i]) + "-" + std::to_string(frames[j]);
+    i = j + 1;
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string describeRecord(const RecordState& st) {
+  std::string all;
+  for (const auto& kv : st.views) {
+    const ViewRecord& v = kv.second;
+    const std::vector<FastRecipe>& rc = v.result.recipes;
+    std::uint64_t direct = 0, single = 0, blend = 0, flagged = 0;
+    for (const FastRecipe& r : rc) {
+      if (r.method == FastMethod::Direct) ++direct;
+      else if (r.method == FastMethod::SingleWarp) ++single;
+      else ++blend;
+      if (r.flagged) ++flagged;
+    }
+    const std::vector<FastTiming>& tm = v.result.timing;
+    const bool tiers = tm.size() == rc.size() && !rc.empty();
+    std::string t = (st.views.size() > 1 ? v.viewName + ": " : std::string()) + "analysed " + std::to_string(rc.size()) + " Target / " +
+                    std::to_string(v.sourceLast - v.sourceFirst + 1) + " Source frames: " + std::to_string(direct) + " direct, " + std::to_string(single) +
+                    " single warp, " + std::to_string(blend) + " blend";
+    if (!tiers) t += " (" + std::to_string(flagged) + " flagged)";  // legacy flag count only where there are no timing tiers
+    if (tiers) {
+      std::uint64_t reliable = 0, guidedCount = 0;
+      std::vector<std::int64_t> approx, filled, held, unguided;
+      for (std::size_t i = 0; i < tm.size(); ++i) {
+        const std::int64_t f = rc[i].targetFrame;
+        switch (tm[i].tier) {
+          case FastTimingTier::Accepted:
+          case FastTimingTier::Timed: ++reliable; break;
+          case FastTimingTier::Approximate: approx.push_back(f); break;
+          default: filled.push_back(f); break;
+        }
+        if (tm[i].held) held.push_back(f);
+        if (tm[i].guided) ++guidedCount;
+        else unguided.push_back(f);
+      }
+      t += "; reliable (clean direct) " + std::to_string(reliable) + "/" + std::to_string(rc.size());
+      if (!approx.empty()) t += "; approximate " + frameRanges(approx);
+      if (!filled.empty()) t += "; no match, filled " + frameRanges(filled);
+      if (!held.empty()) t += "; held (previous Source moment repeats) " + frameRanges(held);
+      if (guidedCount != 0 && !unguided.empty()) t += "; unguided by Match mask " + frameRanges(unguided);
+      else if (guidedCount == 0) t += "; Match mask not used (no guided frames)";
+    } else {
+      t += "; no per-frame timing detail";
+    }
+    if (!all.empty()) all += " | ";
+    all += t;
+  }
+  return all;
 }
 
 // ======================================================================================================================
@@ -822,8 +1116,15 @@ void describeInput(DD::Image::Iop* iop, const char* role, FrameMeta& m, bool& ha
   validateMeta(m);
 }
 
+// The one native channel set read from an input: RGB, plus alpha whenever the input carries it. Requests and row reads both use it.
+DD::Image::ChannelSet nativeReadChannels(DD::Image::Iop& iop) {
+  DD::Image::ChannelSet want(DD::Image::Mask_RGB);
+  if (iop.channels() & DD::Image::Chan_Alpha) want += DD::Image::Chan_Alpha;
+  return want;
+}
+
 // Full-format RGBA32F (bottom-up, +0 outside bbox ∩ format, +0 alpha lane when absent) from an input Iop's requested rows.
-void readInputFrame(DD::Image::Iop& iop, const FrameMeta& m, bool hasAlpha, std::vector<float>& rgba, const std::function<bool()>& cancelled) {
+void readInputFrame(DD::Image::Iop& iop, const char* role, const FrameMeta& m, bool hasAlpha, std::vector<float>& rgba, const std::function<bool()>& cancelled) {
   using namespace DD::Image;
   const std::int64_t fx = m.format[0], fy = m.format[1], w = m.format[2], h = m.format[3];
   if (w > std::numeric_limits<int>::max() / 4 || h > std::numeric_limits<int>::max() / 4) throw HostAcquireError("render: frame extent exceeds the supported range");
@@ -836,8 +1137,14 @@ void readInputFrame(DD::Image::Iop& iop, const FrameMeta& m, bool hasAlpha, std:
   const std::int64_t rl = std::max<std::int64_t>(m.bbox[0], fx), rb = std::max<std::int64_t>(m.bbox[1], fy);
   const std::int64_t rr = std::min<std::int64_t>(m.bbox[2], fx + w), rt = std::min<std::int64_t>(m.bbox[3], fy + h);
   if (rl >= rr || rb >= rt) return;
-  ChannelSet want(Mask_RGB);
-  if (hasAlpha) want += Chan_Alpha;
+  const ChannelSet want = nativeReadChannels(iop);
+  {
+    ChannelSet missing(want);
+    missing -= ChannelSet(iop.requested_channels());
+    if (missing)
+      throw HostAcquireError(std::string("render: the ") + role + " input at frame " + std::to_string(m.frame) +
+                             " was requested without every channel the native read needs (RGB" + ((want & Chan_Alpha) ? "+alpha" : "") + "); run Render again");
+  }
   for (std::int64_t y = rb; y < rt; ++y) {
     if (cancelled && cancelled()) throw Cancelled{};
     Row row(static_cast<int>(rl), static_cast<int>(rr));
@@ -897,9 +1204,64 @@ void dropEntry(const std::string& key, const std::shared_ptr<FrameEntry>& e) {
     }
 }
 
+// Canonical MA1E identity of a full native buffer (bottom-up rows, +0 outside bbox, native alpha lane) with the live geometry of the
+// input, the requested frame, the saved role range and the saved capture fps/time/origin: the same FrameMeta and traversal as Analyze.
+Digest frameDigestOf(const FrameMeta& live, std::int64_t frame, const HostRange& range, const Rational& fps, const std::vector<float>& rgba,
+                     const std::function<bool()>& cancelled) {
+  {
+    const std::uint16_t one = 1;
+    std::uint8_t first;
+    std::memcpy(&first, &one, 1);
+    if (first != 1) throw HostAcquireError("render: big-endian hosts are not supported");
+  }
+  FrameMeta m = live;
+  m.frame = frame;
+  const FrameTiming t = makeTiming(range, frame, fps);
+  m.rangeFirst = t.rangeFirst;
+  m.rangeLast = t.rangeLast;
+  m.time = t.time;
+  m.timeOrigin = t.timeOrigin;
+  m.fps = t.fps;
+  validateMeta(m);
+  const std::int64_t w = m.format[2], h = m.format[3];
+  if (rgba.size() != checkedMul(checkedMul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h)), 4)) throw HostAcquireError("render: the native buffer is not the format size");
+  FrameIdentity id(m);
+  const std::uint8_t* base = reinterpret_cast<const std::uint8_t*>(rgba.data());
+  for (std::int64_t y = 0; y < h; ++y) {
+    if (cancelled && cancelled()) throw Cancelled{};
+    id.addPixels(base + static_cast<std::size_t>(y * w) * kBytesPerNativePixel, static_cast<std::size_t>(w));
+  }
+  if (cancelled && cancelled()) throw Cancelled{};
+  return id.finish();
+}
+
+// Graph hash of this role/frame changed but the saved record carries a pixel identity: the live pixels must reproduce it.
+void verifyFlaggedPixels(const RenderJob& job, bool isTarget, DD::Image::Iop* iop, const FrameMeta& live, std::int64_t frame, const std::vector<float>& rgba,
+                         const std::function<bool()>& cancelled) {
+  const ViewRecord& v = *job.view;
+  HostRange range;
+  range.first = isTarget ? v.targetFirst : v.sourceFirst;
+  range.last = isTarget ? v.targetLast : v.sourceLast;
+  const std::vector<std::uint64_t>& hashes = isTarget ? v.targetHash : v.sourceHash;
+  const std::vector<Digest>& digests = isTarget ? v.targetDigest : v.sourceDigest;
+  const std::int64_t idx = frame - range.first;
+  if (idx < 0 || idx >= static_cast<std::int64_t>(digests.size()) || digests.size() != hashes.size())
+    throw HostAcquireError(std::string("render: the ") + (isTarget ? "Target" : "Source") + " frame " + std::to_string(frame) + " has no saved pixel identity; run Analyze again");
+  const Digest got = frameDigestOf(live, frame, range, job.record->fps, rgba, cancelled);
+  if (got != digests[static_cast<std::size_t>(idx)]) {
+    char b[96];
+    std::snprintf(b, sizeof b, "saved graph hash 0x%016" PRIx64 ", live 0x%016" PRIx64, hashes[static_cast<std::size_t>(idx)], static_cast<std::uint64_t>(iop->hash().value()));
+    throw HostAcquireError(std::string(isTarget ? "Target" : "Source") + " frame " + std::to_string(frame) + " (" + b + "; saved pixel identity " + toHex(digests[static_cast<std::size_t>(idx)]) +
+                           ", live " + toHex(got) + "): pixels or geometry changed since the analysis; run Analyze again");
+  }
+  if (!job.record->fallbackLogged.exchange(true))
+    std::fprintf(stderr, "ShiftloomMotionAlign: the input graph changed since Analyze but the %s pixels reproduce the saved identity (frame %lld); the saved analysis is used\n",
+                 isTarget ? "Target" : "Source", static_cast<long long>(frame));
+}
+
 OptionKind toKind(FastMethod m) { return m == FastMethod::Direct ? OptionKind::Direct : m == FastMethod::SingleWarp ? OptionKind::SingleWarp : OptionKind::DoubleWarp; }
 
-void prepareEntry(FrameEntry& e, const RenderJob& job, const std::function<bool()>& cancelled) {
+void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const std::function<bool()>& cancelled) {
   const FastRecipe& rc = *job.recipe;
   e.kind = toKind(rc.method);
   e.nd = rc.method == FastMethod::DoubleWarp ? 2u : 1u;
@@ -919,8 +1281,16 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, const std::function<bool(
   describeInput(job.target, "target", e.targetMeta, tAlpha);
   // Fail on unsupported geometry before any pixel is read.
   for (unsigned k = 0; k < e.nd; ++k) makeGeometry(e.targetMeta, e.donor[k].meta);
-  for (unsigned k = 0; k < e.nd; ++k) readInputFrame(*job.donor[k], e.donor[k].meta, alpha[k], e.donor[k].rgba, cancelled);
+  for (unsigned k = 0; k < e.nd; ++k) {
+    readInputFrame(*job.donor[k], "Source donor", e.donor[k].meta, alpha[k], e.donor[k].rgba, cancelled);
+    if (mismatch & (2u << k)) verifyFlaggedPixels(job, false, job.donor[k], e.donor[k].meta, rc.donorFrame[k], e.donor[k].rgba, cancelled);
+  }
   if (e.kind == OptionKind::Direct) {
+    if (mismatch & 1u) {
+      std::vector<float> tf;  // flagged Target: one full native read, used only for the identity check
+      readInputFrame(*job.target, "Target", e.targetMeta, tAlpha, tf, cancelled);
+      verifyFlaggedPixels(job, true, job.target, e.targetMeta, job.outFrame, tf, cancelled);
+    }
     if (cancelled && cancelled()) throw Cancelled{};  // an interrupted preparation is never promoted
     return;
   }
@@ -929,7 +1299,8 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, const std::function<bool(
   std::vector<std::uint8_t> targetQ(static_cast<std::size_t>(kProxyWidth) * kProxyHeight);
   {
     std::vector<float> tf;
-    readInputFrame(*job.target, e.targetMeta, tAlpha, tf, cancelled);
+    readInputFrame(*job.target, "Target", e.targetMeta, tAlpha, tf, cancelled);
+    if (mismatch & 1u) verifyFlaggedPixels(job, true, job.target, e.targetMeta, job.outFrame, tf, cancelled);
     bool nonFinite = false;
     buildAnalysisQ8(tf.data(), 4, static_cast<int>(e.targetMeta.format[2]), static_cast<int>(e.targetMeta.format[3]), true, job.record->color, targetQ.data(), nonFinite);
     if (nonFinite) throw HostAcquireError("render: the Target frame has non-finite RGB; field regeneration refused");
@@ -961,6 +1332,7 @@ void releaseRenderCaches() {
 
 void requestRenderInputs(const RenderJob& job, int count) {
   using namespace DD::Image;
+  const unsigned mismatch = verifyLiveBindings(job);  // graph-hash comparison only (no pixel reads)
   const unsigned nd = job.recipe->method == FastMethod::DoubleWarp ? 2u : 1u;
   auto usable = [](Iop* i, const char* what) {
     if (!i) throw HostAcquireError(std::string("render: the ") + what + " input is not connected");
@@ -970,40 +1342,46 @@ void requestRenderInputs(const RenderJob& job, int count) {
   for (unsigned k = 0; k < nd; ++k) {
     Iop* d = job.donor[k];
     usable(d, k == 0 ? "Source donor A" : "Source donor B");
-    ChannelSet want(Mask_RGB);
-    if (d->channels() & Chan_Alpha) want += Chan_Alpha;
+    const ChannelSet want = nativeReadChannels(*d);
     const Iop::Info& i = d->info();
     d->request(i.x(), i.y(), i.r(), i.t(), want, count);
   }
-  if (job.recipe->method != FastMethod::Direct) {
+  const bool flagged = (mismatch & 1u) != 0;
+  if (job.recipe->method != FastMethod::Direct || flagged) {
     usable(job.target, "Target");
+    const ChannelSet want = nativeReadChannels(*job.target);  // the native read and the pixel-identity check both consume alpha when present
     const Iop::Info& i = job.target->info();
-    job.target->request(i.x(), i.y(), i.r(), i.t(), ChannelSet(Mask_RGB), count);
+    job.target->request(i.x(), i.y(), i.r(), i.t(), want, count);
   }
 }
 
-void verifyLiveBindings(const RenderJob& job) {
+unsigned verifyLiveBindings(const RenderJob& job) {
   const ViewRecord& v = *job.view;
   const FastRecipe& rc = *job.recipe;
   if (v.targetHash.size() != static_cast<std::size_t>(v.targetLast - v.targetFirst + 1) || v.sourceHash.size() != static_cast<std::size_t>(v.sourceLast - v.sourceFirst + 1))
     throw HostAcquireError("the saved analysis has no input bindings; run Analyze again");
-  auto check = [&](DD::Image::Iop* i, const std::vector<std::uint64_t>& saved, std::int64_t first, std::int64_t frame, const char* what) {
+  unsigned mask = 0;
+  auto check = [&](DD::Image::Iop* i, const std::vector<std::uint64_t>& saved, const std::vector<Digest>& digests, std::int64_t first, std::int64_t frame, const char* what, unsigned bit) {
     if (!i) throw HostAcquireError(std::string("render: the ") + what + " input is not connected");
     i->validate(true);
     const std::int64_t idx = frame - first;
     if (idx < 0 || idx >= static_cast<std::int64_t>(saved.size())) throw HostAcquireError(std::string("the ") + what + " frame " + std::to_string(frame) + " is outside the analysed range; run Analyze again");
     if (!i->haveHash()) throw HostAcquireError(std::string("the ") + what + " input has no usable hash; the analysis cannot be validated");
-    if (i->hash().value() != saved[static_cast<std::size_t>(idx)])
-      throw HostAcquireError(std::string("the ") + what + " changed since the analysis at frame " + std::to_string(frame) + "; run Analyze again");
+    if (i->hash().value() != saved[static_cast<std::size_t>(idx)]) {
+      if (digests.size() != saved.size() || digests.empty())  // v2: no pixel identity to fall back on
+        throw HostAcquireError(std::string("the ") + what + " changed since the analysis at frame " + std::to_string(frame) + "; run Analyze again");
+      mask |= bit;  // v3: the render proves the live pixels equal the saved digest
+    }
   };
-  check(job.target, v.targetHash, v.targetFirst, job.outFrame, "Target");
+  check(job.target, v.targetHash, v.targetDigest, v.targetFirst, job.outFrame, "Target", 1u);
   const unsigned nd = rc.method == FastMethod::DoubleWarp ? 2u : 1u;
-  for (unsigned k = 0; k < nd; ++k) check(job.donor[k], v.sourceHash, v.sourceFirst, rc.donorFrame[k], k == 0 ? "Source (donor A)" : "Source (donor B)");
+  for (unsigned k = 0; k < nd; ++k) check(job.donor[k], v.sourceHash, v.sourceDigest, v.sourceFirst, rc.donorFrame[k], k == 0 ? "Source (donor A)" : "Source (donor B)", 2u << k);
+  return mask;
 }
 
 void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::ChannelMask channels, DD::Image::Row& out, const std::function<bool()>& cancelled) {
   using namespace DD::Image;
-  verifyLiveBindings(job);  // live validated hashes: a changed Target/Source never replays a stale recipe or cache
+  const unsigned mismatch = verifyLiveBindings(job);  // live validated hashes: a changed Target/Source never replays a stale recipe or cache
   const FastRecipe& rcp = *job.recipe;
   std::string key = job.nodeKey + "|" + job.record->id + "|" + std::to_string(job.outFrame) + "|" + std::to_string(job.outView) + "|t" + std::to_string(job.target->hash().value());
   for (unsigned k = 0; k < (rcp.method == FastMethod::DoubleWarp ? 2u : 1u); ++k) key += "|d" + std::to_string(rcp.donorFrame[k]) + ":" + std::to_string(job.donor[k]->hash().value());
@@ -1012,7 +1390,7 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
     std::lock_guard<std::mutex> lk(entry->m);
     if (!entry->ready) {
       try {
-        prepareEntry(*entry, job, cancelled);
+        prepareEntry(*entry, job, mismatch, cancelled);
         entry->ready = true;
       } catch (const Cancelled&) {
         dropEntry(key, entry);  // interrupted: never promoted, same-frame retry starts clean

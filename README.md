@@ -2,13 +2,13 @@
 
 ## Nuke 17.1 on Linux
 
-A native two-input node that aligns generated Source footage to the original Target timeline. Analyze finds matching frames and repairs flagged frames using Source pixels. A normal Nuke Write renders the result.
+Connect the original footage to **Target** and the generated footage to **Source**. To guide timing, connect an animated Roto drawn on the Target timeline to the optional **Match mask** input. Leave **Detect cuts** off for a single shot. Run **Analyze** again after changing the guide.
 
-**[Download the Linux x86-64 plug-in for Nuke 17.1](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-136c57f4.zip)** · **[Installation guide](docs/INSTALL.md)**
+A confident match outputs the entire selected Source frame, including alpha. When a pose is missing, Motion Align makes a best-effort repair and lists approximate, filled, and held frame ranges in **Status**.
 
-The guide covers extraction, startup registration in `init.py`, adding **Shiftloom → Motion Align** to the Nodes menu in `menu.py`, and finding the node with Tab search.
+**[Download the Linux x86-64 plug-in for Nuke 17.1](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip)** · **[Installation and usage guide](docs/INSTALL.md)**
 
-Verified in Nuke 17.1v1 on Linux, using conventional Nuke linear color management and directly connected non-raw Reads. On the 747-frame reference clip, Analyze took 116.89 seconds. Your timing will depend on the machine, footage, and graph.
+In terminal Nuke 17.1v1 on Linux, the cut-enabled reference run reproduced all 747 frame decisions and took 117.1 seconds to analyze.
 
 ## After Effects 26.5 on Windows
 
@@ -20,9 +20,9 @@ The Windows package matches the binary installed on Kamino-3. Live AE verificati
 
 ## Source and packages
 
-The source snapshot comes from Shiftloom revision `c52d20902643b162a48f04b7cfba538984d92759`. It includes both native adapters, their shared C++ engine, the companion CLI and the CMake build definitions. The Linux Nuke download remains the tested build from `136c57f489816c26afb6d6666910552da1c1465f`. Building from source requires OpenCV 4.12.0 and the SDK for the selected host.
+The plug-in source snapshot and Linux Nuke binary correspond to Shiftloom revision `c7cc2a6f9c20cdf3a122f97ce95381d36c1bd894`. The Windows After Effects package was built from `c52d20902643b162a48f04b7cfba538984d92759`. Building from source requires OpenCV 4.12.0 and the SDK for the selected host.
 
 | Package | ZIP SHA-256 |
 | --- | --- |
-| Nuke 17.1 · Linux x86-64 | `9fd97f8de6eeb2dbd410088c7fa0d25680a58308c4cd853e16316c78acb4e2af` |
+| Nuke 17.1 · Linux x86-64 | `3641efaa3daf79dee7853dc48ce11119513ce4e4a83a9a3ba1407465271d9203` |
 | After Effects 26.5 · Windows x64 | `ae1580432b3208868a6c2817eeccc49140399f4085a950a61c0ce7e279de6a3e` |

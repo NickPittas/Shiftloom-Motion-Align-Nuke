@@ -85,17 +85,49 @@ struct FastSolveOptions {
   // Admission bound on the largest concurrent engine allocation (caller-owned Q planes excluded). Checked before any
   // engine allocation; default imposes no cap (arithmetic is still overflow-checked and bad_alloc is a clean failure).
   std::uint64_t maxResidentBytes = ~std::uint64_t(0);
+  // true (default; AE, CLI): infer shot boundaries from content changes (descriptor threshold + shot threshold). false: no inferred
+  // cuts; each role is one shot spanning all its frames (descriptor neighbourhoods and repair spans alike). Frame counts stay independent.
+  bool detectCuts = true;
   std::function<bool()> cancelRequested;  // polled per tile / frame; also honors cancelFlag()
   // Cumulative work units over the whole solve: `done` is monotonic and `total` is fixed (== fastSolveWorkUnits(nTarget, nSource)).
   // `stage` is a static literal naming the running phase: "waiting" (compute slot), "shots", "descriptors", "correlation",
   // "matching", "exposure", "repair". May be invoked from solver lanes, serialized (never concurrently) and throttled; the callback
   // must only touch its own state (no host or UI calls).
   std::function<void(const char* stage, std::uint64_t done, std::uint64_t total)> progress;
+
+  // ---- Best-effort timing with an optional Target-time guide (Nuke "Match mask", host v4). Opt-in; AE and CLI never set these. ----
+  // false (default): the solve is exactly the legacy solve (same rows, tolerances, refusals, work totals).
+  // true: the timing stage is ACTIVE for this solve iff (detectCuts == false) OR (targetMask != nullptr and at least one Target frame's
+  // plane is guided, see fastTimingGuided). Active: after the normal match/exposure phases every Target ordinal gets a timing outcome
+  // (FastSolveResult::timing) and its recipe is built from it: accepted/reciprocal-timed frames are clean Direct copies of their donor
+  // (no DIS, no warp); only approximate / unsupported frames use the existing direct/warp/blend repair, scored with the existing penalties.
+  // "No verified anchors" from the legacy matcher is not a refusal while active. Inactive (detectCuts on, no guided frame): legacy path,
+  // bit-identical, timing stays empty. Shot pairing is unchanged (unequal shot counts still Refuse); nothing ever crosses a paired shot.
+  bool bestEffortTiming = false;
+  // Borrowed, caller-owned, NOT retained, only read when bestEffortTiming. nullptr = no guide. Otherwise exactly nTarget contiguous
+  // planes of kFastTimingMaskBytes (= 640*360 = 230,400) bytes each, one per NATIVE Target ordinal (plane i belongs to Target ordinal i,
+  // the same ordinals as FastRoleInput::frames), TOP-DOWN (row 0 = top, the same orientation as FastRoleInput::q), 8-bit alpha
+  // (0 = no guide, 255 = full guide, i.e. clamped Target alpha x 255) at the SAME 640x360 geometry as the Q planes (area-reduced by the
+  // caller). A plane in which every byte is equal (empty, black, constant, missing alpha) is UNGUIDED for that frame (weight 1, no
+  // guide); any plane with two different byte values is GUIDED. The mask steers timing only: it never touches output RGB, alpha or a
+  // warp field. Must stay valid for the whole fastSolve call.
+  const std::uint8_t* targetMask = nullptr;
 };
+
+// 640*360: bytes of one targetMask plane.
+constexpr std::size_t kFastTimingMaskBytes = static_cast<std::size_t>(kProxyWidth) * kProxyHeight;
+
+// True when any of the nTarget planes of `targetMask` is guided (not every byte equal). nullptr / nTarget == 0 -> false. Read-only,
+// allocation-free, no cancellation (one pass of at most nTarget*230,400 bytes; stops at the first guided plane).
+bool fastTimingGuided(const std::uint8_t* targetMask, std::size_t nTarget);
+// True when fastSolve would run the timing stage for these options: bestEffortTiming && (!detectCuts || fastTimingGuided(targetMask, nTarget)).
+bool fastTimingStageActive(const FastSolveOptions& options, std::size_t nTarget);
 
 // Exact number of progress units fastSolve reports for roles of nTarget / nSource frames (frames, correlation and appearance tiles,
 // matching rows, recipe frames). Same arithmetic fastSolve uses; callers must not duplicate the tile size.
-std::uint64_t fastSolveWorkUnits(std::size_t nTarget, std::size_t nSource);
+// timingStage (default false = AE/CLI/legacy totals unchanged): pass fastTimingStageActive(options, nTarget); the active timing stage adds
+// exactly nTarget units (reported under stage "timing", before "repair").
+std::uint64_t fastSolveWorkUnits(std::size_t nTarget, std::size_t nSource, bool timingStage = false);
 
 enum class FastMethod : std::uint8_t { Direct = 0, SingleWarp = 1, DoubleWarp = 2 };
 enum class FastMatchKind : std::uint8_t { None = 0, Reciprocal = 1, Bidirectional = 2 };
@@ -139,6 +171,11 @@ struct FastCounters {
   std::uint64_t optionsScored = 0;
   std::uint64_t methodDirect = 0, methodSingleWarp = 0, methodDoubleWarp = 0;
   std::uint64_t admittedPeakBytes = 0;     // largest concurrent engine allocation admitted before allocation
+  // Timing stage (all zero when the stage did not run). Frame counts partition nTarget by FastTimingTier; timingGuided counts guided frames.
+  std::uint64_t timingGuided = 0;
+  std::uint64_t timingAccepted = 0, timingTimed = 0, timingApproximate = 0, timingInterpolated = 0, timingOpenEnd = 0, timingUnsupported = 0;
+  std::uint64_t timingShots = 0;           // paired shots scored
+  std::uint64_t timingTileSteps = 0;       // 20x20 tile steps executed (576 per paired shot)
 };
 
 struct FastTimes {  // seconds, monotonic (steady clock)
@@ -146,6 +183,32 @@ struct FastTimes {  // seconds, monotonic (steady clock)
   double exposure = 0, repair = 0;                                    // t1 -> t2 parts
   double t0ToT1 = 0;  // descriptor construction start -> match, chain, sweeps, repair flags complete
   double t0ToT2 = 0;  // descriptor construction start -> phase fitting, flagged repair, recipes and field digests complete
+  double timing = 0;  // timing stage only (0 when not run); included in t0ToT2, outside repair
+};
+
+// ---- timing outcome (transient, NOT part of the recipe text; see FastSolveResult::timing) ----------------------------------------
+//
+// One per Target ordinal when the timing stage ran. Tier meaning (host letter mapping is the host's choice):
+//   Accepted     reliable: the legacy matcher's accepted (reciprocal/bidirectional) match, used as a hard anchor in an UNGUIDED shot.
+//   Timed        reliable: both cues (gradient and luma, 20x20 tiles at 640x360, mask-weighted) chose the same positive-score Source frame
+//                and each reverse-ranks it to this Target frame; on the longest nondecreasing chain. Clean Direct, no DIS.
+//   Approximate  both cues' forward winners within one ordinal and both reverse winners within one Target ordinal of this frame (and not
+//                Timed); on the chain. Ordering donor = gradient winner; flagged, repaired from {gradient winner, luma winner}.
+//   Interpolated no usable evidence (or off the chain) BETWEEN two supported frames: donor position linearly interpolated, repaired from
+//                floor/ceil donors (blend when they differ). Flagged.
+//   OpenEnd      no usable evidence before the first / after the last supported frame of the shot: candidates "hold the neighbouring
+//                supported donor" and "play on 1:1 from it, clamped to the paired Source shot"; the better-scoring one is used. Flagged.
+//   Unsupported  the whole paired shot has no supported frame: 1:1 from the paired Source shot's first frame (clamped), flagged.
+enum class FastTimingTier : std::uint8_t { NotRun = 0, Accepted = 1, Timed = 2, Approximate = 3, Interpolated = 4, OpenEnd = 5, Unsupported = 6 };
+
+struct FastTiming {
+  FastTimingTier tier = FastTimingTier::NotRun;
+  bool guided = false;  // this Target frame's mask plane was guided (a guide actually steered its timing search)
+  // Derived convenience: tier is not Accepted/Timed, the frame is not the first of its paired Target shot, and its effective Source phase
+  // equals the preceding Target ordinal's. Phase = donorIndex[0] for direct/single warp; for a blend donorIndex[0] + (donorIndex[1] -
+  // donorIndex[0]) * (1 - blendWeight) on the persisted double (a blend whose weighted phase advances is NOT held). The host can recompute
+  // exactly this from the recipe.
+  bool held = false;
 };
 
 struct FastSolveResult {
@@ -153,6 +216,8 @@ struct FastSolveResult {
   Status status = Status::Failed;
   std::string message;
   std::vector<FastRecipe> recipes;           // one per Target ordinal (only on Ok)
+  // One per Target ordinal (only on Ok, only when the timing stage ran; empty otherwise, also after parseFastRecipe: not serialized).
+  std::vector<FastTiming> timing;
   std::vector<double> sourceExposure;        // fitted fractional Target position per Source frame (only on Ok)
   std::vector<ShotSpan> targetShots, sourceShots;  // statistic > 20
   FastCounters counters;

@@ -408,4 +408,28 @@ void buildAnalysisQ8(const float* pixels, int channels, int width, int height, b
   }
 }
 
+void buildMaskPlane8(const float* alpha, int width, int height, bool rowsBottomUp, std::uint8_t* out, bool& nonFinite) {
+  if (alpha == nullptr || out == nullptr || width <= 0 || height <= 0) throw std::runtime_error("mask plane: invalid input");
+  nonFinite = false;
+  cv::Mat a(height, width, CV_32FC1);
+  for (int y = 0; y < height; ++y) {
+    const int sy = rowsBottomUp ? height - 1 - y : y;  // output row order is top-down
+    const float* row = alpha + static_cast<std::size_t>(sy) * static_cast<std::size_t>(width);
+    float* dst = a.ptr<float>(y);
+    for (int x = 0; x < width; ++x) {
+      float v = row[x];
+      if (!std::isfinite(v)) { nonFinite = true; v = 0.0f; }
+      dst[x] = v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    }
+  }
+  cv::Mat small;
+  if (width == kProxyWidth && height == kProxyHeight) small = a;
+  else cv::resize(a, small, cv::Size(kProxyWidth, kProxyHeight), 0, 0, cv::INTER_AREA);
+  for (int y = 0; y < kProxyHeight; ++y) {
+    const float* s = small.ptr<float>(y);
+    std::uint8_t* d = out + static_cast<std::size_t>(y) * kProxyWidth;
+    for (int x = 0; x < kProxyWidth; ++x) d[x] = quantizeYf(s[x] * 255.0f);
+  }
+}
+
 }  // namespace shiftloom::ma

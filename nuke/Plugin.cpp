@@ -1,9 +1,11 @@
 // ShiftloomMotionAlign: Nuke 17.1 operator registration, knobs, the Executable Analyze lifecycle and the native render
 // path (fast-host-r3 T3; plan R6 sec. 7 binding SDK contract; NDK addendum r2 sec. 2).
 //
-// Node inputs: 0 = Target (originals), 1 = Source (generated). split_input(0)=1, split_input(1)=2 so the op inputs are
-// Target 0, Source donor A 1, Source donor B 2 (temporal copies of the SAME Source). inputContext resolves the donors to
-// the frames the saved recipe selected (independent Source start).
+// Node inputs: 0 = Target (originals), 1 = Source (generated), 2 = Match mask (optional: animated Roto alpha on the Target
+// timeline, timing only). split_input(0)=1, split_input(1)=2, split_input(2)=0 so the op inputs are Target 0, Source donor A 1,
+// Source donor B 2 (temporal copies of the SAME Source); the mask has no op input and is reached only by Analyze through
+// Execute::generateOpGraphForInput(this, 2, ...). inputContext resolves the donors to the frames the saved recipe selected
+// (independent Source start). _validate/_request/engine never touch the mask.
 //
 // Analyze (Executable): per Target frame, one native traversal of the generateOp-returned Iop feeds both the MA1E content
 // identity and the private 640x360 analysis plane (MotionAlignNuke.cpp). After the last Target frame the shared fastSolve runs;
@@ -28,6 +30,8 @@ static const char* const HELP =
 
 #include <atomic>
 #include <chrono>
+#include <exception>
+#include <thread>
 #include <cstdio>
 #include <cmath>
 #include <map>
@@ -63,6 +67,11 @@ struct ViewJob {
   mn::HostRoleCapture target, source;
   bool sourceDone = false;
   bool solved = false;
+  // Match mask (optional): wiring snapshot at the first frame of this view, one 640x360 top-down uint8 plane per Target ordinal
+  // (borrowed by fastSolve, freed right after), and the per-ordinal graph hash rechecked before publication.
+  bool maskWired = false;
+  std::vector<std::uint8_t> targetMask;
+  std::vector<std::uint64_t> maskHash;
   ma::FastSolveResult result;
 };
 
@@ -74,14 +83,65 @@ std::uint64_t physicalMemoryBytes() {
   return 0;  // unknown: arithmetic is still overflow-checked and allocation failure is a clean error
 }
 
+// Solver -> Analyze-thread hand-off (attempt-local). The solver lanes only store into these atomics (no host or NDK call).
+struct SolveProgress {
+  std::atomic<std::uint64_t> done{0};
+  std::atomic<const char*> stage{""};  // static literal supplied by the engine
+};
+
+const char* solveStageLabel(const char* stage) {
+  const std::string s = stage ? stage : "";
+  if (s == "waiting") return "Waiting for another Motion Align computation";
+  if (s == "shots") return "Finding shots";
+  if (s == "descriptors") return "Describing frames";
+  if (s == "correlation") return "Comparing Target and Source frames";
+  if (s == "matching") return "Matching frames";
+  if (s == "exposure") return "Fitting Source timing";
+  if (s == "timing") return "Timing frames";
+  if (s == "repair") return "Repairing uncertain frames";
+  return nullptr;
+}
+
+// Same pattern as the After Effects caller (runOnHelper): `work` runs on a helper thread while the calling (Analyze) thread calls
+// `pump()` about every 20 ms; pump() returns true to cancel, which sets the attempt-local cancel flag. The helper is always joined,
+// also when pump() throws.
+template <class P, class F>
+void runOnHelper(std::atomic<bool>& cancel, P&& pump, F&& work) {
+  std::exception_ptr ep;
+  std::atomic<bool> finished{false};
+  std::thread worker([&] {
+    try {
+      work();
+    } catch (...) {
+      ep = std::current_exception();
+    }
+    finished.store(true, std::memory_order_release);
+  });
+  try {
+    while (!finished.load(std::memory_order_acquire)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      if (pump()) cancel.store(true, std::memory_order_relaxed);
+    }
+  } catch (...) {
+    cancel.store(true, std::memory_order_relaxed);
+    worker.join();
+    throw;
+  }
+  worker.join();
+  if (ep) std::rethrow_exception(ep);
+}
+
 class MotionAlignNuke : public Iop, Executable {
 public:
   explicit MotionAlignNuke(Node* node) : Iop(node), Executable(this) {}
 
-  int minimum_inputs() const override { return 2; }
-  int maximum_inputs() const override { return 2; }
-  int split_input(int n) const override { return n == 1 ? 2 : 1; }
-  const char* input_label(int n, char*) const override { return n == 0 ? "Target" : "Source"; }
+  // Three visible node inputs; the third (Match mask) is optional (inputs from optional_input() up to minimum_inputs() are drawn optional).
+  int minimum_inputs() const override { return 3; }
+  int maximum_inputs() const override { return 3; }
+  int optional_input() const override { return 2; }
+  // Node input -> number of op inputs: Target 1 (flat 0), Source 2 (flat 1,2), Match mask 0 (no op input; flat indices are unchanged).
+  int split_input(int n) const override { return n == 1 ? 2 : (n == 2 ? 0 : 1); }
+  const char* input_label(int n, char*) const override { return n == 0 ? "Target" : (n == 1 ? "Source" : "Match mask"); }
   const char* Class() const override { return CLASS; }
   const char* node_help() const override { return HELP; }
 
@@ -131,7 +191,7 @@ public:
         if (!currentInputsMatch(*job.view)) _stateWhy = "the connected inputs changed since the last analysis; run Analyze again";
         else {
           try {
-            mn::verifyLiveBindings(job);
+            (void)mn::verifyLiveBindings(job);  // a v3 hash change is deferred to the render's pixel-identity check
           } catch (const std::exception& e) {
             _stateWhy = e.what();
           }
@@ -181,11 +241,15 @@ public:
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY);
     PyScript_knob(f, "nukescripts.render_panel([nuke.thisNode()], False)\n", "analyze", "Analyze");
     Button(f, "abort", "Abort");
+    Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
+    SetFlags(f, Knob::NO_ANIMATION);
+    Tooltip(f, "Off (default): each of Target and Source is analysed as one single shot. On: shot cuts are detected automatically in both. Used by the next Analyze; an existing result is not changed.");
     String_knob(f, &_recipe, "recipe");  // saved automatic record (base64 text); written only by a complete Analyze
     SetFlags(f, Knob::INVISIBLE);
   }
 
   int knob_changed(Knob* k) override {
+    if (k == &Knob::showPanel && !_analyzing.load() && refreshStatusFromRecord()) return 1;  // Status rebuilt from the saved record
     if (k && std::string(k->name()) == "abort") {
       _cancel.store(true);
       abort();  // cooperative: aborted() is polled on every acquired row and by the solver
@@ -201,6 +265,7 @@ public:
   void beginExecuting() override {
     Executable::beginExecuting();
     _cancel.store(false);
+    _ended = false;  // a new execution: the cancel/failure terminal state of a previous one no longer applies
     _views.clear();
     _fpsReady = false;
     _colorReady = false;
@@ -213,6 +278,8 @@ public:
     _solveSeconds = _witnessSeconds = _encodeSeconds = 0;
     _repFrames[0] = _repFrames[1] = 0;
     _summaryDone = false;
+    _lastFraction = 0.0;
+    _runDetectCuts = _detectCuts;  // the mode bound for this whole Analyze (later edits apply to the next one)
     _analyzing.store(true);
   }
 
@@ -225,6 +292,9 @@ public:
   }
 
   void execute() override {
+    // After a cancelled/failed Analyze the host may call execute() again for the next frame, even after endExecuting(). That execution is
+    // already diagnosed (Status/error set, state released, saved record untouched): do nothing, so the specific outcome is not replaced.
+    if (_ended) return;
     std::string failure;
     try {
       step();
@@ -293,6 +363,15 @@ private:
            s->format().height() == vr.sourceFormat[1];
   }
 
+  // Status after save/reopen: derived from the saved record (UI thread, panel open). Leaves "analysis required" when there is none.
+  bool refreshStatusFromRecord() {
+    std::string why;
+    const StatePtr st = recordNow(why);
+    if (!st) return false;
+    setStatus(mn::describeRecord(*st) + "; colour: Nuke linear only");
+    return true;
+  }
+
   void setStatus(const std::string& text) {
     if (Knob* k = knob("status")) k->set_text(text.c_str());
   }
@@ -315,12 +394,21 @@ private:
   }
 
   void cleanup() {
+    _ended = true;  // terminal for this execution (cancel or diagnosed failure); cleared only by the next beginExecuting()
     _acq.reset();
     _views.clear();
     _frameBuffer = std::vector<float>();
   }
 
   bool cancelled() const { return _cancel.load() || aborted(); }
+
+  // Monotonic: the bar never moves backwards (also across views).
+  void emitFraction(double f) {
+    if (f > _lastFraction) {
+      _lastFraction = f;
+      progressFraction(f);
+    }
+  }
 
   void step() {
     if (!_acq) throw mn::HostAcquireError("analysis was not started");
@@ -352,17 +440,35 @@ private:
       const mn::HostFrameAcquirer::Probe sp = _acq->probe(1, frame, view);
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
-      // Admission before any allocation: both roles' Q planes plus one native frame buffer.
+      // Admission before any allocation, counted once each: plane storage still retained by other views of this Analyze (Q planes, mask
+      // planes), this view's Q planes, the one native frame buffer (RGBA32F, 16 bytes/pixel), and for a Match mask its planes plus two
+      // live one-channel float rasters (the reused buffer growing while the old one is alive, and the resampler's full-size copy).
       const std::uint64_t frames = static_cast<std::uint64_t>(vj.targetRange.count()) + static_cast<std::uint64_t>(vj.sourceRange.count());
       const std::uint64_t qBytes = ma::checkedMul(frames, kQBytes);
-      const std::uint64_t frameBytes = ma::checkedMul(ma::checkedMul(static_cast<std::uint64_t>(std::max(tp.width, sp.width)), static_cast<std::uint64_t>(std::max(tp.height, sp.height))), 16);
-      const std::uint64_t need = ma::checkedAdd(qBytes, frameBytes);
+      std::uint64_t frameBytes = ma::checkedMul(ma::checkedMul(static_cast<std::uint64_t>(std::max(tp.width, sp.width)), static_cast<std::uint64_t>(std::max(tp.height, sp.height))), 16);
+      // Optional Match mask: wiring snapshot, then its planes (nTarget x 230,400 bytes) and its one-channel raster join the admission.
+      std::uint64_t maskBytes = 0, maskRasters = 0;
+      std::uint64_t retained = 0;
+      for (const auto& kv : _views) {
+        if (&kv.second == &vj) continue;
+        retained = ma::checkedAdd(retained, ma::checkedAdd(static_cast<std::uint64_t>(kv.second.targetQ.size()),
+                                                           ma::checkedAdd(static_cast<std::uint64_t>(kv.second.sourceQ.size()), static_cast<std::uint64_t>(kv.second.targetMask.size()))));
+      }
+      vj.maskWired = _acq->maskConnected();
+      if (vj.maskWired) {
+        const mn::HostFrameAcquirer::MaskFrame mp = _acq->probeMask(frame, view);
+        if (!mp.haveHash) throw mn::HostAcquireError("the Match mask has no meaningful hash; nothing was analysed");
+        maskBytes = ma::checkedMul(static_cast<std::uint64_t>(vj.targetRange.count()), ma::kFastTimingMaskBytes);
+        maskRasters = ma::checkedMul(ma::checkedMul(ma::checkedMul(static_cast<std::uint64_t>(mp.width), static_cast<std::uint64_t>(mp.height)), 4), 2);
+      }
+      const std::uint64_t need = ma::checkedAdd(ma::checkedAdd(ma::checkedAdd(retained, qBytes), ma::checkedAdd(maskBytes, maskRasters)), frameBytes);
       const std::uint64_t phys = physicalMemoryBytes();
       if (phys != 0 && need > phys / 2)
         throw mn::HostAcquireError("not enough memory for this analysis (" + std::to_string(need) + " bytes of analysis planes and frame buffer)");
       try {
         vj.targetQ.resize(static_cast<std::size_t>(ma::checkedMul(static_cast<std::uint64_t>(vj.targetRange.count()), kQBytes)));
         vj.sourceQ.resize(static_cast<std::size_t>(ma::checkedMul(static_cast<std::uint64_t>(vj.sourceRange.count()), kQBytes)));
+        if (vj.maskWired) vj.targetMask.assign(static_cast<std::size_t>(maskBytes), 0);
       } catch (const std::bad_alloc&) {
         throw mn::HostAcquireError("not enough memory for the analysis planes (" + std::to_string(qBytes) + " bytes)");
       }
@@ -389,7 +495,7 @@ private:
         const mn::AcquiredFrame af = _acq->acquire(req);
         vj.source.add(af);
         vj.sourceMeta.push_back(af.meta);
-        progressFraction(0.4 * static_cast<double>(idx + 1) / total);
+        emitFraction(0.4 * static_cast<double>(idx + 1) / total);
       }
       vj.sourceDone = true;
     }
@@ -410,12 +516,18 @@ private:
       const mn::AcquiredFrame af = _acq->acquire(req);
       vj.target.add(af);
       vj.targetMeta.push_back(af.meta);
-      progressFraction(0.4 * static_cast<double>(scount + idx + 1) / total);
+      if (vj.maskWired) {
+        // Same native Target frame/view; the alpha plane and its graph hash are captured for the timing stage and the publication recheck.
+        const mn::HostFrameAcquirer::MaskFrame mf =
+            _acq->acquireMask(af.meta, frame, view, _frameBuffer, vj.targetMask.data() + static_cast<std::size_t>(idx) * ma::kFastTimingMaskBytes);
+        vj.maskHash.push_back(mf.hash);
+      }
+      emitFraction(0.4 * static_cast<double>(scount + idx + 1) / total);
     }
     if (static_cast<std::int64_t>(vj.target.frames.size()) < tcount) return;
 
     // ---- whole range captured for this view: solve --------------------------------------------------------------
-    progressMessage("Matching and repairing flagged frames");
+    progressMessage("Preparing the solve");
     ma::FastRoleInput ti, si;
     ti.frames = vj.targetMeta;
     si.frames = vj.sourceMeta;
@@ -424,9 +536,33 @@ private:
     ti.analysisIdentity = _color.identity;
     si.analysisIdentity = _color.identity;
     ma::FastSolveOptions opt;
-    opt.cancelRequested = [this]() { return cancelled(); };  // atomics + aborted(): no host or knob mutation on solver workers
+    opt.detectCuts = _runDetectCuts;
+    opt.bestEffortTiming = true;  // Nuke always opts in: single shot -> every frame labelled; with cuts -> only when a guided mask frame exists
+    opt.targetMask = vj.maskWired ? vj.targetMask.data() : nullptr;  // borrowed for this call only
+    // Solver lanes touch only these attempt-local atomics; the Analyze thread (below) owns every host call and polls cancelled().
+    std::atomic<bool> solveCancel{false};
+    SolveProgress prog;
+    opt.cancelRequested = [&solveCancel]() { return solveCancel.load(std::memory_order_relaxed); };
+    opt.progress = [&prog](const char* stage, std::uint64_t d, std::uint64_t) {
+      prog.stage.store(stage, std::memory_order_relaxed);
+      std::uint64_t cur = prog.done.load(std::memory_order_relaxed);
+      while (d > cur && !prog.done.compare_exchange_weak(cur, d, std::memory_order_relaxed)) {}
+    };
+    const std::uint64_t solveUnits =
+        std::max<std::uint64_t>(1, ma::fastSolveWorkUnits(static_cast<std::size_t>(tcount), static_cast<std::size_t>(scount), ma::fastTimingStageActive(opt, static_cast<std::size_t>(tcount))));
+    const char* shownStage = nullptr;
     const auto tSolve0 = std::chrono::steady_clock::now();
-    ma::FastSolveResult r = ma::fastSolve(ti, si, opt);
+    ma::FastSolveResult r;
+    runOnHelper(solveCancel, [&]() {
+      const char* st = prog.stage.load(std::memory_order_relaxed);
+      if (st != shownStage) {
+        shownStage = st;
+        if (const char* label = solveStageLabel(st)) progressMessage("%s", label);
+      }
+      const std::uint64_t d = std::min(prog.done.load(std::memory_order_relaxed), solveUnits);
+      emitFraction(0.4 + 0.5 * static_cast<double>(d) / static_cast<double>(solveUnits));  // real cumulative units, ends at 0.9, never 100%
+      return cancelled();
+    }, [&]() { r = ma::fastSolve(ti, si, opt); });
     _solveSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tSolve0).count();
     switch (r.status) {
       case ma::FastSolveResult::Status::Ok: break;
@@ -434,11 +570,13 @@ private:
       case ma::FastSolveResult::Status::Refused: throw mn::HostAcquireError("refused: " + r.message);
       default: throw mn::HostAcquireError(r.message.empty() ? std::string("the solver failed") : r.message);
     }
+    if (!r.timing.empty() && static_cast<std::int64_t>(r.timing.size()) != tcount) throw mn::HostAcquireError("the solver returned incomplete timing data");
     vj.result = std::move(r);
     vj.solved = true;
+    vj.targetMask = std::vector<std::uint8_t>();
     vj.targetQ = std::vector<std::uint8_t>();
     vj.sourceQ = std::vector<std::uint8_t>();
-    progressFraction(0.9);
+    emitFraction(0.9);
 
     const std::set<int>& expected = views();
     bool all = !expected.empty() ? true : (_views.size() == 1);
@@ -461,8 +599,12 @@ private:
       ViewJob& vj = kv.second;
       const auto tW0 = std::chrono::steady_clock::now();
       auto check = [&](bool isTarget, int opInput, const mn::HostRange& range, const mn::HostRoleCapture& cap, const std::vector<ma::FrameMeta>& metas) {
-        if (cap.local.size() != cap.frames.size() || metas.size() != cap.frames.size())
+        if (cap.local.size() != cap.frames.size() || metas.size() != cap.frames.size() || cap.frameIdentity.size() != cap.frames.size() ||
+            static_cast<std::int64_t>(cap.frames.size()) != range.count())
           throw mn::HostAcquireError(std::string("the ") + (isTarget ? "Target" : "Source") + " capture is incomplete; nothing was published");
+        for (std::size_t i = 0; i < cap.frames.size(); ++i)
+          if (cap.frames[i] != range.first + static_cast<std::int64_t>(i))
+            throw mn::HostAcquireError(std::string("the ") + (isTarget ? "Target" : "Source") + " capture is out of order; nothing was published");
         for (std::size_t i = 0; i < cap.frames.size(); ++i) {
           const mn::HostFrameAcquirer::Witness w = fresh.publicationWitness(opInput, cap.frames[i], vj.view, metas[i], range, cap.local[i].haveHash, cap.local[i].hash);
           if (w.representativeFrame) ++_repFrames[isTarget ? 0 : 1];  // counted once per frame in the report
@@ -470,6 +612,16 @@ private:
       };
       check(true, 0, vj.targetRange, vj.target, vj.targetMeta);
       check(false, 1, vj.sourceRange, vj.source, vj.sourceMeta);
+      // Match mask: still wired as captured and every Target ordinal's graph hash unchanged (graph only, no pixel read).
+      if (fresh.maskConnected() != vj.maskWired) throw mn::HostAcquireError("the Match mask connection changed during analysis; nothing was published");
+      if (vj.maskWired) {
+        if (vj.maskHash.size() != vj.target.frames.size()) throw mn::HostAcquireError("the Match mask capture is incomplete; nothing was published");
+        for (std::size_t i = 0; i < vj.target.frames.size(); ++i) {
+          const mn::HostFrameAcquirer::MaskFrame mf = fresh.probeMask(vj.target.frames[i], vj.view);
+          if (!mf.haveHash || mf.hash != vj.maskHash[i])
+            throw mn::HostAcquireError("the Match mask changed at Target frame " + std::to_string(vj.target.frames[i]) + " during analysis; nothing was published");
+        }
+      }
       _witnessSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tW0).count();
       mn::ViewRecord vr;
       vr.view = vj.view;
@@ -482,6 +634,8 @@ private:
       vr.sourceFormat[0] = vj.sourceFormat[0]; vr.sourceFormat[1] = vj.sourceFormat[1];
       for (const mn::HostLocalIdentity& l : vj.target.local) vr.targetHash.push_back(l.hash);
       for (const mn::HostLocalIdentity& l : vj.source.local) vr.sourceHash.push_back(l.hash);
+      vr.targetDigest = vj.target.frameIdentity;
+      vr.sourceDigest = vj.source.frameIdentity;
       vr.result = std::move(vj.result);
       records.push_back(std::move(vr));
     }
@@ -494,14 +648,13 @@ private:
         throw mn::HostAcquireError("the script colour management changed during analysis; nothing was published");
     }
     const auto tE0 = std::chrono::steady_clock::now();
-    const std::string text = mn::encodeRecord(_color.color, _color.identity, records);
+    const std::string text = mn::encodeRecord(_color.color, _color.identity, _fps, records);
     // Round trip before writing: the text must parse and match the live policy, otherwise nothing is published.
     std::string why;
-    if (!mn::loadRecord(text, why)) throw mn::HostAcquireError("the new record failed its own check: " + why);
+    const std::shared_ptr<const mn::RecordState> checked = mn::loadRecord(text, why);
+    if (!checked) throw mn::HostAcquireError("the new record failed its own check: " + why);
 
-    const ma::FastCounters& c = records.front().result.counters;
-    std::string msg = "analysed " + std::to_string(c.targetFrames) + " Target / " + std::to_string(c.sourceFrames) + " Source frames: " + std::to_string(c.methodDirect) +
-                      " direct, " + std::to_string(c.methodSingleWarp) + " single warp, " + std::to_string(c.methodDoubleWarp) + " blend (" + std::to_string(c.flagged) + " flagged)";
+    std::string msg = mn::describeRecord(*checked) + "; detect cuts " + (_runDetectCuts ? "on" : "off");
     Knob* rk = knob("recipe");
     if (!rk) throw mn::HostAcquireError("the record knob is unavailable");
     rk->set_text(text.c_str());
@@ -511,11 +664,13 @@ private:
       msg += "; " + std::to_string(_repFrames[0] + _repFrames[1]) + " frame(s) returned a representative frame (graph checks passed)";
     emitSummary("completed");
     setStatus(msg + "; colour: Nuke linear only");
-    progressFraction(1.0);
+    emitFraction(1.0);
   }
 
   std::string _status = "analysis required";
   std::string _recipe;
+  bool _detectCuts = false;     // saved knob; Nuke default is one single shot
+  bool _runDetectCuts = false;  // snapshot taken at beginExecuting
   std::atomic<bool> _cancel{false};
   mutable std::atomic<bool> _analyzing{false};
   std::unique_ptr<mn::HostFrameAcquirer> _acq;
@@ -523,6 +678,8 @@ private:
   double _solveSeconds = 0, _witnessSeconds = 0, _encodeSeconds = 0;
   unsigned _repFrames[2] = {0, 0};
   bool _summaryDone = true;
+  bool _ended = false;  // set by cleanup() (Analyze thread only); execute() is not thread safe
+  double _lastFraction = 0.0;
   std::map<int, ViewJob> _views;
   std::vector<float> _frameBuffer;
   mn::AnalysisColorBinding _color;

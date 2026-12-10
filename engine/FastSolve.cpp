@@ -279,13 +279,13 @@ struct Aborted {};
 template <class F>
 class RangeBody : public cv::ParallelLoopBody {
  public:
-  RangeBody(Ctx& c, F& f) : c_(c), f_(f) {}
+  RangeBody(Ctx& c, F& f, bool count) : c_(c), f_(f), count_(count) {}
   void operator()(const cv::Range& r) const override {
     for (int k = r.start; k < r.end; ++k) {
       if (c_.poll()) return;
       try {
         f_(k);
-        c_.units(1);
+        if (count_) c_.units(1);
       } catch (const std::exception& e) {
         c_.fail(e.what());
         return;
@@ -299,15 +299,17 @@ class RangeBody : public cv::ParallelLoopBody {
  private:
   Ctx& c_;
   F& f_;
+  bool count_;
 };
 
 // One top-level OpenCV parallel region over [0,count); each index has a single writer. Throws Aborted afterwards when the
 // run was cancelled or failed.
+// countUnits=false: the region reports no progress units itself (the caller accounts for its own work).
 template <class F>
-void parallelFor(Ctx& c, int count, F body) {
+void parallelFor(Ctx& c, int count, F body, bool countUnits = true) {
   if (count <= 0) return;
   if (c.poll()) throw Aborted{};
-  RangeBody<F> b(c, body);
+  RangeBody<F> b(c, body, countUnits);
   cv::parallel_for_(cv::Range(0, count), b, static_cast<double>(count));
   if (c.abort.load()) throw Aborted{};
 }
@@ -506,7 +508,7 @@ struct MatchOut {
 // Returns an empty string on success, otherwise the refusal reason.
 // Polls cancellation inside the long serial loops and reports 2n + m units: n rows scored, m columns reduced, n sweep rows + anchors
 // (every non-anchor row belongs to exactly one interval). Result values and accumulation order are unchanged.
-std::string runMatch(Ctx& cx, const float* score, const float* fwd, const float* chk, int n, int m, MatchOut& o) {
+std::string runMatch(Ctx& cx, const float* score, const float* fwd, const float* chk, int n, int m, MatchOut& o, bool allowNoAnchors = false) {
   std::uint64_t pending = 0;  // units completed since the last report
   auto tick = [&](std::uint64_t k) {  // call after completing k units
     pending += k;
@@ -633,7 +635,12 @@ std::string runMatch(Ctx& cx, const float* score, const float* fwd, const float*
   std::vector<int> known;
   for (int i = 0; i < n; ++i)
     if (o.choice[static_cast<std::size_t>(i)] >= 0) known.push_back(i);
-  if (known.empty()) return "No verified anchors";
+  if (known.empty()) {
+    if (!allowNoAnchors) return "No verified anchors";
+    o.display = o.choice;  // all -1: the opted-in timing stage does not use display donors
+    cx.units(pending);
+    return std::string();
+  }
   for (std::size_t k = 1; k < known.size(); ++k)
     if (!(o.choice[static_cast<std::size_t>(known[k])] > o.choice[static_cast<std::size_t>(known[k - 1])])) return "Inconsistent sequence";
   o.display = o.choice;
@@ -652,12 +659,25 @@ std::string runMatch(Ctx& cx, const float* score, const float* fwd, const float*
 
 }  // namespace
 
-std::uint64_t fastSolveWorkUnits(std::size_t nT, std::size_t nS) {
+std::uint64_t fastSolveWorkUnits(std::size_t nT, std::size_t nS, bool timingStage) {
   const std::uint64_t n = nT, m = nS;
   const std::uint64_t tiles = ((n + kTile - 1) / kTile) * ((m + kTile - 1) / kTile);
   // shots (n-1 + m-1) + descriptors (n + m) + correlation tiles + matching (2n + m) + exposure (bands n + m, tiles, n-1 intervals, m fits)
   // + recipe frames (n)
-  return (n - 1) + (m - 1) + (n + m) + tiles + (2 * n + m) + (n + m) + tiles + (n - 1) + m + n;
+  return (n - 1) + (m - 1) + (n + m) + tiles + (2 * n + m) + (n + m) + tiles + (n - 1) + m + n + (timingStage ? n : 0);
+}
+
+bool fastTimingGuided(const std::uint8_t* mask, std::size_t nTarget) {
+  if (mask == nullptr) return false;
+  for (std::size_t i = 0; i < nTarget; ++i) {
+    const std::uint8_t* p = mask + i * kQ;
+    if (std::memcmp(p + 1, p, kQ - 1) != 0) return true;  // p[k+1] != p[k] somewhere: two different byte values
+  }
+  return false;
+}
+
+bool fastTimingStageActive(const FastSolveOptions& o, std::size_t nTarget) {
+  return o.bestEffortTiming && (!o.detectCuts || fastTimingGuided(o.targetMask, nTarget));
 }
 
 namespace {
@@ -738,7 +758,12 @@ FastComputeRegion::~FastComputeRegion() {
 
 namespace {
 
+// Effective Source phase of a recipe: direct/single warp = donor0; blend = donor0 + (donor1 - donor0) * (1 - weight on donor0), evaluated
+// on the persisted double weight exactly as a reader of the recipe would.
+inline double blendPhase(int d0, int d1, double weightOnDonor0) { return d0 + static_cast<double>(d1 - d0) * (1.0 - weightOnDonor0); }
+
 struct RepairOption {
+  double phase = 0.0;  // effective Source phase (see blendPhase)
   double score = 0.0;
   FastMethod method = FastMethod::Direct;
   int donors[2] = {-1, -1};
@@ -792,9 +817,17 @@ struct FrameRepairResult {
   std::uint64_t dis = 0, options = 0;
 };
 
-// Original flagged repair for Target frame i (repair.py): lo/hi = Target shot, gl/gh = paired Source shot.
-FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh, int jold, const FastSolveOptions&, Ctx& c) {
-  FrameRepairResult res;
+// Candidate Source donors for one repaired Target frame. `indices` are scored in order (direct + single warp each); when pre/post
+// (positions in `indices`) are both >= 0 a temporally bracketing blend of the two warped donors is scored too, weight u on `post`.
+struct RepairCands {
+  std::vector<int> indices;
+  int pre = -1, post = -1;
+  double u = 0.0;
+};
+
+// Original candidate selection (repair.py): lo/hi = Target shot, gl/gh = paired Source shot. Unchanged legacy arithmetic.
+RepairCands legacyCandidates(const Repairer& R, int i, int lo, int hi, int gl, int gh, int jold) {
+  RepairCands rc;
   const std::vector<double>& exposure = R.exposure;
   std::vector<int> js;
   for (int j = gl; j < gh; ++j) js.push_back(j);
@@ -812,6 +845,32 @@ FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh
     if (lowB <= e && e <= highB && std::find(indices.begin(), indices.end(), jold) == indices.end()) indices.push_back(jold);
   }
   if (indices.empty()) indices.push_back(js[0]);
+  // Temporally bracketing pair (positions in `indices`): the nearest exposure before and after the Target frame.
+  int pre = -1, post = -1;
+  for (std::size_t q = 0; q < indices.size(); ++q) {
+    const double e = exposure[static_cast<std::size_t>(indices[q])];
+    if (e < i && (pre < 0 || e > exposure[static_cast<std::size_t>(indices[static_cast<std::size_t>(pre)])])) pre = static_cast<int>(q);
+    if (e > i && (post < 0 || e < exposure[static_cast<std::size_t>(indices[static_cast<std::size_t>(post)])])) post = static_cast<int>(q);
+  }
+  if (pre >= 0 && post >= 0) {
+    const double ej = exposure[static_cast<std::size_t>(indices[static_cast<std::size_t>(pre)])];
+    const double ek = exposure[static_cast<std::size_t>(indices[static_cast<std::size_t>(post)])];
+    rc.u = (i - ej) / (ek - ej);
+  }
+  rc.pre = pre;
+  rc.post = post;
+  rc.indices = std::move(indices);
+  return rc;
+}
+
+// Scores the candidates for Target frame i (lo/hi = its Target shot) and selects the best option. `mask` (nullable, 640*360 top-down u8
+// alpha of this frame) re-weights the Target-only scoring map for SELECTION only; a zero total falls back to the unweighted map. Never
+// touches a pixel or field. nullptr = legacy arithmetic.
+// minPhase: only options whose effective phase is >= minPhase may be selected (all candidates are still evaluated: an eligible blend needs both
+// fields). -infinity = every option eligible = legacy selection.
+FrameRepairResult repairScore(Repairer& R, int i, int lo, int hi, const RepairCands& rc, const std::uint8_t* mask, double minPhase, Ctx& c) {
+  FrameRepairResult res;
+  const std::vector<int>& indices = rc.indices;
 
   // Target-only scoring data: motion weights (frame-i same-shot), feature, weighted [::2,::2] lattice.
   cv::Mat target(kH, kW, CV_8UC1, const_cast<std::uint8_t*>(R.T.plane(i)));
@@ -836,6 +895,22 @@ FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh
   for (int y = 0; y < kH; y += 2) {
     const float* wp = weight.ptr<float>(y);
     for (int x = 0; x < kW; x += 2) wsum += wp[x];
+  }
+  if (mask != nullptr) {
+    cv::Mat masked(kH, kW, CV_32F);
+    double msum = 0.0;
+    for (int y = 0; y < kH; ++y) {
+      const float* wp = weight.ptr<float>(y);
+      float* mp = masked.ptr<float>(y);
+      const std::uint8_t* qp = mask + static_cast<std::size_t>(y) * kW;
+      for (int x = 0; x < kW; ++x) mp[x] = wp[x] * (static_cast<float>(qp[x]) * (1.0f / 255.0f));
+      if ((y & 1) == 0)
+        for (int x = 0; x < kW; x += 2) msum += mp[x];
+    }
+    if (msum > 1e-9) {
+      weight = masked;
+      wsum = msum;
+    }
   }
   auto score = [&](const cv::Mat& im) {
     const cv::Mat f = Repairer::feature(im);
@@ -866,12 +941,14 @@ FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh
     RepairOption direct;
     direct.score = score(donor);
     direct.method = FastMethod::Direct;
+    direct.phase = j;
     direct.donors[0] = j;
     direct.image = donor;
     options.push_back(std::move(direct));
     RepairOption warped;
     warped.score = score(aligned) * 1.01;
     warped.method = FastMethod::SingleWarp;
+    warped.phase = j;
     warped.donors[0] = j;
     warped.field[0] = field;
     warped.image = aligned;
@@ -879,16 +956,10 @@ FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh
     options.push_back(std::move(warped));
   }
   // Temporally bracketing pair: both donors warped into the Target coordinates first, then blended.
-  int pre = -1, post = -1;  // positions in `indices`
-  for (std::size_t q = 0; q < indices.size(); ++q) {
-    const double e = exposure[static_cast<std::size_t>(indices[q])];
-    if (e < i && (pre < 0 || e > exposure[static_cast<std::size_t>(indices[static_cast<std::size_t>(pre)])])) pre = static_cast<int>(q);
-    if (e > i && (post < 0 || e < exposure[static_cast<std::size_t>(indices[static_cast<std::size_t>(post)])])) post = static_cast<int>(q);
-  }
-  if (pre >= 0 && post >= 0) {
+  if (rc.pre >= 0 && rc.post >= 0) {
+    const int pre = rc.pre, post = rc.post;
     const int j = indices[static_cast<std::size_t>(pre)], k = indices[static_cast<std::size_t>(post)];
-    const double ej = exposure[static_cast<std::size_t>(j)], ek = exposure[static_cast<std::size_t>(k)];
-    const double u = (i - ej) / (ek - ej);
+    const double u = rc.u;
     const RepairOption& p = options[static_cast<std::size_t>(motionOpt[static_cast<std::size_t>(pre)])];
     const RepairOption& q = options[static_cast<std::size_t>(motionOpt[static_cast<std::size_t>(post)])];
     cv::Mat blended;
@@ -901,13 +972,17 @@ FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh
     b.field[0] = p.field[0];
     b.field[1] = q.field[0];
     b.alpha = 1.0 - u;
+    b.phase = blendPhase(j, k, b.alpha);
     options.push_back(std::move(b));
   }
   res.options = options.size();
   res.candidates = static_cast<std::uint32_t>(indices.size());
-  std::size_t bi = 0;
-  for (std::size_t k = 1; k < options.size(); ++k)
-    if (options[k].score < options[bi].score) bi = k;  // first minimum
+  std::size_t bi = options.size();
+  for (std::size_t k = 0; k < options.size(); ++k) {
+    if (options[k].phase < minPhase) continue;
+    if (bi == options.size() || options[k].score < options[bi].score) bi = k;  // first minimum among the eligible options
+  }
+  if (bi == options.size()) throw std::runtime_error("timing: no option at or after the preceding Source phase");
   const RepairOption& best = options[bi];
   res.method = best.method;
   res.donors[0] = best.donors[0];
@@ -919,6 +994,10 @@ FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh
   return res;
 }
 
+FrameRepairResult repairFrame(Repairer& R, int i, int lo, int hi, int gl, int gh, int jold, const FastSolveOptions&, Ctx& c) {
+  return repairScore(R, i, lo, hi, legacyCandidates(R, i, lo, hi, gl, gh, jold), nullptr, -std::numeric_limits<double>::infinity(), c);
+}
+
 int shotIndexOf(const std::vector<ShotSpan>& shots, int i) {
   for (std::size_t s = 0; s < shots.size(); ++s)
     if (static_cast<int>(shots[s].begin) <= i && i < static_cast<int>(shots[s].end)) return static_cast<int>(s);
@@ -926,6 +1005,460 @@ int shotIndexOf(const std::vector<ShotSpan>& shots, int i) {
 }
 
 void releaseVec(std::vector<float>& v) { std::vector<float>().swap(v); }
+
+// ---- best-effort timing stage (Match mask R3) -------------------------------------------------------------------------------------
+//
+// Cues are computed on the whole 640x360 Q plane in 20x20 tiles (32 x 18 = 576 tiles). Per tile and frame: the signed central gradient
+// (gx, gy; one-sided at the image border; taken from the unmasked plane before any weighting) and the luma. Per Target/Source pair and
+// tile: the Target-mask-weighted cosine of the gradient vectors (cue 1) and of the weighted-mean-centred luma (cue 2); a tile whose
+// either vector is flat contributes 0. Pair score of a cue = sum_t Wt * max(cos,0)^4 / sum_t Wt, Wt = the tile's summed Target weight
+// (400 when the Target frame is unguided; tiles with Wt == 0 are skipped). The Source has no mask. No spatial shift is searched.
+
+constexpr int kTT = 20;                              // tile edge
+constexpr int kTilesX = kW / kTT, kTilesY = kH / kTT;
+constexpr int kTimingTiles = kTilesX * kTilesY;      // 576
+constexpr int kTG = 2 * kTT * kTT;                   // 800 gradient values per tile
+constexpr int kTL = kTT * kTT;                       // 400 luma values per tile
+constexpr int kTD = kTG + kTL;                       // 1200
+constexpr double kFlatMeanSq = 1e-4;                 // mean square (per weighted element) at or below which a tile vector is flat
+constexpr int kRowBlock = 16, kColBlock = 64;
+static_assert(kW % kTT == 0 && kH % kTT == 0, "the proxy must tile exactly");
+
+// Gradient of the tile at (x0,y0): gx -> g[0..400), gy -> g[400..800), both in pixel units per pixel.
+void tileGradient(const std::uint8_t* q, int x0, int y0, float* g) {
+  float* gx = g;
+  float* gy = g + kTL;
+  for (int yy = 0; yy < kTT; ++yy) {
+    const int y = y0 + yy;
+    const std::uint8_t* row = q + static_cast<std::size_t>(y) * kW;
+    for (int xx = 0; xx < kTT; ++xx) {
+      const int x = x0 + xx;
+      float dx, dy;
+      if (x == 0) dx = static_cast<float>(row[1]) - row[0];
+      else if (x == kW - 1) dx = static_cast<float>(row[kW - 1]) - row[kW - 2];
+      else dx = (static_cast<float>(row[x + 1]) - row[x - 1]) * 0.5f;
+      if (y == 0) dy = static_cast<float>(row[x + kW]) - row[x];
+      else if (y == kH - 1) dy = static_cast<float>(row[x]) - row[x - kW];
+      else dy = (static_cast<float>(row[x + kW]) - row[x - kW]) * 0.5f;
+      gx[yy * kTT + xx] = dx;
+      gy[yy * kTT + xx] = dy;
+    }
+  }
+}
+void tileLuma(const std::uint8_t* q, int x0, int y0, float* l) {
+  for (int yy = 0; yy < kTT; ++yy) {
+    const std::uint8_t* row = q + static_cast<std::size_t>(y0 + yy) * kW + x0;
+    for (int xx = 0; xx < kTT; ++xx) l[yy * kTT + xx] = static_cast<float>(row[xx]);
+  }
+}
+inline double cosPow4(double c) {
+  if (!(c > 0.0)) return 0.0;
+  const double c2 = c * c;
+  return c2 * c2;
+}
+
+// Scores every (Target tb+i, Source sb+j) pair of one paired shot. G (gradient cue) and L (luma cue): nt*ns floats, row i = Target i.
+// Source frames are shared by all Targets, so Source features are built once per tile; Target frames build once per tile too.
+void timingScores(Ctx& c, const RoleView& T, const RoleView& S, int tb, int nt, int sb, int ns, const std::uint8_t* mask,
+                  const std::vector<std::uint8_t>& guided, const std::vector<std::uint8_t>& need, std::vector<float>& G, std::vector<float>& L) {
+  bool anyGuided = false;
+  for (int i = 0; i < nt; ++i)
+    if (guided[static_cast<std::size_t>(tb + i)]) { anyGuided = true; break; }
+  const std::size_t unt = static_cast<std::size_t>(nt), uns = static_cast<std::size_t>(ns);
+  std::vector<float> tFeat(unt * kTD), tW(anyGuided ? unt * kTL : 0);
+  std::vector<float> sGrad(uns * kTG), sLuma(uns * kTL), sGrad2(anyGuided ? uns * kTG : 0), sLuma2(anyGuided ? uns * kTL : 0);
+  std::vector<float> invG(uns), invL(uns);
+  std::vector<double> tWt(unt), tNa(unt), tVa(unt), wsum(unt, 0.0);
+  std::vector<std::uint8_t> tFlag(unt);  // 1 skip tile, 2 gradient flat, 4 luma flat
+  G.assign(unt * uns, 0.0f);
+  L.assign(unt * uns, 0.0f);
+  const int nRB = (nt + kRowBlock - 1) / kRowBlock, nCB = (ns + kColBlock - 1) / kColBlock;
+  std::uint64_t unitsDone = 0;
+  for (int tile = 0; tile < kTimingTiles; ++tile) {
+    if (c.poll()) throw Aborted{};
+    const int x0 = (tile % kTilesX) * kTT, y0 = (tile / kTilesX) * kTT;
+    // ---- features for this tile ----
+    parallelFor(c, nt + ns, [&](int f) {
+      if (f >= nt) {  // Source frame
+        const std::size_t j = static_cast<std::size_t>(f - nt);
+        const std::uint8_t* q = S.plane(sb + static_cast<int>(j));
+        float* g = sGrad.data() + j * kTG;
+        float* l = sLuma.data() + j * kTL;
+        tileGradient(q, x0, y0, g);
+        tileLuma(q, x0, y0, l);
+        double ng = 0.0, sum = 0.0;
+        for (int k = 0; k < kTG; ++k) ng += static_cast<double>(g[k]) * g[k];
+        for (int k = 0; k < kTL; ++k) sum += l[k];
+        const float mu = static_cast<float>(sum / kTL);
+        double nl = 0.0;
+        for (int k = 0; k < kTL; ++k) { l[k] -= mu; nl += static_cast<double>(l[k]) * l[k]; }
+        invG[j] = ng <= kFlatMeanSq * kTG ? 0.0f : static_cast<float>(1.0 / std::sqrt(ng));
+        invL[j] = nl <= kFlatMeanSq * kTL ? 0.0f : static_cast<float>(1.0 / std::sqrt(nl));
+        if (anyGuided) {
+          float* g2 = sGrad2.data() + j * kTG;
+          float* l2 = sLuma2.data() + j * kTL;
+          for (int k = 0; k < kTG; ++k) g2[k] = g[k] * g[k];
+          for (int k = 0; k < kTL; ++k) l2[k] = l[k] * l[k];
+        }
+        return;
+      }
+      const std::size_t i = static_cast<std::size_t>(f);
+      if (!need[i]) { tFlag[i] = 1; tWt[i] = 0.0; return; }  // never enters a pass: no features, no scores
+      const std::uint8_t* q = T.plane(tb + f);
+      float* feat = tFeat.data() + i * kTD;
+      float* g = feat;
+      float* l = feat + kTG;
+      tileGradient(q, x0, y0, g);
+      tileLuma(q, x0, y0, l);
+      std::uint8_t flag = 0;
+      if (!guided[static_cast<std::size_t>(tb + f)]) {
+        double ng = 0.0, sum = 0.0;
+        for (int k = 0; k < kTG; ++k) ng += static_cast<double>(g[k]) * g[k];
+        for (int k = 0; k < kTL; ++k) sum += l[k];
+        const float mu = static_cast<float>(sum / kTL);
+        double nl = 0.0;
+        for (int k = 0; k < kTL; ++k) { l[k] -= mu; nl += static_cast<double>(l[k]) * l[k]; }
+        if (ng <= kFlatMeanSq * kTG) { flag |= 2; std::memset(g, 0, sizeof(float) * kTG); }
+        else { const float inv = static_cast<float>(1.0 / std::sqrt(ng)); for (int k = 0; k < kTG; ++k) g[k] *= inv; }
+        if (nl <= kFlatMeanSq * kTL) { flag |= 4; std::memset(l, 0, sizeof(float) * kTL); }
+        else { const float inv = static_cast<float>(1.0 / std::sqrt(nl)); for (int k = 0; k < kTL; ++k) l[k] *= inv; }
+        tWt[i] = static_cast<double>(kTL);
+      } else {
+        const std::uint8_t* mp = mask + static_cast<std::size_t>(tb + f) * kQ;
+        float* w = tW.data() + i * kTL;
+        double wt = 0.0;
+        for (int yy = 0; yy < kTT; ++yy)
+          for (int xx = 0; xx < kTT; ++xx) {
+            const float v = static_cast<float>(mp[static_cast<std::size_t>(y0 + yy) * kW + x0 + xx]) * (1.0f / 255.0f);
+            w[yy * kTT + xx] = v;
+            wt += v;
+          }
+        tWt[i] = wt;
+        if (wt <= 1e-6) {
+          flag |= 1;
+        } else {
+          double na = 0.0, wl = 0.0;
+          for (int k = 0; k < kTL; ++k) {
+            na += static_cast<double>(w[k]) * (static_cast<double>(g[k]) * g[k] + static_cast<double>(g[kTL + k]) * g[kTL + k]);
+            wl += static_cast<double>(w[k]) * l[k];
+          }
+          const float ma = static_cast<float>(wl / wt);
+          double va = 0.0;
+          for (int k = 0; k < kTL; ++k) {
+            l[k] -= ma;
+            va += static_cast<double>(w[k]) * l[k] * l[k];
+          }
+          for (int k = 0; k < kTL; ++k) { g[k] *= w[k]; g[kTL + k] *= w[k]; l[k] *= w[k]; }
+          tNa[i] = na;
+          tVa[i] = va;
+          if (na <= kFlatMeanSq * 2.0 * wt) flag |= 2;
+          if (va <= kFlatMeanSq * wt) flag |= 4;
+        }
+      }
+      tFlag[i] = flag;
+    }, false);
+    // ---- scores for this tile: disjoint (row block x column block) cells, one writer each ----
+    parallelFor(c, nRB * nCB, [&](int u) {
+      const int r0 = (u / nCB) * kRowBlock, r1 = std::min(nt, r0 + kRowBlock);
+      const int c0 = (u % nCB) * kColBlock, c1 = std::min(ns, c0 + kColBlock);
+      const int nc = c1 - c0;
+      int un[kRowBlock], gd[kRowBlock];
+      int nu = 0, ngd = 0;
+      for (int r = r0; r < r1; ++r) {
+        if (tFlag[static_cast<std::size_t>(r)] & 1) continue;
+        if (guided[static_cast<std::size_t>(tb + r)]) gd[ngd++] = r; else un[nu++] = r;
+      }
+      const cv::Mat Bg(nc, kTG, CV_32F, sGrad.data() + static_cast<std::size_t>(c0) * kTG);
+      const cv::Mat Bl(nc, kTL, CV_32F, sLuma.data() + static_cast<std::size_t>(c0) * kTL);
+      if (nu > 0) {
+        cv::Mat Ag(nu, kTG, CV_32F), Al(nu, kTL, CV_32F), Cg, Cl;
+        for (int a = 0; a < nu; ++a) {
+          const float* f = tFeat.data() + static_cast<std::size_t>(un[a]) * kTD;
+          std::memcpy(Ag.ptr<float>(a), f, sizeof(float) * kTG);
+          std::memcpy(Al.ptr<float>(a), f + kTG, sizeof(float) * kTL);
+        }
+        cv::gemm(Ag, Bg, 1.0, cv::noArray(), 0.0, Cg, cv::GEMM_2_T);
+        cv::gemm(Al, Bl, 1.0, cv::noArray(), 0.0, Cl, cv::GEMM_2_T);
+        for (int a = 0; a < nu; ++a) {
+          const std::size_t row = static_cast<std::size_t>(un[a]) * uns;
+          for (int b = 0; b < nc; ++b) {
+            const std::size_t j = static_cast<std::size_t>(c0 + b);
+            G[row + j] += static_cast<float>(kTL * cosPow4(static_cast<double>(Cg.at<float>(a, b)) * invG[j]));
+            L[row + j] += static_cast<float>(kTL * cosPow4(static_cast<double>(Cl.at<float>(a, b)) * invL[j]));
+          }
+        }
+      }
+      if (ngd > 0) {
+        const cv::Mat Bg2(nc, kTG, CV_32F, sGrad2.data() + static_cast<std::size_t>(c0) * kTG);
+        const cv::Mat Bl2(nc, kTL, CV_32F, sLuma2.data() + static_cast<std::size_t>(c0) * kTL);
+        cv::Mat Ag(ngd, kTG, CV_32F), Wg(ngd, kTG, CV_32F), Al(ngd, kTL, CV_32F), Wl(ngd, kTL, CV_32F);
+        cv::Mat Dg, Ng, Dl, S1, S2;
+        for (int a = 0; a < ngd; ++a) {
+          const float* f = tFeat.data() + static_cast<std::size_t>(gd[a]) * kTD;
+          const float* w = tW.data() + static_cast<std::size_t>(gd[a]) * kTL;
+          std::memcpy(Ag.ptr<float>(a), f, sizeof(float) * kTG);
+          std::memcpy(Al.ptr<float>(a), f + kTG, sizeof(float) * kTL);
+          std::memcpy(Wg.ptr<float>(a), w, sizeof(float) * kTL);
+          std::memcpy(Wg.ptr<float>(a) + kTL, w, sizeof(float) * kTL);
+          std::memcpy(Wl.ptr<float>(a), w, sizeof(float) * kTL);
+        }
+        cv::gemm(Ag, Bg, 1.0, cv::noArray(), 0.0, Dg, cv::GEMM_2_T);
+        cv::gemm(Wg, Bg2, 1.0, cv::noArray(), 0.0, Ng, cv::GEMM_2_T);
+        cv::gemm(Al, Bl, 1.0, cv::noArray(), 0.0, Dl, cv::GEMM_2_T);
+        cv::gemm(Wl, Bl, 1.0, cv::noArray(), 0.0, S1, cv::GEMM_2_T);
+        cv::gemm(Wl, Bl2, 1.0, cv::noArray(), 0.0, S2, cv::GEMM_2_T);
+        for (int a = 0; a < ngd; ++a) {
+          const std::size_t r = static_cast<std::size_t>(gd[a]);
+          const std::size_t row = r * uns;
+          const double wt = tWt[r];
+          const std::uint8_t flag = tFlag[r];
+          for (int b = 0; b < nc; ++b) {
+            const std::size_t j = static_cast<std::size_t>(c0 + b);
+            double cg = 0.0, cl = 0.0;
+            if (!(flag & 2)) {
+              const double nb = Ng.at<float>(a, b);
+              if (nb > kFlatMeanSq * 2.0 * wt) cg = Dg.at<float>(a, b) / std::sqrt(tNa[r] * nb);
+            }
+            if (!(flag & 4)) {
+              const double s1 = S1.at<float>(a, b), s2 = S2.at<float>(a, b);
+              const double var = s2 - s1 * s1 / wt;
+              if (var > kFlatMeanSq * wt) cl = Dl.at<float>(a, b) / std::sqrt(tVa[r] * var);
+            }
+            G[row + j] += static_cast<float>(wt * cosPow4(cg));
+            L[row + j] += static_cast<float>(wt * cosPow4(cl));
+          }
+        }
+      }
+    }, false);
+    for (int i = 0; i < nt; ++i)
+      if (!(tFlag[static_cast<std::size_t>(i)] & 1)) wsum[static_cast<std::size_t>(i)] += tWt[static_cast<std::size_t>(i)];
+    // progress: this paired shot's nt Target frames spread over its 576 tile steps (the pairs sum to exactly nTarget)
+    const std::uint64_t target = static_cast<std::uint64_t>(nt) * static_cast<std::uint64_t>(tile + 1) / kTimingTiles;
+    c.units(target - unitsDone);
+    unitsDone = target;
+  }
+  for (int i = 0; i < nt; ++i) {
+    const double w = wsum[static_cast<std::size_t>(i)];
+    float* g = G.data() + static_cast<std::size_t>(i) * uns;
+    float* l = L.data() + static_cast<std::size_t>(i) * uns;
+    for (int j = 0; j < ns; ++j) {
+      g[j] = w > 0.0 ? static_cast<float>(g[j] / w) : 0.0f;
+      l[j] = w > 0.0 ? static_cast<float>(l[j] / w) : 0.0f;
+    }
+  }
+}
+
+struct PassIn { int i, lo, hi; };  // local Target index, inclusive local Source window
+struct PassOut {
+  FastTimingTier tier = FastTimingTier::NotRun;  // Timed / Approximate on the chain, otherwise NotRun
+  int jg = -1, jl = -1;                          // forward winners (gradient, luma)
+};
+
+// One pass: forward winners inside each window, reverse winners over ALL frames of the pass, Timed / Approximate classification, then the
+// longest nondecreasing chain (ordering donor = gradient winner; then highest summed score; then earliest). Only positive scores count and
+// ties resolve to the earliest ordinal, so the result is deterministic. `out` is indexed by local Target index.
+void solvePass(Ctx& c, const std::vector<PassIn>& pass, const std::vector<float>& G, const std::vector<float>& L, int ns, std::vector<PassOut>& out) {
+  const std::size_t uns = static_cast<std::size_t>(ns);
+  std::vector<int> revG(uns, -1), revL(uns, -1);
+  std::vector<float> bestG(uns, 0.0f), bestL(uns, 0.0f);
+  for (const PassIn& p : pass) {
+    if ((p.i & 15) == 0 && c.poll()) throw Aborted{};
+    const float* g = G.data() + static_cast<std::size_t>(p.i) * uns;
+    const float* l = L.data() + static_cast<std::size_t>(p.i) * uns;
+    for (std::size_t j = 0; j < uns; ++j) {
+      if (g[j] > bestG[j]) { bestG[j] = g[j]; revG[j] = p.i; }
+      if (l[j] > bestL[j]) { bestL[j] = l[j]; revL[j] = p.i; }
+    }
+  }
+  struct Sup { int i, d; double score; };
+  std::vector<Sup> sup;
+  for (const PassIn& p : pass) {
+    const float* g = G.data() + static_cast<std::size_t>(p.i) * uns;
+    const float* l = L.data() + static_cast<std::size_t>(p.i) * uns;
+    int jg = -1, jl = -1;
+    float bg = 0.0f, bl = 0.0f;
+    for (int j = p.lo; j <= p.hi; ++j) {
+      if (g[j] > bg) { bg = g[j]; jg = j; }
+      if (l[j] > bl) { bl = l[j]; jl = j; }
+    }
+    if (jg < 0 || jl < 0) continue;
+    const int rg = revG[static_cast<std::size_t>(jg)], rl = revL[static_cast<std::size_t>(jl)];
+    PassOut& o = out[static_cast<std::size_t>(p.i)];
+    if (jg == jl && rg == p.i && rl == p.i) o.tier = FastTimingTier::Timed;
+    else if (std::abs(jg - jl) <= 1 && std::abs(rg - p.i) <= 1 && std::abs(rl - p.i) <= 1) o.tier = FastTimingTier::Approximate;
+    else continue;
+    o.jg = jg;
+    o.jl = jl;
+    sup.push_back({p.i, jg, static_cast<double>(bg) + static_cast<double>(bl)});
+  }
+  // Longest nondecreasing chain by (length, summed score, earliest): prefix maximum over the donor ordinal (Fenwick tree).
+  struct Node { int len = 0; double sum = 0.0; int idx = -1; };
+  auto better = [](const Node& a, const Node& b) { return a.len != b.len ? a.len > b.len : (a.sum != b.sum ? a.sum > b.sum : a.idx < b.idx); };
+  std::vector<Node> fen(uns + 1);
+  std::vector<int> pred(sup.size(), -1);
+  Node bestEnd;
+  for (std::size_t k = 0; k < sup.size(); ++k) {
+    Node q;  // best chain ending at a donor <= sup[k].d
+    for (int x = sup[k].d + 1; x > 0; x -= x & -x)
+      if (fen[static_cast<std::size_t>(x)].idx >= 0 && (q.idx < 0 || better(fen[static_cast<std::size_t>(x)], q))) q = fen[static_cast<std::size_t>(x)];
+    Node me;
+    me.len = q.len + 1;
+    me.sum = q.sum + sup[k].score;
+    me.idx = static_cast<int>(k);
+    pred[k] = q.idx;
+    for (int x = sup[k].d + 1; x <= ns; x += x & -x)
+      if (fen[static_cast<std::size_t>(x)].idx < 0 || better(me, fen[static_cast<std::size_t>(x)])) fen[static_cast<std::size_t>(x)] = me;
+    if (bestEnd.idx < 0 || better(me, bestEnd)) bestEnd = me;
+  }
+  std::vector<std::uint8_t> keep(sup.size(), 0);
+  for (int k = bestEnd.idx; k >= 0; k = pred[static_cast<std::size_t>(k)]) keep[static_cast<std::size_t>(k)] = 1;
+  for (std::size_t k = 0; k < sup.size(); ++k)
+    if (!keep[k]) out[static_cast<std::size_t>(sup[k].i)] = PassOut();
+}
+
+// Per-Target plan: which donors the recipe step may use (global Source ordinals).
+struct PlanFrame {
+  FastTimingTier tier = FastTimingTier::NotRun;
+  int donor = -1;           // Accepted / Timed: the fixed donor
+  int cand[2] = {-1, -1};   // otherwise: candidate donors, in scoring order
+  int ncand = 0;
+  bool blend = false;       // cand[0], cand[1] adjacent: score a blend, weight u on cand[1]
+  double u = 0.0;
+  int upper = 0;            // donor0 may not exceed this (next supported donor, or the paired Source shot's last frame)
+};
+
+// Plans all paired shots. `guided` is per Target ordinal. Throws Aborted on cancellation.
+void buildTimingPlan(Ctx& c, const RoleView& T, const RoleView& S, const std::vector<ShotSpan>& tShots, const std::vector<ShotSpan>& sShots,
+                     const MatchOut& mo, const std::uint8_t* mask, const std::vector<std::uint8_t>& guided, std::vector<PlanFrame>& plan,
+                     FastCounters& cnt) {
+  std::vector<float> G, L;
+  for (std::size_t sh = 0; sh < tShots.size(); ++sh) {
+    const int tb = static_cast<int>(tShots[sh].begin), nt = static_cast<int>(tShots[sh].end) - tb;
+    const int sb = static_cast<int>(sShots[sh].begin), ns = static_cast<int>(sShots[sh].end) - sb;
+    std::vector<PassOut> res(static_cast<std::size_t>(nt));
+    std::vector<int> fixedD(static_cast<std::size_t>(nt), -1);  // Accepted anchors (local donor)
+    bool shotGuided = false;
+    for (int i = 0; i < nt; ++i) shotGuided = shotGuided || guided[static_cast<std::size_t>(tb + i)] != 0;
+    // Rows that enter a pass (forward or reverse) are the only rows that need scores. Unguided shot: every non-anchor frame (anchors are fixed
+    // before scoring). Guided shot: guided frames (pass 1) and unguided frames (pass 2), i.e. every frame.
+    std::vector<std::uint8_t> need(static_cast<std::size_t>(nt), 1);
+    if (!shotGuided) {
+      for (int i = 0; i < nt; ++i) {
+        const int ch = mo.choice[static_cast<std::size_t>(tb + i)];
+        if (ch >= sb && ch < sb + ns) { fixedD[static_cast<std::size_t>(i)] = ch - sb; need[static_cast<std::size_t>(i)] = 0; }
+      }
+    }
+    bool anyNeeded = false;
+    for (int i = 0; i < nt; ++i) anyNeeded = anyNeeded || need[static_cast<std::size_t>(i)] != 0;
+    if (anyNeeded) {
+      timingScores(c, T, S, tb, nt, sb, ns, mask, guided, need, G, L);
+      ++cnt.timingShots;
+      cnt.timingTileSteps += kTimingTiles;
+    } else {
+      c.units(static_cast<std::uint64_t>(nt));  // fully fixed by accepted matches: nothing to score, progress still accounted
+    }
+    if (!shotGuided) {
+      // No effective guide: the legacy matcher's accepted matches inside this paired shot are hard anchors; each gap between them is
+      // searched over the donors between its anchors (both end donors included); open ends search to the shot's end.
+      std::vector<PassIn> pass;
+      int prevD = 0;                 // donor of the nearest anchor before (shot start when none)
+      std::vector<int> nextD(static_cast<std::size_t>(nt) + 1, ns - 1);  // donor of the nearest anchor at or after i (shot end when none)
+      for (int i = nt - 1; i >= 0; --i)
+        nextD[static_cast<std::size_t>(i)] = fixedD[static_cast<std::size_t>(i)] >= 0 ? fixedD[static_cast<std::size_t>(i)] : nextD[static_cast<std::size_t>(i) + 1];
+      for (int i = 0; i < nt; ++i) {
+        if (fixedD[static_cast<std::size_t>(i)] >= 0) { prevD = fixedD[static_cast<std::size_t>(i)]; continue; }
+        pass.push_back({i, prevD, std::max(prevD, nextD[static_cast<std::size_t>(i)])});
+      }
+      solvePass(c, pass, G, L, ns, res);
+    } else {
+      // Guided frames first, with no fixed matches (whole Source shot); their supported results then bound the unguided frames.
+      std::vector<PassIn> p1, p2;
+      for (int i = 0; i < nt; ++i)
+        if (guided[static_cast<std::size_t>(tb + i)]) p1.push_back({i, 0, ns - 1});
+      solvePass(c, p1, G, L, ns, res);
+      std::vector<int> prevS(static_cast<std::size_t>(nt)), nextS(static_cast<std::size_t>(nt) + 1, ns - 1);
+      {
+        int d = 0;
+        for (int i = 0; i < nt; ++i) {
+          prevS[static_cast<std::size_t>(i)] = d;
+          if (res[static_cast<std::size_t>(i)].tier != FastTimingTier::NotRun) d = res[static_cast<std::size_t>(i)].jg;
+        }
+        for (int i = nt - 1; i >= 0; --i)
+          nextS[static_cast<std::size_t>(i)] = res[static_cast<std::size_t>(i)].tier != FastTimingTier::NotRun ? res[static_cast<std::size_t>(i)].jg : nextS[static_cast<std::size_t>(i) + 1];
+      }
+      for (int i = 0; i < nt; ++i)
+        if (!guided[static_cast<std::size_t>(tb + i)]) p2.push_back({i, prevS[static_cast<std::size_t>(i)], std::max(prevS[static_cast<std::size_t>(i)], nextS[static_cast<std::size_t>(i)])});
+      solvePass(c, p2, G, L, ns, res);
+    }
+    releaseVec(G);
+    releaseVec(L);
+    // ---- fill: supported frames (Accepted / Timed / Approximate) anchor the rest ----
+    std::vector<int> sup;  // local Target indices, ascending
+    std::vector<int> dd(static_cast<std::size_t>(nt), -1);  // supported donor (local)
+    for (int i = 0; i < nt; ++i) {
+      if (fixedD[static_cast<std::size_t>(i)] >= 0) { dd[static_cast<std::size_t>(i)] = fixedD[static_cast<std::size_t>(i)]; sup.push_back(i); }
+      else if (res[static_cast<std::size_t>(i)].tier != FastTimingTier::NotRun) { dd[static_cast<std::size_t>(i)] = res[static_cast<std::size_t>(i)].jg; sup.push_back(i); }
+    }
+    std::vector<int> nextSup(static_cast<std::size_t>(nt) + 1, -1);  // local index of the first supported frame strictly after i
+    for (int i = nt - 1; i >= 0; --i)
+      nextSup[static_cast<std::size_t>(i)] = i + 1 < nt && dd[static_cast<std::size_t>(i) + 1] >= 0 ? i + 1 : (i + 1 < nt ? nextSup[static_cast<std::size_t>(i) + 1] : -1);
+    int prevSup = -1;
+    for (int i = 0; i < nt; ++i) {
+      PlanFrame& pf = plan[static_cast<std::size_t>(tb + i)];
+      const int ns1 = nextSup[static_cast<std::size_t>(i)];
+      pf.upper = sb + (ns1 >= 0 ? dd[static_cast<std::size_t>(ns1)] : ns - 1);
+      const int self = dd[static_cast<std::size_t>(i)];
+      if (self >= 0) {
+        if (fixedD[static_cast<std::size_t>(i)] >= 0) {
+          pf.tier = FastTimingTier::Accepted;
+          pf.donor = sb + self;
+        } else if (res[static_cast<std::size_t>(i)].tier == FastTimingTier::Timed) {
+          pf.tier = FastTimingTier::Timed;
+          pf.donor = sb + self;
+        } else {
+          pf.tier = FastTimingTier::Approximate;
+          pf.cand[pf.ncand++] = sb + res[static_cast<std::size_t>(i)].jg;
+          if (res[static_cast<std::size_t>(i)].jl != res[static_cast<std::size_t>(i)].jg) pf.cand[pf.ncand++] = sb + res[static_cast<std::size_t>(i)].jl;
+        }
+        prevSup = i;
+        continue;
+      }
+      if (sup.empty()) {  // nothing supported in the whole paired shot: play Source on 1:1 from its first frame
+        pf.tier = FastTimingTier::Unsupported;
+        pf.cand[pf.ncand++] = sb + std::min(i, ns - 1);
+        pf.upper = sb + ns - 1;
+        continue;
+      }
+      if (prevSup < 0) {  // leading open end: hold the first supported donor, or mirror 1:1 backwards from it
+        const int dn = dd[static_cast<std::size_t>(ns1)];
+        const int play = std::max(0, dn - (ns1 - i));
+        pf.tier = FastTimingTier::OpenEnd;
+        pf.cand[pf.ncand++] = sb + dn;
+        if (play != dn) pf.cand[pf.ncand++] = sb + play;
+      } else if (ns1 < 0) {  // trailing open end: hold the last supported donor, or play on 1:1 from it, clamped to the shot
+        const int dp = dd[static_cast<std::size_t>(prevSup)];
+        const int play = std::min(ns - 1, dp + (i - prevSup));
+        pf.tier = FastTimingTier::OpenEnd;
+        pf.cand[pf.ncand++] = sb + dp;
+        if (play != dp) pf.cand[pf.ncand++] = sb + play;
+      } else {  // between two supported frames: linear donor position, floor / ceiling (blend when they differ)
+        const std::int64_t da = dd[static_cast<std::size_t>(prevSup)];
+        const std::int64_t db = std::max<std::int64_t>(da, dd[static_cast<std::size_t>(ns1)]);
+        const std::int64_t den = ns1 - prevSup, num = (db - da) * (i - prevSup);
+        const std::int64_t fl = da + num / den, rem = num % den;
+        pf.tier = FastTimingTier::Interpolated;
+        pf.cand[pf.ncand++] = sb + static_cast<int>(fl);
+        if (rem > 0 && fl + 1 <= db) {
+          pf.cand[pf.ncand++] = sb + static_cast<int>(fl + 1);
+          pf.blend = true;
+          pf.u = static_cast<double>(rem) / static_cast<double>(den);
+        }
+      }
+    }
+    c.poll();
+  }
+}
+
 
 }  // namespace
 
@@ -935,10 +1468,11 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     out.status = st;
     out.message = msg;
     out.recipes.clear();
+    out.timing.clear();
     out.sourceExposure.clear();
     return out;
   };
-  Ctx* ctxp = nullptr;
+  Ctx ctx(options);  // declared before the try: the Aborted handler reads it, so it must outlive the try block
   try {
     if (!fastPolicyInitialized()) return fail(FastSolveResult::Status::InvalidInput, "fast computation policy is not initialized (initializeFastPolicy refused or was not called)");
     out.policy = fastPolicyIdentity();
@@ -955,6 +1489,21 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     out.counters.targetFrames = nT;
     out.counters.sourceFrames = nS;
 
+    // ---- timing stage activation (opt-in) ----
+    std::vector<std::uint8_t> guided;  // per Target ordinal: its mask plane is guided
+    bool anyGuided = false;
+    if (options.bestEffortTiming && options.targetMask != nullptr) {
+      guided.assign(nT, 0);
+      for (std::size_t i = 0; i < nT; ++i) {
+        const std::uint8_t* p = options.targetMask + i * kQ;
+        if (std::memcmp(p + 1, p, kQ - 1) != 0) { guided[i] = 1; anyGuided = true; }
+        if ((i & 7) == 7 && (cancelFlag().load(std::memory_order_relaxed) || (options.cancelRequested && options.cancelRequested())))
+          return fail(FastSolveResult::Status::Cancelled, "cancelled; no result published");
+      }
+    }
+    const bool stageActive = options.bestEffortTiming && (!options.detectCuts || anyGuided);
+    if (stageActive && guided.empty()) guided.assign(nT, 0);
+
     // ---- admission (checked arithmetic, before any engine allocation) ----
     const std::uint64_t un = nT, um = nS, fN = un + um;
     const std::uint64_t laneScratch = mulChecked(kFastLanes, 24ull * kQ * sizeof(float));
@@ -963,14 +1512,20 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     const std::uint64_t phase2 = addChecked(addChecked(addChecked(mulChecked(2, pairBytes), mulChecked(fN, static_cast<std::uint64_t>(kBandN) * 4)),
                                                        mulChecked(fN, static_cast<std::uint64_t>(kAppN) * 4)), laneScratch);
     const std::uint64_t phase3 = addChecked(mulChecked(8, kFieldFloats * 4ull), mulChecked(64, kQ * 4ull));
-    const std::uint64_t peak = std::max(phase1, std::max(phase2, phase3));
+    // Timing stage (worst case: one paired shot over the whole clip, every frame guided): two n x m cue matrices, the per-tile Target and
+    // Source feature arrays (the Source also keeps its squares), per-lane gemm blocks and per-Target plan/guide state.
+    std::uint64_t phase4 = 0;
+    if (stageActive) {
+      const std::uint64_t tileT = mulChecked(un, static_cast<std::uint64_t>(kTD + kTL) * 4 + 160);
+      const std::uint64_t tileS = mulChecked(um, static_cast<std::uint64_t>(kTG + kTL) * 8 + 16);
+      phase4 = addChecked(addChecked(mulChecked(2, pairBytes), addChecked(tileT, tileS)), addChecked(mulChecked(kFastLanes, 1ull << 20), mulChecked(un, 160)));
+    }
+    const std::uint64_t peak = std::max(std::max(phase1, phase2), std::max(phase3, phase4));
     out.counters.admittedPeakBytes = peak;
     if (peak > options.maxResidentBytes)
       return fail(FastSolveResult::Status::Refused, "admission: the solve needs " + std::to_string(peak) + " bytes, above the limit " + std::to_string(options.maxResidentBytes));
 
-    Ctx ctx(options);
-    ctx.total = fastSolveWorkUnits(nT, nS);
-    ctxp = &ctx;
+    ctx.total = fastSolveWorkUnits(nT, nS, stageActive);
     ctx.beginStage("waiting");  // distinct, cancellable: another Motion Align computation may hold the slot
     FastComputeRegion region(options.cancelRequested);
     if (!region.acquired()) return fail(FastSolveResult::Status::Cancelled, "cancelled before the compute slot was granted");
@@ -982,12 +1537,16 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     ctx.beginStage("shots");
     computeChanges(ctx, T, changeT);
     computeChanges(ctx, S, changeS);
-    const std::vector<ShotSpan> descShotsT = shotsFromChanges(changeT, n, kDescriptorCut);
-    const std::vector<ShotSpan> descShotsS = shotsFromChanges(changeS, m, kDescriptorCut);
+    // detectCuts off: one span per role (changes are still measured so progress totals are unchanged).
+    const auto spans = [&](const std::vector<double>& ch, int len, double thr) {
+      return options.detectCuts ? shotsFromChanges(ch, len, thr) : std::vector<ShotSpan>{{0u, static_cast<std::uint32_t>(len)}};
+    };
+    const std::vector<ShotSpan> descShotsT = spans(changeT, n, kDescriptorCut);
+    const std::vector<ShotSpan> descShotsS = spans(changeS, m, kDescriptorCut);
     out.counters.targetCuts17 = descShotsT.size() - 1;
     out.counters.sourceCuts17 = descShotsS.size() - 1;
-    out.targetShots = shotsFromChanges(changeT, n, kShotCut);
-    out.sourceShots = shotsFromChanges(changeS, m, kShotCut);
+    out.targetShots = spans(changeT, n, kShotCut);
+    out.sourceShots = spans(changeS, m, kShotCut);
     out.counters.targetCuts20 = out.targetShots.size() - 1;
     out.counters.sourceCuts20 = out.sourceShots.size() - 1;
     if (out.targetShots.size() != out.sourceShots.size())
@@ -1009,7 +1568,7 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
 
     ctx.beginStage("matching");
     MatchOut mo;
-    const std::string refuse = runMatch(ctx, score.data(), fwd.data(), chk.data(), n, m, mo);
+    const std::string refuse = runMatch(ctx, score.data(), fwd.data(), chk.data(), n, m, mo, stageActive);
     releaseVec(fwd);
     releaseVec(chk);
     if (!refuse.empty()) return fail(FastSolveResult::Status::Refused, refuse);
@@ -1026,6 +1585,7 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     for (int i = 0; i < n; ++i) {
       const int sh = shotIndexOf(out.targetShots, i);
       shotOfT[static_cast<std::size_t>(i)] = sh;
+      if (stageActive) continue;  // the timing stage decides recipes and flags itself
       const ShotSpan& g = out.sourceShots[static_cast<std::size_t>(sh)];
       const bool unresolved = mo.choice[static_cast<std::size_t>(i)] < 0;
       const int d = mo.display[static_cast<std::size_t>(i)];
@@ -1141,10 +1701,22 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     releaseVec(dist);
     const auto tExp = Clock::now();
 
+    std::vector<PlanFrame> plan;
+    auto tPlan = tExp;
+    if (stageActive) {
+      ctx.beginStage("timing");  // nTarget units over the paired shots' tile steps
+      plan.assign(static_cast<std::size_t>(n), PlanFrame());
+      buildTimingPlan(ctx, T, S, out.targetShots, out.sourceShots, mo, options.targetMask, guided, plan, out.counters);
+      tPlan = Clock::now();
+    }
     ctx.beginStage("repair");  // one unit per Target recipe frame (direct frames are quick; flagged frames run the repair)
     // ---- recipes: unflagged direct with zero DIS; flagged repair ----
     out.recipes.assign(static_cast<std::size_t>(n), FastRecipe());
     Repairer repairer(T, S, out.sourceExposure);
+    if (stageActive) out.timing.assign(static_cast<std::size_t>(n), FastTiming());
+    int stageShot = -1;
+    double minPhase = 0.0;  // timing stage: effective Source phase of the preceding recipe in the paired shot (phases never decrease)
+    std::vector<double> phaseOf(stageActive ? static_cast<std::size_t>(n) : 0);
     for (int i = 0; i < n; ++i) {
       if (ctx.poll()) throw Aborted{};
       FastRecipe& r = out.recipes[static_cast<std::size_t>(i)];
@@ -1164,7 +1736,67 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
         r.matchIndex = static_cast<std::uint32_t>(ch);
       }
       const int disp = mo.display[static_cast<std::size_t>(i)];
-      if (!r.flagged) {
+      if (stageActive) {
+        const PlanFrame& pf = plan[static_cast<std::size_t>(i)];
+        if (sh != stageShot) { stageShot = sh; minPhase = static_cast<double>(gsp.begin); }
+        const bool g = guided[static_cast<std::size_t>(i)] != 0;
+        if (pf.donor >= 0) {  // Accepted / Timed: clean direct copy of the donor, no DIS
+          r.method = FastMethod::Direct;
+          r.donorIndex[0] = static_cast<std::uint32_t>(pf.donor);
+          ++out.counters.methodDirect;
+        } else {
+          RepairCands rc;
+          // Candidates inside the legal upper bound that can still be chosen without stepping behind the preceding effective phase. An
+          // eligible blend keeps BOTH of its donors (its two fields are needed even if the floor donor alone is behind).
+          const bool blendOk = pf.blend && pf.ncand == 2 && pf.cand[1] <= pf.upper && blendPhase(pf.cand[0], pf.cand[1], 1.0 - pf.u) >= minPhase;
+          for (int k = 0; k < pf.ncand; ++k)
+            if (pf.cand[k] <= pf.upper && (pf.cand[k] >= minPhase || blendOk)) rc.indices.push_back(pf.cand[k]);
+          if (rc.indices.empty()) {  // bounded best effort: the first donor at or after the preceding phase, never past the upper bound
+            rc.indices.push_back(std::min(static_cast<int>(std::ceil(minPhase)), pf.upper));
+          } else if (blendOk) {
+            rc.pre = 0; rc.post = 1; rc.u = pf.u;
+          }
+          const FrameRepairResult fr = repairScore(repairer, i, static_cast<int>(tsp.begin), static_cast<int>(tsp.end), rc,
+                                                   g ? options.targetMask + static_cast<std::size_t>(i) * kQ : nullptr, minPhase, ctx);
+          r.method = fr.method;
+          r.donorIndex[0] = static_cast<std::uint32_t>(fr.donors[0]);
+          if (fr.donors[1] >= 0) r.donorIndex[1] = static_cast<std::uint32_t>(fr.donors[1]);
+          r.blendWeight = fr.alpha;
+          r.fieldDigest[0] = fr.digest[0];
+          r.fieldDigest[1] = fr.digest[1];
+          r.selectedScore = fr.score;
+          r.candidateCount = fr.candidates;
+          out.counters.disEvaluations += fr.dis;
+          out.counters.optionsScored += fr.options;
+          if (fr.method == FastMethod::Direct) ++out.counters.methodDirect;
+          else if (fr.method == FastMethod::SingleWarp) ++out.counters.methodSingleWarp;
+          else ++out.counters.methodDoubleWarp;
+        }
+        phaseOf[static_cast<std::size_t>(i)] = r.method == FastMethod::DoubleWarp
+                                                   ? blendPhase(static_cast<int>(r.donorIndex[0]), static_cast<int>(r.donorIndex[1]), r.blendWeight)
+                                                   : static_cast<double>(r.donorIndex[0]);
+        minPhase = phaseOf[static_cast<std::size_t>(i)];
+        r.flagged = !(ch >= 0 && r.method == FastMethod::Direct && static_cast<int>(r.donorIndex[0]) == ch);
+        if (disp < 0) r.displayDonor = r.donorIndex[0];
+        if (r.flagged) {
+          ++out.counters.flagged;
+          if (ch < 0) ++out.counters.flaggedUnresolved;
+        }
+        FastTiming& ft = out.timing[static_cast<std::size_t>(i)];
+        ft.tier = pf.tier;
+        ft.guided = g;
+        ft.held = pf.tier != FastTimingTier::Accepted && pf.tier != FastTimingTier::Timed && i > static_cast<int>(tsp.begin) &&
+                  phaseOf[static_cast<std::size_t>(i) - 1] == phaseOf[static_cast<std::size_t>(i)];
+        switch (pf.tier) {
+          case FastTimingTier::Accepted: ++out.counters.timingAccepted; break;
+          case FastTimingTier::Timed: ++out.counters.timingTimed; break;
+          case FastTimingTier::Approximate: ++out.counters.timingApproximate; break;
+          case FastTimingTier::Interpolated: ++out.counters.timingInterpolated; break;
+          case FastTimingTier::OpenEnd: ++out.counters.timingOpenEnd; break;
+          default: ++out.counters.timingUnsupported; break;
+        }
+        if (g) ++out.counters.timingGuided;
+      } else if (!r.flagged) {
         r.method = FastMethod::Direct;
         r.donorIndex[0] = static_cast<std::uint32_t>(disp);
         ++out.counters.methodDirect;
@@ -1195,7 +1827,8 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     out.times.correlation = secondsSince(tDesc, tCorr);
     out.times.matching = secondsSince(tCorr, t1);
     out.times.exposure = secondsSince(t1, tExp);
-    out.times.repair = secondsSince(tExp, t2);
+    out.times.repair = secondsSince(tPlan, t2);
+    out.times.timing = secondsSince(tExp, tPlan);
     out.times.t0ToT1 = secondsSince(t0, t1);
     out.times.t0ToT2 = secondsSince(t0, t2);
     if (ctx.poll()) throw Aborted{};
@@ -1203,7 +1836,7 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     out.message.clear();
     return out;
   } catch (const Aborted&) {
-    if (ctxp != nullptr && !ctxp->cancelled && !ctxp->err.empty()) return fail(FastSolveResult::Status::Failed, ctxp->err);
+    if (!ctx.cancelled && !ctx.err.empty()) return fail(FastSolveResult::Status::Failed, ctx.err);
     return fail(FastSolveResult::Status::Cancelled, "cancelled; no result published");
   } catch (const Cancelled&) {
     return fail(FastSolveResult::Status::Cancelled, "cancelled; no result published");
