@@ -3,6 +3,7 @@ project(ShiftloomMotionAlign LANGUAGES CXX)
 
 option(SHIFTLOOM_MA_BUILD_CLI "Build the shiftloom_motion_align import CLI" ON)
 option(SHIFTLOOM_MA_BUILD_NUKE "Build the Nuke plug-in (needs the NDK; T13)" OFF)
+option(SHIFTLOOM_BUILD_AE "Build the After Effects .aex plug-in (Windows x64, needs the Adobe SDK; T22)" OFF)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -55,4 +56,8 @@ endif()
 
 if(SHIFTLOOM_MA_BUILD_NUKE)
   include(cmake/Nuke.cmake)
+endif()
+
+if(SHIFTLOOM_BUILD_AE)
+  include(cmake/AfterEffects.cmake)
 endif()

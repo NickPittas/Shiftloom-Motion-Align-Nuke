@@ -223,6 +223,12 @@ struct Ctx {
   bool cancelled = false;
   std::mutex mu;  // guards err / cancelled / callback invocation
   std::string err;
+  // Progress bookkeeping (units are whole indices / tiles / rows / recipe frames actually completed).
+  std::uint64_t total = 0;
+  std::atomic<std::uint64_t> done{0};
+  std::atomic<const char*> stageName{""};
+  std::atomic<std::int64_t> lastEmitNs{-1000000000};
+  std::mutex pmu;  // serializes callback invocation
   explicit Ctx(const FastSolveOptions& o) : opt(o) {}
   void fail(const std::string& m) {
     std::lock_guard<std::mutex> lk(mu);
@@ -244,10 +250,27 @@ struct Ctx {
     }
     return abort.load();
   }
-  void progress(const char* stage, std::uint64_t done, std::uint64_t total) {
-    if (opt.progress) {
-      try { opt.progress(stage, done, total); } catch (...) {}
-    }
+  void emit(bool force) {
+    if (!opt.progress) return;
+    std::unique_lock<std::mutex> lk(pmu, std::defer_lock);
+    if (force) lk.lock();
+    else if (!lk.try_lock()) return;
+    const std::uint64_t d = std::min(done.load(std::memory_order_relaxed), total);  // read under the lock: delivered values never go backwards
+    try { opt.progress(stageName.load(std::memory_order_relaxed), d, total); } catch (...) {}
+  }
+  // Main thread: names the phase and reports it immediately.
+  void beginStage(const char* name) {
+    stageName.store(name, std::memory_order_relaxed);
+    emit(true);
+  }
+  // Any lane: k more units completed; reports at most every ~50 ms (and never from a lane that finds the callback busy).
+  void units(std::uint64_t k) {
+    done.fetch_add(k, std::memory_order_relaxed);
+    if (!opt.progress) return;
+    const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::int64_t last = lastEmitNs.load(std::memory_order_relaxed);
+    if (now - last < 50000000 || !lastEmitNs.compare_exchange_strong(last, now)) return;
+    emit(false);
   }
 };
 
@@ -262,6 +285,7 @@ class RangeBody : public cv::ParallelLoopBody {
       if (c_.poll()) return;
       try {
         f_(k);
+        c_.units(1);
       } catch (const std::exception& e) {
         c_.fail(e.what());
         return;
@@ -480,7 +504,18 @@ struct MatchOut {
 };
 
 // Returns an empty string on success, otherwise the refusal reason.
-std::string runMatch(const float* score, const float* fwd, const float* chk, int n, int m, MatchOut& o) {
+// Polls cancellation inside the long serial loops and reports 2n + m units: n rows scored, m columns reduced, n sweep rows + anchors
+// (every non-anchor row belongs to exactly one interval). Result values and accumulation order are unchanged.
+std::string runMatch(Ctx& cx, const float* score, const float* fwd, const float* chk, int n, int m, MatchOut& o) {
+  std::uint64_t pending = 0;  // units completed since the last report
+  auto tick = [&](std::uint64_t k) {  // call after completing k units
+    pending += k;
+    if (pending >= 16) {
+      if (cx.poll()) throw Aborted{};
+      cx.units(pending);
+      pending = 0;
+    }
+  };
   auto S = [&](int i, int j) { return score[static_cast<std::size_t>(i) * m + j]; };
   o.best.assign(static_cast<std::size_t>(n), 0);
   o.margin.assign(static_cast<std::size_t>(n), 0.0f);
@@ -493,12 +528,14 @@ std::string runMatch(const float* score, const float* fwd, const float* chk, int
     o.margin[static_cast<std::size_t>(i)] = m1 - m2;
     fArg[static_cast<std::size_t>(i)] = argmaxF(fwd + static_cast<std::size_t>(i) * m, m);
     cArg[static_cast<std::size_t>(i)] = argmaxF(chk + static_cast<std::size_t>(i) * m, m);
+    tick(1);
   }
   for (int j = 0; j < m; ++j) {
     int b = 0;
     for (int i = 1; i < n; ++i)
       if (S(i, j) > S(b, j)) b = i;
     reverse[static_cast<std::size_t>(j)] = b;
+    tick(1);
   }
   std::vector<int> ids;
   for (int i = 0; i < n; ++i) {
@@ -540,6 +577,7 @@ std::string runMatch(const float* score, const float* fwd, const float* chk, int
     std::sort(anchors.begin(), anchors.end());
   }
   o.anchors = anchors.size();
+  tick(anchors.size());
   for (const auto& a : anchors) {
     o.status[static_cast<std::size_t>(a.first)] = 1;
     o.choice[static_cast<std::size_t>(a.first)] = a.second;
@@ -552,7 +590,7 @@ std::string runMatch(const float* score, const float* fwd, const float* chk, int
   for (std::size_t q = 0; q + 1 < bounds.size(); ++q) {
     const int i0 = bounds[q].first, j0 = bounds[q].second, i1 = bounds[q + 1].first, j1 = bounds[q + 1].second;
     const int left = j0 + 1, right = j1;
-    if (left >= right || i0 + 1 == i1) continue;
+    if (left >= right || i0 + 1 == i1) { tick(static_cast<std::uint64_t>(i1 - i0 - 1)); continue; }
     std::vector<int> found[2];
     for (int pass = 0; pass < 2; ++pass) {
       const bool descending = pass == 1;
@@ -562,6 +600,7 @@ std::string runMatch(const float* score, const float* fwd, const float* chk, int
       const int step = descending ? -1 : 1;
       for (int i = first; descending ? i > i0 : i < i1; i += step) {
         if (lo >= hi) break;
+        if ((i & 15) == 0 && cx.poll()) throw Aborted{};
         const float* row = score + static_cast<std::size_t>(i) * m;
         const int j = lo + argmaxF(row + lo, hi - lo);
         float runner = -1.0f;
@@ -583,6 +622,7 @@ std::string runMatch(const float* score, const float* fwd, const float* chk, int
         }
       }
     }
+    tick(static_cast<std::uint64_t>(i1 - i0 - 1));  // the interval's rows are counted once, after both passes
     for (int i = i0 + 1; i < i1; ++i)
       if (found[0][static_cast<std::size_t>(i)] >= 0 && found[1][static_cast<std::size_t>(i)] == found[0][static_cast<std::size_t>(i)]) {
         o.status[static_cast<std::size_t>(i)] = 2;
@@ -606,8 +646,21 @@ std::string runMatch(const float* score, const float* fwd, const float* chk, int
     }
     o.display[static_cast<std::size_t>(i)] = o.choice[static_cast<std::size_t>(bestK)];
   }
+  cx.units(pending);
   return std::string();
 }
+
+}  // namespace
+
+std::uint64_t fastSolveWorkUnits(std::size_t nT, std::size_t nS) {
+  const std::uint64_t n = nT, m = nS;
+  const std::uint64_t tiles = ((n + kTile - 1) / kTile) * ((m + kTile - 1) / kTile);
+  // shots (n-1 + m-1) + descriptors (n + m) + correlation tiles + matching (2n + m) + exposure (bands n + m, tiles, n-1 intervals, m fits)
+  // + recipe frames (n)
+  return (n - 1) + (m - 1) + (n + m) + tiles + (2 * n + m) + (n + m) + tiles + (n - 1) + m + n;
+}
+
+namespace {
 
 // ---- exposure fit (phase.py) ------------------------------------------------------------------------------------
 
@@ -915,15 +968,18 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     if (peak > options.maxResidentBytes)
       return fail(FastSolveResult::Status::Refused, "admission: the solve needs " + std::to_string(peak) + " bytes, above the limit " + std::to_string(options.maxResidentBytes));
 
+    Ctx ctx(options);
+    ctx.total = fastSolveWorkUnits(nT, nS);
+    ctxp = &ctx;
+    ctx.beginStage("waiting");  // distinct, cancellable: another Motion Align computation may hold the slot
     FastComputeRegion region(options.cancelRequested);
     if (!region.acquired()) return fail(FastSolveResult::Status::Cancelled, "cancelled before the compute slot was granted");
-    Ctx ctx(options);
-    ctxp = &ctx;
     const RoleView T{target.q, n}, S{source.q, m};
 
     // ---- t0: descriptor construction (shot neighbourhoods first, one descriptor build per frame) ----
     const auto t0 = Clock::now();
     std::vector<double> changeT, changeS;
+    ctx.beginStage("shots");
     computeChanges(ctx, T, changeT);
     computeChanges(ctx, S, changeS);
     const std::vector<ShotSpan> descShotsT = shotsFromChanges(changeT, n, kDescriptorCut);
@@ -938,21 +994,22 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
       return fail(FastSolveResult::Status::Refused, "Shot-count mismatch: Target " + std::to_string(out.targetShots.size()) + " vs Source " + std::to_string(out.sourceShots.size()));
 
     std::vector<float> dT, dS, fwd, chk, score;
+    ctx.beginStage("descriptors");
     buildDescriptors(ctx, T, descShotsT, dT);
     buildDescriptors(ctx, S, descShotsS, dS);
     out.counters.descriptorBuilds = fN;
     const auto tDesc = Clock::now();
-    ctx.progress("descriptors", fN, fN);
 
+    ctx.beginStage("correlation");
     correlate(ctx, dT, n, dS, m, fwd, chk, score, out.counters.tiles);
     out.counters.pairs = static_cast<std::uint64_t>(n) * m;
     releaseVec(dT);  // descriptors are released before phase fitting
     releaseVec(dS);
     const auto tCorr = Clock::now();
-    ctx.progress("correlation", out.counters.tiles, out.counters.tiles);
 
+    ctx.beginStage("matching");
     MatchOut mo;
-    const std::string refuse = runMatch(score.data(), fwd.data(), chk.data(), n, m, mo);
+    const std::string refuse = runMatch(ctx, score.data(), fwd.data(), chk.data(), n, m, mo);
     releaseVec(fwd);
     releaseVec(chk);
     if (!refuse.empty()) return fail(FastSolveResult::Status::Refused, refuse);
@@ -981,8 +1038,8 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
       }
     }
     const auto t1 = Clock::now();
-    ctx.progress("matching", static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(n));
 
+    ctx.beginStage("exposure");
     // ---- exposure fit for EVERY Source frame ----
     std::vector<float> bandT, bandS, appT, appS;
     bandT.assign(static_cast<std::size_t>(n) * kBandN, 0.0f);
@@ -1083,12 +1140,11 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     releaseVec(score);
     releaseVec(dist);
     const auto tExp = Clock::now();
-    ctx.progress("exposure", static_cast<std::uint64_t>(m), static_cast<std::uint64_t>(m));
 
+    ctx.beginStage("repair");  // one unit per Target recipe frame (direct frames are quick; flagged frames run the repair)
     // ---- recipes: unflagged direct with zero DIS; flagged repair ----
     out.recipes.assign(static_cast<std::size_t>(n), FastRecipe());
     Repairer repairer(T, S, out.sourceExposure);
-    std::uint64_t doneFlagged = 0;
     for (int i = 0; i < n; ++i) {
       if (ctx.poll()) throw Aborted{};
       FastRecipe& r = out.recipes[static_cast<std::size_t>(i)];
@@ -1128,12 +1184,11 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
         if (fr.method == FastMethod::Direct) ++out.counters.methodDirect;
         else if (fr.method == FastMethod::SingleWarp) ++out.counters.methodSingleWarp;
         else ++out.counters.methodDoubleWarp;
-        ++doneFlagged;
-        ctx.progress("repair", doneFlagged, out.counters.flagged);
       }
       r.donorFrame[0] = source.frames[r.donorIndex[0]].frame;
       r.donorFrame[1] = r.method == FastMethod::DoubleWarp ? source.frames[r.donorIndex[1]].frame : r.donorFrame[0];
       r.matchScore = matchScoreOf[static_cast<std::size_t>(i)];
+      ctx.units(1);
     }
     const auto t2 = Clock::now();
     out.times.descriptors = secondsSince(t0, tDesc);

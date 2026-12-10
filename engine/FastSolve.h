@@ -86,8 +86,16 @@ struct FastSolveOptions {
   // engine allocation; default imposes no cap (arithmetic is still overflow-checked and bad_alloc is a clean failure).
   std::uint64_t maxResidentBytes = ~std::uint64_t(0);
   std::function<bool()> cancelRequested;  // polled per tile / frame; also honors cancelFlag()
+  // Cumulative work units over the whole solve: `done` is monotonic and `total` is fixed (== fastSolveWorkUnits(nTarget, nSource)).
+  // `stage` is a static literal naming the running phase: "waiting" (compute slot), "shots", "descriptors", "correlation",
+  // "matching", "exposure", "repair". May be invoked from solver lanes, serialized (never concurrently) and throttled; the callback
+  // must only touch its own state (no host or UI calls).
   std::function<void(const char* stage, std::uint64_t done, std::uint64_t total)> progress;
 };
+
+// Exact number of progress units fastSolve reports for roles of nTarget / nSource frames (frames, correlation and appearance tiles,
+// matching rows, recipe frames). Same arithmetic fastSolve uses; callers must not duplicate the tile size.
+std::uint64_t fastSolveWorkUnits(std::size_t nTarget, std::size_t nSource);
 
 enum class FastMethod : std::uint8_t { Direct = 0, SingleWarp = 1, DoubleWarp = 2 };
 enum class FastMatchKind : std::uint8_t { None = 0, Reciprocal = 1, Bidirectional = 2 };
