@@ -677,7 +677,7 @@ bool fastTimingGuided(const std::uint8_t* mask, std::size_t nTarget) {
 }
 
 bool fastTimingStageActive(const FastSolveOptions& o, std::size_t nTarget) {
-  return o.bestEffortTiming && (!o.detectCuts || fastTimingGuided(o.targetMask, nTarget));
+  return o.bestEffortTiming && (!o.detectCuts || o.wholeSourceFrames || fastTimingGuided(o.targetMask, nTarget));
 }
 
 namespace {
@@ -1501,7 +1501,8 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
           return fail(FastSolveResult::Status::Cancelled, "cancelled; no result published");
       }
     }
-    const bool stageActive = options.bestEffortTiming && (!options.detectCuts || anyGuided);
+    const bool wholeFrames = options.bestEffortTiming && options.wholeSourceFrames;
+    const bool stageActive = options.bestEffortTiming && (!options.detectCuts || wholeFrames || anyGuided);
     if (stageActive && guided.empty()) guided.assign(nT, 0);
 
     // ---- admission (checked arithmetic, before any engine allocation) ----
@@ -1743,6 +1744,20 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
         if (pf.donor >= 0) {  // Accepted / Timed: clean direct copy of the donor, no DIS
           r.method = FastMethod::Direct;
           r.donorIndex[0] = static_cast<std::uint32_t>(pf.donor);
+          ++out.counters.methodDirect;
+        } else if (wholeFrames) {  // whole Source frames only: one discrete donor from the plan, no repair scoring, DIS, warp or blend
+          int d = pf.cand[0];
+          if (pf.tier == FastTimingTier::Interpolated) {
+            if (pf.blend && pf.ncand == 2 && pf.u > 0.5) d = pf.cand[1];  // nearest integer phase; a tie keeps the earlier donor
+          } else if (pf.tier == FastTimingTier::OpenEnd) {
+            d = pf.cand[pf.ncand - 1];  // 1:1 play-on (clamped to the paired Source shot) is the last candidate
+          }
+          const int shotLast = static_cast<int>(gsp.end) - 1;
+          const int lo = std::min(static_cast<int>(std::ceil(minPhase)), shotLast);  // never behind the preceding donor
+          d = std::max(d, lo);
+          d = std::min(d, std::max(pf.upper, lo));
+          r.method = FastMethod::Direct;
+          r.donorIndex[0] = static_cast<std::uint32_t>(d);
           ++out.counters.methodDirect;
         } else {
           RepairCands rc;

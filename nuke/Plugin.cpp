@@ -244,6 +244,9 @@ public:
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
     SetFlags(f, Knob::NO_ANIMATION);
     Tooltip(f, "Off (default): each of Target and Source is analysed as one single shot. On: shot cuts are detected automatically in both. Used by the next Analyze; an existing result is not changed.");
+    Bool_knob(f, &_wholeFrames, "whole_frames", "Keep whole Source frames");
+    SetFlags(f, Knob::NO_ANIMATION);
+    Tooltip(f, "Off (default): uncertain frames may be repaired with a warp or blend of Source frames. On: every Target frame is one unaltered whole Source frame (no warp, no blend); uncertain frames are still listed in Status. Used by the next Analyze; an existing result is not changed.");
     String_knob(f, &_recipe, "recipe");  // saved automatic record (base64 text); written only by a complete Analyze
     SetFlags(f, Knob::INVISIBLE);
   }
@@ -280,6 +283,7 @@ public:
     _summaryDone = false;
     _lastFraction = 0.0;
     _runDetectCuts = _detectCuts;  // the mode bound for this whole Analyze (later edits apply to the next one)
+    _runWholeFrames = _wholeFrames;
     _analyzing.store(true);
   }
 
@@ -368,8 +372,20 @@ private:
     std::string why;
     const StatePtr st = recordNow(why);
     if (!st) return false;
-    setStatus(mn::describeRecord(*st) + "; colour: Nuke linear only");
+    setStatus(mn::describeRecord(*st) + wholeFramesNote(*st) + "; colour: Nuke linear only");
     return true;
+  }
+
+  // Describes the SAVED pixels only (the record does not store the checkbox): non-empty when every recipe of every view is a Direct copy.
+  static std::string wholeFramesNote(const mn::RecordState& st) {
+    if (st.views.empty()) return std::string();
+    for (const auto& kv : st.views) {
+      const std::vector<ma::FastRecipe>& rc = kv.second.result.recipes;
+      if (rc.empty()) return std::string();
+      for (const ma::FastRecipe& r : rc)
+        if (r.method != ma::FastMethod::Direct) return std::string();
+    }
+    return "; saved result: every frame is one whole Source frame (no warp or blend)";
   }
 
   void setStatus(const std::string& text) {
@@ -537,7 +553,8 @@ private:
     si.analysisIdentity = _color.identity;
     ma::FastSolveOptions opt;
     opt.detectCuts = _runDetectCuts;
-    opt.bestEffortTiming = true;  // Nuke always opts in: single shot -> every frame labelled; with cuts -> only when a guided mask frame exists
+    opt.bestEffortTiming = true;  // Nuke always opts in: the timing stage runs for a single shot, for Keep whole Source frames, or (with cuts) when a guided mask frame exists
+    opt.wholeSourceFrames = _runWholeFrames;  // before fastTimingStageActive / fastSolveWorkUnits below, so the progress total matches
     opt.targetMask = vj.maskWired ? vj.targetMask.data() : nullptr;  // borrowed for this call only
     // Solver lanes touch only these attempt-local atomics; the Analyze thread (below) owns every host call and polls cancelled().
     std::atomic<bool> solveCancel{false};
@@ -654,7 +671,8 @@ private:
     const std::shared_ptr<const mn::RecordState> checked = mn::loadRecord(text, why);
     if (!checked) throw mn::HostAcquireError("the new record failed its own check: " + why);
 
-    std::string msg = mn::describeRecord(*checked) + "; detect cuts " + (_runDetectCuts ? "on" : "off");
+    std::string msg = mn::describeRecord(*checked) + wholeFramesNote(*checked) + "; detect cuts " + (_runDetectCuts ? "on" : "off") +
+                      "; Keep whole Source frames " + (_runWholeFrames ? "on" : "off") + " for this Analyze";
     Knob* rk = knob("recipe");
     if (!rk) throw mn::HostAcquireError("the record knob is unavailable");
     rk->set_text(text.c_str());
@@ -671,6 +689,8 @@ private:
   std::string _recipe;
   bool _detectCuts = false;     // saved knob; Nuke default is one single shot
   bool _runDetectCuts = false;  // snapshot taken at beginExecuting
+  bool _wholeFrames = false;     // saved knob "whole_frames": every Target frame becomes one whole Source frame
+  bool _runWholeFrames = false;  // snapshot taken at beginExecuting
   std::atomic<bool> _cancel{false};
   mutable std::atomic<bool> _analyzing{false};
   std::unique_ptr<mn::HostFrameAcquirer> _acq;

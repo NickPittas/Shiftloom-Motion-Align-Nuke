@@ -4,11 +4,11 @@ This is a local package for Linux x86-64, built against the Nuke 17.1v1 SDK. It 
 
 ## 1. Extract the plug-in
 
-Copy `ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip` to the destination PC. If upgrading, exit Nuke after your work has finished and move the existing `~/.nuke/ShiftloomMotionAlign` folder to a backup location outside Nuke's plug-in path. From the directory containing the ZIP, run:
+Copy `ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-9b8b944d.zip` to the destination PC. If upgrading, exit Nuke after your work has finished and move the existing `~/.nuke/ShiftloomMotionAlign` folder to a backup location outside Nuke's plug-in path. This matters: `unzip -n` never overwrites, so with an old folder still in place it silently keeps the old module and libraries and skips the new ones. From the directory containing the ZIP, run:
 
 ```sh
 mkdir -p "$HOME/.nuke"
-unzip -n ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip -d "$HOME/.nuke"
+unzip -n ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-9b8b944d.zip -d "$HOME/.nuke"
 ```
 
 The module should now be at `~/.nuke/ShiftloomMotionAlign/ShiftloomMotionAlignNuke17_1.so`. Keep the three bundled OpenCV libraries beside it. To verify the installed files, run:
@@ -45,9 +45,13 @@ Restart Nuke. Choose **Shiftloom → Motion Align** in the Nodes menu, or press 
 
 ## 4. Connect and analyze
 
-Controls on the node: **Status** (read-only), **Analyze**, **Abort** and **Detect cuts**. Inputs: **Target** (0), **Source** (1) and the optional **Match mask** (2).
+Controls on the node: **Status** (read-only), **Analyze**, **Abort**, **Detect cuts** and **Keep whole Source frames**. Inputs: **Target** (0), **Source** (1) and the optional **Match mask** (2).
 
 Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). The supported setup uses full-resolution, directly connected Reads with their input colorspaces set correctly, Raw disabled, and the project's color management set to **Nuke** with a **linear** working space. Click **Analyze** to open Nuke’s Render panel. Set the full Target range and confirm. Use an ordinary Write node for the result. The node’s **Abort** button requests cancellation and preserves the previous completed analysis. By default Target and Source are each analyzed as a single shot; tick **Detect cuts** before Analyze only when the footage contains real cuts that should be matched shot by shot (the number of detected shots must then match). The setting applies to the next Analyze and does not change an existing result.
+
+### Keep whole Source frames
+
+**Keep whole Source frames** (default off, directly below **Detect cuts**): turn it on and press **Analyze** to give every Target frame one complete, unaltered Source frame, with no warp and no blend. It takes effect on the next Analyze; an existing result is not changed. Uncertain frames are still listed in **Status**, and when timing is uncertain a Source frame can repeat or be skipped.
 
 ### Optional: Match mask
 
@@ -75,6 +79,13 @@ for l in sorted({x.split()[-1] for x in open("/proc/self/maps") if "ShiftloomMot
     print(l, hashlib.sha256(open(l, "rb").read()).hexdigest())
 ```
 
-Every `ShiftloomMotionAlignNuke17_1.so` printed should be the single expected file, with SHA-256 `1465d78aad3bffd510f4fa591a7630913956bac83f3a2569b02e62f93c1a4e11`. If another path or hash appears, exit Nuke after your work has finished, move the stale copy out of the plug-in path, and start Nuke again.
+Every `ShiftloomMotionAlignNuke17_1.so` printed should be the single expected file, with SHA-256 `d47517bd7e0ca43c9578e983f7f9016ccce2577bbab5983407b98d438466249d`. If another path or hash appears, exit Nuke after your work has finished, move the stale copy out of the plug-in path, and start Nuke again.
 
 An empty list means no module with this name appeared in the process map. Check the load path in your startup script and restart Nuke after saving your work.
+
+## Package records and evidence
+
+- Module: `ShiftloomMotionAlignNuke17_1.so`, SHA-256 `d47517bd7e0ca43c9578e983f7f9016ccce2577bbab5983407b98d438466249d`, built for the Nuke 17.1v1 SDK. `SHA256SUMS` covers every other ZIP member, including this guide.
+- Source: `nuke-9b8b944d-source.zip`, SHA-256 `abb522110b79d1589342b9bb77096cdc715da4630180b28ea833cba10586da08`. It is the `c7cc2a6f` source, with `engine/FastSolve.cpp` and `engine/FastSolve.h` from `b6722596` and `nuke/Plugin.cpp` from `9b8b944d`.
+- Checked on Linux Nuke 17.1v1, 64-frame shot, guide connected to Match mask, Detect cuts off, Keep whole Source frames on: Analyze gave 64 Direct frames with no warps and no blends. Nine frames were compared across the full raster, RGBA, against their selected Source frames and matched exactly; the other frames were not pixel-compared. Reopening the graph preserved the analysis and reproduced both sampled frames. With Detect cuts on, the clips gave four Target shots and one Source shot; Analyze refused the unequal pairing and kept the earlier result.
+- Not yet checked: a positive whole-frame match across a real multi-shot edit; the checkbox and the reopened Status seen in a Nuke window; cancelling during a whole-frame solve.

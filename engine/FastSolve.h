@@ -112,6 +112,12 @@ struct FastSolveOptions {
   // guide); any plane with two different byte values is GUIDED. The mask steers timing only: it never touches output RGB, alpha or a
   // warp field. Must stay valid for the whole fastSolve call.
   const std::uint8_t* targetMask = nullptr;
+  // false (default): nothing changes. true: only with bestEffortTiming; the timing stage is ACTIVE regardless of detectCuts / guide, and EVERY
+  // Target frame becomes a clean Direct copy of one whole Source frame: no DIS, no warp, no blend, even with detectCuts on. Frames without a
+  // supported donor take a discrete donor from their plan (Approximate: gradient winner; Interpolated: nearest integer phase, the upper donor
+  // only when its weight exceeds 0.5; OpenEnd: 1:1 play-on clamped to the paired Source shot; Unsupported: 1:1 from the shot's first frame).
+  // The donor never moves behind the preceding frame's donor and never leaves the paired Source shot.
+  bool wholeSourceFrames = false;
 };
 
 // 640*360: bytes of one targetMask plane.
@@ -120,7 +126,7 @@ constexpr std::size_t kFastTimingMaskBytes = static_cast<std::size_t>(kProxyWidt
 // True when any of the nTarget planes of `targetMask` is guided (not every byte equal). nullptr / nTarget == 0 -> false. Read-only,
 // allocation-free, no cancellation (one pass of at most nTarget*230,400 bytes; stops at the first guided plane).
 bool fastTimingGuided(const std::uint8_t* targetMask, std::size_t nTarget);
-// True when fastSolve would run the timing stage for these options: bestEffortTiming && (!detectCuts || fastTimingGuided(targetMask, nTarget)).
+// True when fastSolve would run the timing stage for these options: bestEffortTiming && (!detectCuts || wholeSourceFrames || fastTimingGuided(targetMask, nTarget)).
 bool fastTimingStageActive(const FastSolveOptions& options, std::size_t nTarget);
 
 // Exact number of progress units fastSolve reports for roles of nTarget / nSource frames (frames, correlation and appearance tiles,

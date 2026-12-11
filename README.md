@@ -2,25 +2,31 @@
 
 ## Current downloads
 
-[Download the latest release](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest)
+[Latest release](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest). Each file below is also kept in this repository's `downloads/` folder.
 
-| Host | Download | Source | Install guide |
-| --- | --- | --- | --- |
-| Nuke 17.1 · Linux x86-64 | [`ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip) | top-level `engine/`, `nuke/`, `cmake/`, `CMakeLists.txt` (Shiftloom `c7cc2a6f`) | [docs/INSTALL.md](docs/INSTALL.md) |
-| Nuke 17.1v2 · Windows x64 | [ShiftloomMotionAlign-Nuke17.1v2-win-x64-c7cc2a6f.zip](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-Nuke17.1v2-win-x64-c7cc2a6f.zip) | top-level source (`c7cc2a6f`) | [Windows Nuke guide](docs/INSTALL-Nuke-Windows.md) |
-| After Effects 26.5 · Windows x64 | [`ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip) | [`after_effects_b6722596/`](after_effects_b6722596) or the exact archive [`ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip) (Shiftloom `892bb80f`, adapter `b6722596`) | [docs/INSTALL-AE.md](docs/INSTALL-AE.md) |
+| Host | Latest download | Repository copy | Source | Install guide |
+| --- | --- | --- | --- | --- |
+| Nuke 17.1 · Linux x86-64 | [`ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-9b8b944d.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest/download/ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-9b8b944d.zip) | [`downloads/`](downloads/ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-9b8b944d.zip) | [`nuke-9b8b944d-source.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest/download/nuke-9b8b944d-source.zip) or the top-level source | [docs/INSTALL.md](docs/INSTALL.md) |
+| Nuke 17.1v2 · Windows x64 | [`ShiftloomMotionAlign-Nuke17.1v2-win-x64-9b8b944d.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest/download/ShiftloomMotionAlign-Nuke17.1v2-win-x64-9b8b944d.zip) | [`downloads/`](downloads/ShiftloomMotionAlign-Nuke17.1v2-win-x64-9b8b944d.zip) | same as Linux | [docs/INSTALL-Nuke-Windows.md](docs/INSTALL-Nuke-Windows.md) |
+| After Effects 26.5 · Windows x64 | [`ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest/download/ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip) | [`downloads/`](downloads/ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip) | [`ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest/download/ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip) or [`after_effects_b6722596/`](after_effects_b6722596) | [docs/INSTALL-AE.md](docs/INSTALL-AE.md) |
 
-Older packages remain in `downloads/` for history (Nuke `136c57f4`, After Effects `c52d2090`). Use the package for your host and OS above.
+Older packages remain in `downloads/` for history (Nuke `c7cc2a6f` for Linux and Windows, Nuke `136c57f4`, After Effects `c52d2090`). Use the package for your host and OS above.
 
 ## Nuke 17.1
 
-Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). To guide timing, connect an animated Roto drawn on the Target timeline to the optional **Match mask** (input 2). Controls on the node, as shipped in `nuke/Plugin.cpp`: **Status** (read-only), **Analyze**, **Abort** and **Detect cuts** (default off, for the next Analyze). Leave Detect cuts off for a single shot. **Analyze** opens Nuke’s Render panel. Set the full Target range and confirm. **Abort** requests cancellation. Run Analyze again after changing the guide.
+Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). To guide timing, connect an animated Roto drawn on the Target timeline to the optional **Match mask** (input 2). Controls on the node, as shipped in `nuke/Plugin.cpp`: **Status** (read-only), **Analyze**, **Abort**, **Detect cuts** (default off, for the next Analyze) and **Keep whole Source frames** (below). Leave Detect cuts off for a single shot. **Analyze** opens Nuke’s Render panel. Set the full Target range and confirm. **Abort** requests cancellation. Run Analyze again after changing the guide.
 
 A confident match outputs the entire selected Source frame, including alpha. When a pose is missing, Motion Align makes a best-effort repair and lists approximate, filled, and held frame ranges in **Status**.
 
-**Keep whole Source frames** is an After Effects control. In Nuke, connect **Match mask** in the Node Graph. To check a Linux update, create a fresh node and verify the loaded module’s path and checksum using [docs/INSTALL.md](docs/INSTALL.md).
+**Keep whole Source frames** (default off, directly below **Detect cuts**): turn it on and press **Analyze** to give every Target frame one complete, unaltered Source frame, with no warp and no blend. It takes effect on the next Analyze; an existing result is not changed. Uncertain frames are still listed in **Status**, and when timing is uncertain a Source frame can repeat or be skipped.
 
-The Windows module was built against Nuke 17.1v2 and verified offline. A Windows host-load check is pending. In terminal Nuke 17.1v1 on Linux, the cut-enabled reference run reproduced all 747 frame decisions and took 117.1 seconds to analyze.
+After an update on Linux, move the old `~/.nuke/ShiftloomMotionAlign` folder away first (`unzip -n` does not overwrite, so a leftover old copy keeps loading), then create a fresh node and verify the loaded module's path and checksum using [docs/INSTALL.md](docs/INSTALL.md).
+
+**Evidence.** Linux Nuke 17.1v1, 64-frame shot, Match mask connected, Detect cuts off: 64 Direct frames, no warps and no blends. Nine frames were compared across the full raster, RGBA, against their selected Source frames and matched exactly; the other frames were not pixel-compared. Reopening the graph preserved the analysis and reproduced both sampled frames. With Detect cuts on, the clips gave four Target shots and one Source shot; Analyze refused the unequal pairing and kept the earlier result.
+
+**Windows Nuke 17.1v2:** configured, built and checked as a binary only (x64 DLL, `DDImage.dll` import, control names present). It has not been loaded in Windows Nuke yet.
+
+**Still open:** a positive whole-frame match across a real multi-shot edit; the checkbox and the reopened Status seen in a Nuke window; cancelling during a whole-frame solve; the first Windows Nuke load.
 
 ## After Effects 26.5 on Windows
 
@@ -37,7 +43,7 @@ Evidence limits: the binary is the one compiled and installed on the build machi
 
 The two hosts were built from different revisions of the shared engine, so the trees are kept apart:
 
-- **Top-level source** (`engine/`, `nuke/`, `cli/`, `cmake/`, `CMakeLists.txt`) is the Nuke source and maps to Shiftloom `c7cc2a6f9c20cdf3a122f97ce95381d36c1bd894`. It does not build the current After Effects plug-in.
+- **Top-level source** (`engine/`, `nuke/`, `cli/`, `cmake/`, `CMakeLists.txt`) is the current Nuke source, identical to `nuke-9b8b944d-source.zip`: Shiftloom `c7cc2a6f9c20cdf3a122f97ce95381d36c1bd894`, plus `engine/FastSolve.cpp` and `engine/FastSolve.h` from `b6722596`, plus `nuke/Plugin.cpp` from `9b8b944d`. It does not build the current After Effects plug-in.
 - **`after_effects_b6722596/`** is the exact extracted build source of the current After Effects plug-in (Shiftloom `892bb80f`, adapter `b6722596`), with its own engine copy. Its bundled Nuke adapter predates Detect cuts and Match mask. Build Nuke from the top-level source. To rebuild the current AE binary use this tree or the exact archive, not the top-level files. `SOURCE-SHA256.txt` lists every file's hash.
 - **`after_effects/`** at the top level is an older snapshot, superseded; see its README.
 
@@ -47,10 +53,11 @@ Building from source requires OpenCV 4.12.0 and the SDK for the selected host.
 
 | File | SHA-256 |
 | --- | --- |
-| Nuke zip `ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip` | `3641efaa3daf79dee7853dc48ce11119513ce4e4a83a9a3ba1407465271d9203` |
-| Nuke `ShiftloomMotionAlignNuke17_1.so` | `1465d78aad3bffd510f4fa591a7630913956bac83f3a2569b02e62f93c1a4e11` |
-| Windows Nuke ZIP | `d5200b409a0bcc4c46947bab3583aa3e0050a076245623daa05c6efa06d57cf5` |
-| Windows Nuke DLL | `e8f7078f9a72efb9ccf71a90c6178e3f84e3595588b340009c05f58b0568ab12` |
+| Nuke Linux zip `ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-9b8b944d.zip` | `30a2e885077bebe0fe32e39da57f0aeb557d8fe3d68247f621a3fbf7f9b23957` |
+| Nuke Linux `ShiftloomMotionAlignNuke17_1.so` | `d47517bd7e0ca43c9578e983f7f9016ccce2577bbab5983407b98d438466249d` |
+| Nuke Windows zip `ShiftloomMotionAlign-Nuke17.1v2-win-x64-9b8b944d.zip` | `264e51e19dbc053e29aa3e1f598aa512238315fa9d373dcfc64ca098eef44379` |
+| Nuke Windows `ShiftloomMotionAlignNuke17_1.dll` | `55ab4b2247de094df310544a53dc1a08227cbb4a4dcc4a957da62fba37983fac` |
+| Nuke source `nuke-9b8b944d-source.zip` | `abb522110b79d1589342b9bb77096cdc715da4630180b28ea833cba10586da08` |
 | AE zip `ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip` | `ab2104e8a87dd9852da7002d6e5f6f6f0f3ccaa6e709f2ed8d9d238bef53289c` |
 | AE `ShiftloomMotionAlignAE.aex` (2,258,432 bytes) | `8102dbf342f6f6d6bf36ee13b1b4b8c91b5701e5d05c4c6b6307cf60e43a49d1` |
 | AE build source `ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip` | `bfafdd364cf5e94b3629227f4e2a663b8bd79737234f267f1fcb4c34924b0dd2` |
