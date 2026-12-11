@@ -2,14 +2,17 @@
 
 ## Current downloads
 
+[Download the latest release](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest)
+
 | Host | Download | Source | Install guide |
 | --- | --- | --- | --- |
 | Nuke 17.1 · Linux x86-64 | [`ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip) | top-level `engine/`, `nuke/`, `cmake/`, `CMakeLists.txt` (Shiftloom `c7cc2a6f`) | [docs/INSTALL.md](docs/INSTALL.md) |
+| Nuke 17.1v2 · Windows x64 | [ShiftloomMotionAlign-Nuke17.1v2-win-x64-c7cc2a6f.zip](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-Nuke17.1v2-win-x64-c7cc2a6f.zip) | top-level source (`c7cc2a6f`) | [Windows Nuke guide](docs/INSTALL-Nuke-Windows.md) |
 | After Effects 26.5 · Windows x64 | [`ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip) | [`after_effects_b6722596/`](after_effects_b6722596) or the exact archive [`ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip`](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/raw/refs/heads/main/downloads/ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip) (Shiftloom `892bb80f`, adapter `b6722596`) | [docs/INSTALL-AE.md](docs/INSTALL-AE.md) |
 
-Older packages remain in `downloads/` for history (Nuke `136c57f4`, After Effects `c52d2090`). Use the two above.
+Older packages remain in `downloads/` for history (Nuke `136c57f4`, After Effects `c52d2090`). Use the package for your host and OS above.
 
-## Nuke 17.1 on Linux
+## Nuke 17.1
 
 Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). To guide timing, connect an animated Roto drawn on the Target timeline to the optional **Match mask** (input 2). Controls on the node, as shipped in `nuke/Plugin.cpp`: **Status** (read-only), **Analyze**, **Abort** and **Detect cuts** (default off, for the next Analyze). Leave Detect cuts off for a single shot. **Analyze** opens Nuke’s Render panel. Set the full Target range and confirm. **Abort** requests cancellation. Run Analyze again after changing the guide.
 
@@ -17,7 +20,7 @@ A confident match outputs the entire selected Source frame, including alpha. Whe
 
 **Keep whole Source frames** is an After Effects control. In Nuke, connect **Match mask** in the Node Graph. To check a Linux update, create a fresh node and verify the loaded module’s path and checksum using [docs/INSTALL.md](docs/INSTALL.md).
 
-In terminal Nuke 17.1v1 on Linux, the cut-enabled reference run reproduced all 747 frame decisions and took 117.1 seconds to analyze.
+The Windows module was built against Nuke 17.1v2 and verified offline. A Windows host-load check is pending. In terminal Nuke 17.1v1 on Linux, the cut-enabled reference run reproduced all 747 frame decisions and took 117.1 seconds to analyze.
 
 ## After Effects 26.5 on Windows
 
@@ -46,8 +49,10 @@ Building from source requires OpenCV 4.12.0 and the SDK for the selected host.
 | --- | --- |
 | Nuke zip `ShiftloomMotionAlign-Nuke17.1-Linux-x86_64-c7cc2a6f-r2.zip` | `3641efaa3daf79dee7853dc48ce11119513ce4e4a83a9a3ba1407465271d9203` |
 | Nuke `ShiftloomMotionAlignNuke17_1.so` | `1465d78aad3bffd510f4fa591a7630913956bac83f3a2569b02e62f93c1a4e11` |
+| Windows Nuke ZIP | `d5200b409a0bcc4c46947bab3583aa3e0050a076245623daa05c6efa06d57cf5` |
+| Windows Nuke DLL | `e8f7078f9a72efb9ccf71a90c6178e3f84e3595588b340009c05f58b0568ab12` |
 | AE zip `ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip` | `ab2104e8a87dd9852da7002d6e5f6f6f0f3ccaa6e709f2ed8d9d238bef53289c` |
 | AE `ShiftloomMotionAlignAE.aex` (2,258,432 bytes) | `8102dbf342f6f6d6bf36ee13b1b4b8c91b5701e5d05c4c6b6307cf60e43a49d1` |
 | AE build source `ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip` | `bfafdd364cf5e94b3629227f4e2a663b8bd79737234f267f1fcb4c34924b0dd2` |
 
-Both binary packages carry the OpenCV, SoftFloat, flatbuffers (and, for AE, zlib) license notices under `licenses/`.
+The binary packages include their third-party notices under `licenses/`.
