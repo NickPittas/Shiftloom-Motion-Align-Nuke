@@ -1,13 +1,13 @@
 # Install Shiftloom Motion Align for After Effects on Windows
 
-Package: **ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip** (native 64-bit Windows effect for After Effects 26.5; Shiftloom revision `892bb80f`, adapter `b6722596`). It is not for macOS or other Nuke or After Effects versions.
+Package: **ShiftloomMotionAlign-AE26.5-Windows-x64-b6722596.zip** (native 64-bit Windows effect for After Effects 26.5; Shiftloom revision `892bb80f`, adapter `b6722596`).
 
 ## Install or update
 
 1. Save your project. After any active renders finish, quit After Effects and close its render processes.
 2. Extract the ZIP. Copy `ShiftloomMotionAlignAE.aex` into your After Effects installation's `Support Files\Plug-ins` folder. For After Effects 2026 the usual location is `C:\Program Files\Adobe\Adobe After Effects 2026\Support Files\Plug-ins`. Windows may ask for administrator approval.
 3. If an earlier copy is installed, such as a `c52d2090` build, move it outside the plug-in folder as a backup before copying the new file. Keep a single installed copy so After Effects loads the intended build.
-4. Open After Effects and look under **Effect → Shiftloom → Shiftloom Motion Align**. Apply it as a new effect; do not rely on an instance saved with an earlier build.
+4. Open After Effects and look under **Effect → Shiftloom → Shiftloom Motion Align**. Existing instances retain their saved alignment until you press **Analyze** again.
 
 To check the installed file in PowerShell, run the following command and compare the result with the SHA-256 below.
 
@@ -33,16 +33,16 @@ Get-FileHash 'C:\Program Files\Adobe\Adobe After Effects 2026\Support Files\Plug
 | **Detect cuts** (default off) | Off analyzes Target and Source each as one continuous shot. On infers shot boundaries first. Used only by the next Analyze. |
 | **Keep whole Source frames** (default off) | On makes every Target frame a clean whole Source frame, with no warp or blend. Used only by the next Analyze. |
 
-Changing either checkbox after an analysis sets Status to *Settings changed: Analyze again*; press **Analyze** again. There is no Match mask in the After Effects build.
+Changing Source or either checkbox after a successful analysis sets Status to *Settings changed: Analyze again*. Press **Analyze** to apply the new settings.
 
 ## Colour
 
-The comp's working-space ICC profile must have an exactly linear, sRGB, BT.709 or Rec.709 gamma 2.4 transfer curve. Any other transfer curve, including a different plain gamma, makes Analyze refuse and write the reason to the log. No gamma approximation is attempted.
+Analyze accepts RGB matrix profiles with Rec.709/sRGB primaries and matching linear, sRGB, BT.709 or gamma 2.4 transfer curves in all three channels. If the profile falls outside the supported ranges, the log gives the reason.
 
 ## Log file
 
-Each Analyze outcome (Analyzed, Refused, Cancelled, Failed), its settings and a per-frame summary are written to `%APPDATA%\Shiftloom\logs\motion-align-ae.log`. The file rolls to `motion-align-ae.old.log` above 1 MiB. Logging is best effort and silent; if the file cannot be written, nothing is shown.
+After success, the log records the settings and a frame-by-frame list of Source choices. A refusal records the settings and reason. Cancellation and failure record the reason. The log lives at `%APPDATA%\Shiftloom\logs\motion-align-ae.log`. The file rolls to `motion-align-ae.old.log` above 1 MiB. Logging is best effort and silent; if the file cannot be written, nothing is shown.
 
 ## Evidence and limits
 
-This Windows x64 build was compiled against the Adobe 27.0 SDK. The package's `ShiftloomMotionAlignAE.aex` has the checksum above, which matches the copy installed for After Effects 26.5 on the build machine. The build's source is published beside it (see the repository README). This package makes no claim of completed interactive After Effects verification of the progress dialog, Cancel, Whole frames, Detect cuts or a full mixed-rate render. Windows only; there is no Nuke build in this package.
+This Windows x64 build used the Adobe 27.0 SDK. The packaged effect matches the installed build by SHA-256. Interactive verification of whole-frame timing on the glove shot is pending. The repository README links the exact build source.

@@ -47,7 +47,7 @@ Restart Nuke. Choose **Shiftloom → Motion Align** in the Nodes menu, or press 
 
 Controls on the node: **Status** (read-only), **Analyze**, **Abort** and **Detect cuts**. Inputs: **Target** (0), **Source** (1) and the optional **Match mask** (2).
 
-Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). The supported setup uses full-resolution, directly connected Reads with their input colorspaces set correctly, Raw disabled, and the project's color management set to **Nuke** with a **linear** working space. Click **Analyze** over the full Target range, then use an ordinary Write node for the result. By default Target and Source are each analyzed as a single shot; tick **Detect cuts** before Analyze only when the footage contains real cuts that should be matched shot by shot (the number of detected shots must then match). The setting applies to the next Analyze and does not change an existing result.
+Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). The supported setup uses full-resolution, directly connected Reads with their input colorspaces set correctly, Raw disabled, and the project's color management set to **Nuke** with a **linear** working space. Click **Analyze** to open Nuke’s Render panel. Set the full Target range and confirm. Use an ordinary Write node for the result. The node’s **Abort** button requests cancellation and preserves the previous completed analysis. By default Target and Source are each analyzed as a single shot; tick **Detect cuts** before Analyze only when the footage contains real cuts that should be matched shot by shot (the number of detected shots must then match). The setting applies to the next Analyze and does not change an existing result.
 
 ### Optional: Match mask
 
@@ -77,4 +77,4 @@ for l in sorted({x.split()[-1] for x in open("/proc/self/maps") if "ShiftloomMot
 
 Every `ShiftloomMotionAlignNuke17_1.so` printed should be the single expected file, with SHA-256 `1465d78aad3bffd510f4fa591a7630913956bac83f3a2569b02e62f93c1a4e11`. If another path or hash appears, exit Nuke after your work has finished, move the stale copy out of the plug-in path, and start Nuke again.
 
-Only this Linux x86-64 Nuke 17.1 build is published. The controls above are the complete list in this build.
+An empty list means no module with this name appeared in the process map. Check the load path in your startup script and restart Nuke after saving your work.
