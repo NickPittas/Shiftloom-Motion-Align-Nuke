@@ -45,6 +45,8 @@ Restart Nuke. Choose **Shiftloom → Motion Align** in the Nodes menu, or press 
 
 ## 4. Connect and analyze
 
+Controls on the node: **Status** (read-only), **Analyze**, **Abort** and **Detect cuts**. Inputs: **Target** (0), **Source** (1) and the optional **Match mask** (2).
+
 Connect the original footage to **Target** (input 0) and the generated footage to **Source** (input 1). The supported setup uses full-resolution, directly connected Reads with their input colorspaces set correctly, Raw disabled, and the project's color management set to **Nuke** with a **linear** working space. Click **Analyze** over the full Target range, then use an ordinary Write node for the result. By default Target and Source are each analyzed as a single shot; tick **Detect cuts** before Analyze only when the footage contains real cuts that should be matched shot by shot (the number of detected shots must then match). The setting applies to the next Analyze and does not change an existing result.
 
 ### Optional: Match mask
@@ -62,3 +64,17 @@ The node has an optional third input, **Match mask**. Original footage goes to *
 If Analyze refuses a Raw Read, turn Raw off on that Read. With Continue on error enabled for both attempts, running Analyze again on the same node succeeded. If it was disabled and Status still shows the old refusal, create a fresh Motion Align node, reconnect Target/Source/Match mask, and Analyze again. A new success Status confirms recomputation. A refused or repeated Analyze that did no work does not remove an alignment saved earlier; that saved alignment can still render.
 
 For a one-session load, run the `init.py` snippet in Nuke's Script Editor and then run `nuke.createNode("ShiftloomMotionAlign")`.
+
+## Confirm which module Nuke loaded
+
+After an update, open the script and create a **new** Motion Align node rather than relying on one saved with an older package. Duplicate copies on the plug-in path, such as a stale `~/.nuke/ShiftloomMotionAlign` backup or another `ShiftloomMotionAlignNuke17_1.so`, can be the one that loads. In the Script Editor, run:
+
+```python
+import hashlib
+for l in sorted({x.split()[-1] for x in open("/proc/self/maps") if "ShiftloomMotionAlign" in x}):
+    print(l, hashlib.sha256(open(l, "rb").read()).hexdigest())
+```
+
+Every `ShiftloomMotionAlignNuke17_1.so` printed should be the single expected file, with SHA-256 `1465d78aad3bffd510f4fa591a7630913956bac83f3a2569b02e62f93c1a4e11`. If another path or hash appears, exit Nuke after your work has finished, move the stale copy out of the plug-in path, and start Nuke again.
+
+Only this Linux x86-64 Nuke 17.1 build is published. The controls above are the complete list in this build.

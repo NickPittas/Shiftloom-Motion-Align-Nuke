@@ -1,0 +1,643 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "shiftloom.motion_alignment.raw_manifest.v2",
+  "title": "Motion alignment raw manifest v1 (import / import-float)",
+  "description": "Written by shiftloom_motion_align import/import-float as <manifest>. Version 2 (reduced rational timing, record MA1E v2). All data (native frames, proxies) plus the immutable descriptor and content report live in one owned directory named by `generation` (gen-<16 lowercase hex>), located under the output directory; `descriptor.path`, `content.path` and every `native`/`proxy` path point inside it and are relative to the manifest directory. `raw` paths inside a descriptor resolve against that descriptor's own directory. The fixed-name native-frames.json/content.json beside the manifest are compatibility entry points replaced AFTER the manifest commit; `compat_entry_points` hashes are a snapshot valid only while this manifest is the current one at its path (a later import replaces those files and removes the superseded generation). `roles.*.input.path` and `roles.*.inputs[].path` are absolute. Descriptor and content envelopes stay at version 1; timing in them is reduced [num,den] pairs, so manifests/descriptors with numeric (float) timing from earlier revisions do not satisfy this contract. Source = generated, Target = original reference.",
+  "type": "object",
+  "required": [
+    "schema",
+    "version",
+    "producer",
+    "tools",
+    "policy",
+    "descriptor",
+    "content",
+    "roles",
+    "generation",
+    "compat_entry_points"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": "shiftloom.motion_alignment.raw_manifest"
+    },
+    "generation": {
+      "type": "string",
+      "pattern": "^gen-[0-9a-f]{16}$",
+      "description": "Owned immutable generation directory."
+    },
+    "compat_entry_points": {
+      "type": "object",
+      "required": [
+        "descriptor",
+        "content"
+      ],
+      "additionalProperties": false,
+      "description": "Snapshot (at commit time) of the fixed-name native-frames.json and content.json beside the manifest. Not valid references in a saved or superseded manifest.",
+      "properties": {
+        "descriptor": {
+          "$ref": "#/$defs/fileRef"
+        },
+        "content": {
+          "$ref": "#/$defs/fileRef"
+        }
+      }
+    },
+    "version": {
+      "const": 2
+    },
+    "producer": {
+      "type": "object",
+      "required": [
+        "tool",
+        "tool_version",
+        "command",
+        "opencv",
+        "argv"
+      ],
+      "properties": {
+        "tool": {
+          "type": "string"
+        },
+        "tool_version": {
+          "type": "string"
+        },
+        "command": {
+          "enum": [
+            "import",
+            "import-float"
+          ]
+        },
+        "opencv": {
+          "type": "string"
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tools": {
+      "type": "object",
+      "description": "Movie import only: decoder/tool versions and exact decode argument vector.",
+      "properties": {
+        "ffmpeg": {
+          "type": "object",
+          "required": [
+            "path",
+            "version",
+            "decode_args"
+          ]
+        },
+        "ffprobe": {
+          "type": "object",
+          "required": [
+            "path",
+            "version"
+          ],
+          "properties": {
+            "alpha_query": {
+              "type": "string",
+              "description": "The -show_pixel_formats query used to decide movie alpha presence."
+            }
+          }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "required": [
+        "proxy",
+        "native_layout",
+        "identity"
+      ],
+      "properties": {
+        "proxy": {
+          "type": "object"
+        },
+        "native_layout": {
+          "type": "string"
+        },
+        "identity": {
+          "type": "string"
+        }
+      }
+    },
+    "descriptor": {
+      "$ref": "#/$defs/fileRef"
+    },
+    "content": {
+      "$ref": "#/$defs/fileRef"
+    },
+    "roles": {
+      "type": "object",
+      "required": [
+        "target",
+        "source"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/role"
+        },
+        "source": {
+          "$ref": "#/$defs/role"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "fileRef": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "ratPair": {
+      "description": "Reduced rational [num,den], den>0; zero is [0,1]. Timing is never a JSON float.",
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "intPair": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "intQuad": {
+      "type": "array",
+      "items": {
+        "type": "integer"
+      },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "role": {
+      "type": "object",
+      "required": [
+        "kind",
+        "input",
+        "width",
+        "height",
+        "frame_count",
+        "origin",
+        "par",
+        "fps",
+        "first_frame",
+        "frames",
+        "sequence_sha256"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "movie",
+            "float"
+          ]
+        },
+        "input": {
+          "$ref": "#/$defs/fileRef"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "frame_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "origin": {
+          "$ref": "#/$defs/intPair"
+        },
+        "par": {
+          "$ref": "#/$defs/intPair"
+        },
+        "fps": {
+          "type": "object",
+          "required": [
+            "num",
+            "den",
+            "value"
+          ]
+        },
+        "first_frame": {
+          "type": "integer"
+        },
+        "probe": {
+          "type": "object",
+          "description": "Movie import: ffprobe stream facts incl. per-frame pts_time strings (provenance only), time_base, pix_fmt and alpha_present.",
+          "properties": {
+            "alpha_present": {
+              "type": "boolean"
+            },
+            "time_base": {
+              "type": "string"
+            },
+            "pix_fmt": {
+              "type": "string"
+            }
+          }
+        },
+        "sequence_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "frames": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "frame",
+              "time",
+              "identity_sha256",
+              "native",
+              "proxy"
+            ],
+            "properties": {
+              "index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "frame": {
+                "type": "integer"
+              },
+              "time": {
+                "$ref": "#/$defs/ratPair"
+              },
+              "identity_sha256": {
+                "$ref": "#/$defs/sha256"
+              },
+              "native": {
+                "$ref": "#/$defs/fileRef"
+              },
+              "proxy": {
+                "type": "object",
+                "required": [
+                  "q",
+                  "f"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "q": {
+                    "$ref": "#/$defs/proxyLevelQ"
+                  },
+                  "f": {
+                    "$ref": "#/$defs/proxyLevelF"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "minItems": 2,
+          "description": "import-float Source supplied as several files: ordered path/hash/bytes/frames of every consumed file (first = input).",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "sha256",
+              "bytes",
+              "frames"
+            ],
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "frames": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "proxyLevelQ": {
+      "description": "Q = 640x360, rows bottom-to-top, resampled directly from the native frame.",
+      "type": "object",
+      "required": [
+        "rgba32f",
+        "yf32",
+        "y8",
+        "non_finite"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "rgba32f": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/fileRef"
+            },
+            {
+              "properties": {
+                "bytes": {
+                  "const": 3686400
+                }
+              },
+              "required": [
+                "bytes"
+              ]
+            }
+          ]
+        },
+        "yf32": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/fileRef"
+            },
+            {
+              "properties": {
+                "bytes": {
+                  "const": 921600
+                }
+              },
+              "required": [
+                "bytes"
+              ]
+            }
+          ]
+        },
+        "y8": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/fileRef"
+            },
+            {
+              "properties": {
+                "bytes": {
+                  "const": 230400
+                }
+              },
+              "required": [
+                "bytes"
+              ]
+            }
+          ]
+        },
+        "non_finite": {
+          "type": "boolean"
+        }
+      }
+    },
+    "proxyLevelF": {
+      "description": "F = 960x540, rows bottom-to-top, resampled directly from the native frame (never from Q).",
+      "type": "object",
+      "required": [
+        "rgba32f",
+        "yf32",
+        "y8",
+        "non_finite"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "rgba32f": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/fileRef"
+            },
+            {
+              "properties": {
+                "bytes": {
+                  "const": 8294400
+                }
+              },
+              "required": [
+                "bytes"
+              ]
+            }
+          ]
+        },
+        "yf32": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/fileRef"
+            },
+            {
+              "properties": {
+                "bytes": {
+                  "const": 2073600
+                }
+              },
+              "required": [
+                "bytes"
+              ]
+            }
+          ]
+        },
+        "y8": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/fileRef"
+            },
+            {
+              "properties": {
+                "bytes": {
+                  "const": 518400
+                }
+              },
+              "required": [
+                "bytes"
+              ]
+            }
+          ]
+        },
+        "non_finite": {
+          "type": "boolean"
+        }
+      }
+    },
+    "frameMeta": {
+      "type": "object",
+      "required": [
+        "role",
+        "frame",
+        "range",
+        "time",
+        "time_origin",
+        "fps",
+        "par",
+        "view",
+        "proxy",
+        "format",
+        "bbox",
+        "channels"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "target",
+            "source"
+          ]
+        },
+        "frame": {
+          "type": "integer"
+        },
+        "range": {
+          "$ref": "#/$defs/intPair"
+        },
+        "time": {
+          "$ref": "#/$defs/ratPair"
+        },
+        "time_origin": {
+          "$ref": "#/$defs/ratPair"
+        },
+        "fps": {
+          "$ref": "#/$defs/ratPair",
+          "description": "reduced positive [num,den]"
+        },
+        "par": {
+          "$ref": "#/$defs/intPair"
+        },
+        "view": {
+          "type": "string",
+          "minLength": 1
+        },
+        "proxy": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/intPair"
+          }
+        },
+        "format": {
+          "$ref": "#/$defs/intQuad"
+        },
+        "bbox": {
+          "$ref": "#/$defs/intQuad"
+        },
+        "channels": {
+          "enum": [
+            [
+              "R",
+              "G",
+              "B"
+            ],
+            [
+              "R",
+              "G",
+              "B",
+              "A"
+            ]
+          ]
+        }
+      }
+    },
+    "nativeFrames": {
+      "description": "native-frames.json (identity-native --frames). Order: target first, then source, ascending frame then view. raw = safe relative path (no absolute, drive, backslash, '.', '..'); file = full-format little-endian interleaved RGBA32F, rows bottom-to-top, exactly 16*w*h bytes.",
+      "type": "object",
+      "required": [
+        "version",
+        "frames"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": [
+              "meta",
+              "raw"
+            ],
+            "properties": {
+              "meta": {
+                "$ref": "#/$defs/frameMeta"
+              },
+              "raw": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "contentReport": {
+      "description": "content.json / identity-native --out.",
+      "type": "object",
+      "required": [
+        "version",
+        "frames",
+        "sequences"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "frames": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "meta",
+              "sha256"
+            ],
+            "properties": {
+              "meta": {
+                "$ref": "#/$defs/frameMeta"
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256"
+              }
+            }
+          }
+        },
+        "sequences": {
+          "type": "object",
+          "required": [
+            "target",
+            "source"
+          ],
+          "properties": {
+            "target": {
+              "$ref": "#/$defs/sha256"
+            },
+            "source": {
+              "$ref": "#/$defs/sha256"
+            }
+          }
+        }
+      }
+    }
+  }
+}

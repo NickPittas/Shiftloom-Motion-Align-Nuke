@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "shiftloom.motion_alignment.controlled_decision.v1",
+  "title": "Motion alignment controlled decision v1 (render --controlled-decision)",
+  "description": "Generic offline input that makes `shiftloom_motion_align render` reconstruct ONE Target frame from an explicitly supplied decision instead of an analysis result (R6 T09/T12, sections 8.5-8.6). Declarative only: it carries no pixel values, thresholds, frame counts or media identities. The reader (T12) owns parsing, input errors, upper bounds of the ordinals and finite float32 checking. `candidate_method`, `fallback_reason` and `needs_review` are independent fields exactly as in R6 5.3; only the method/reason/review combinations stated in the property rules and allOf are excluded, and `display_check` is not an input of this format. `donors` holds integer Source donor identifiers in donor A, donor B order (the same two-donor order as host inputs 1 and 2); `u` is the blend weight between donor A and donor B.",
+  "type": "object",
+  "required": [
+    "version",
+    "target_frame",
+    "candidate_method",
+    "fallback_reason",
+    "needs_review",
+    "donors",
+    "u"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "target_frame": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Zero-based ordinal of the Target frame in the manifest's Target sequence (not a host timeline frame). T12 checks the upper bound."
+    },
+    "candidate_method": {
+      "enum": [
+        "direct",
+        "single-warp",
+        "two-frame",
+        "safe-source-fallback"
+      ],
+      "description": "The reconstruction actually displayed (R6 5.3)."
+    },
+    "fallback_reason": {
+      "enum": [
+        "none",
+        "unresolved",
+        "shot-mismatch",
+        "fine-check-rejected",
+        "non-finite-input",
+        "geometry-error",
+        "no-candidate-passed"
+      ],
+      "description": "Stable reason (R6 5.3); `none` for a resolved candidate. direct, single-warp and two-frame require `none`; safe-source-fallback requires a reason other than `none`. A non-`none` reason implies needs_review true."
+    },
+    "needs_review": {
+      "type": "boolean",
+      "description": "Independent review flag. Required true when fallback_reason is not `none`; a resolved method (fallback_reason `none`) may still be true or false for independent reasons."
+    },
+    "donors": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "description": "Independent zero-based ordinals into the manifest's Source sequence, donor A then donor B: exactly one [A] for direct, single-warp and safe-source-fallback; exactly two distinct [A, B] for two-frame (R6 examples [0] and [0,1]). Ordinals are not host timeline frames (e.g. Target host start 100 and Source host start 90: Target ordinal 0 and donor 0 mean host 100 and host 90). T12 checks upper bounds."
+    },
+    "u": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "Blend weight between donor A and donor B. One-donor methods (direct, single-warp, safe-source-fallback) require 0 (integer or float zero); two-frame accepts 0..1 inclusive (R6 examples 0 and 0.25). Finite float32 range is enforced by the T12 reader."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "candidate_method": {
+            "enum": [
+              "direct",
+              "single-warp",
+              "safe-source-fallback"
+            ]
+          }
+        },
+        "required": [
+          "candidate_method"
+        ]
+      },
+      "then": {
+        "properties": {
+          "donors": {
+            "minItems": 1,
+            "maxItems": 1
+          },
+          "u": {
+            "const": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "candidate_method": {
+            "const": "two-frame"
+          }
+        },
+        "required": [
+          "candidate_method"
+        ]
+      },
+      "then": {
+        "properties": {
+          "donors": {
+            "minItems": 2,
+            "maxItems": 2,
+            "uniqueItems": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "candidate_method": {
+            "enum": [
+              "direct",
+              "single-warp",
+              "two-frame"
+            ]
+          }
+        },
+        "required": [
+          "candidate_method"
+        ]
+      },
+      "then": {
+        "properties": {
+          "fallback_reason": {
+            "const": "none"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "fallback_reason": {
+            "const": "none"
+          }
+        },
+        "required": [
+          "fallback_reason"
+        ]
+      },
+      "else": {
+        "properties": {
+          "needs_review": {
+            "const": true
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "candidate_method": {
+            "const": "safe-source-fallback"
+          }
+        },
+        "required": [
+          "candidate_method"
+        ]
+      },
+      "then": {
+        "properties": {
+          "fallback_reason": {
+            "not": {
+              "const": "none"
+            }
+          }
+        }
+      }
+    }
+  ]
+}
