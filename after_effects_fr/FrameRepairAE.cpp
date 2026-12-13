@@ -141,7 +141,7 @@ struct Suites {
   SuiteRef<AEGP_WorldSuite3> aegpWorld;         // receipt world accessors (SDK 27)
   SuiteRef<PF_WorldSuite2> world;
   SuiteRef<PF_HandleSuite1> handle;
-  SuiteRef<PF_AppSuite6> app;  // UNVERIFIED: PF app suite version for the progress dialog (T4: kPFAppSuiteVersion6)
+  SuiteRef<PFAppSuite6> app;  // SDK 27 AE_EffectSuites.h PFAppSuite6 (frozen AE 13.1); kPFAppSuite / kPFAppSuiteVersion6
 
   explicit Suites(SPBasicSuite* b)
       : pfi(b, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1),
@@ -331,9 +331,13 @@ PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
       case PF_Arbitrary_PRINT_SIZE_FUNC:
         *x->u.print_size_func_params.print_sizePLu = 0;
         return PF_Err_NONE;
-      case PF_Arbitrary_PRINT_FUNC:
-        x->u.print_func_params.print_bufPC[0] = '\0';
+      case PF_Arbitrary_PRINT_FUNC: {
+        // SDK 27 AE_Effect.h print_func_params: print_bufferPC / print_sizeLu. Empty description,
+        // bounded null-terminated write within the declared buffer size.
+        auto& pp = x->u.print_func_params;
+        if (pp.print_bufferPC && pp.print_sizeLu > 0) pp.print_bufferPC[0] = '\0';
         return PF_Err_NONE;
+      }
       case PF_Arbitrary_SCAN_FUNC:
         return PF_Err_NONE;
       default:
