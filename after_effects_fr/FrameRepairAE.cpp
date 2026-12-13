@@ -538,6 +538,15 @@ Instance reacquireInstance(Suites& s, const Transient& t) {
   A_long numEffects = 0;
   ck(s.effect->AEGP_GetLayerNumEffects(inst.layer, &numEffects), "AEGP_GetLayerNumEffects");  // UNVERIFIED call shape
   int matches = 0;
+  // The retained first match must not leak when a later candidate throws: this guard disposes it on every failure or
+  // exception path. Disarmed on the single success path, where the caller takes ownership of the one reference.
+  bool keep = false;
+  Defer dKeep([&] {
+    if (!keep && inst.effect) {
+      s.effect->AEGP_DisposeEffect(inst.effect);
+      inst.effect = nullptr;
+    }
+  });
   for (A_long i = 0; i < numEffects; ++i) {
     AEGP_EffectRefH eff = nullptr;
     ck(s.effect->AEGP_GetLayerEffectByIndex(g_pluginId, inst.layer, i, &eff), "AEGP_GetLayerEffectByIndex");  // UNVERIFIED
@@ -554,7 +563,7 @@ Instance reacquireInstance(Suites& s, const Transient& t) {
     if (std::strcmp(matchName, ae::kEffectName) != 0) continue;
     // The Engine parameter stream must exist before it is requested (SDK: the index is valid in [0, num-1]).
     A_long numParams = 0;
-    ck(s.effect->AEGP_GetEffectNumParamStreams(eff, &numParams), "AEGP_GetEffectNumParamStreams");
+    ck(s.stream->AEGP_GetEffectNumParamStreams(eff, &numParams), "AEGP_GetEffectNumParamStreams");  // StreamSuite7 member (SDK AE_GeneralPlug.h:1755), not EffectSuite5
     if (numParams <= ae::kParamEngine) {
       refuse("Frame Repair: an applied instance is missing its Engine parameter stream; the instance was not used.");
     }
@@ -566,12 +575,10 @@ Instance reacquireInstance(Suites& s, const Transient& t) {
     }
   }
   if (matches != 1) {
-    if (inst.effect) {
-      s.effect->AEGP_DisposeEffect(inst.effect);
-      inst.effect = nullptr;
-    }
+    // Missing or ambiguous: refuse; dKeep disposes any retained reference during unwinding (single disposal, no manual dispose).
     refuse("Frame Repair: the instance is missing or ambiguous on its layer; the instance was not used.");
   }
+  keep = true;  // exactly one reference handed back; the caller disposes it
   return inst;
 }
 
