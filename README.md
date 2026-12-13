@@ -1,5 +1,16 @@
 # Shiftloom Motion Align for Nuke and After Effects
 
+## Prerelease: Nuke 17.1 OFX builds (dev 4429407)
+
+A prerelease development build ships the two Nuke plug-ins as OpenFX bundles — **Shiftloom Frame Repair** and **Shiftloom Motion Align** — for Nuke 17.1 on Linux x86-64 and Windows x64. These builds were compiled and packaged from source; no live verification in a Nuke window is claimed yet.
+
+- Release: [nuke-ofx-17.1-dev-4429407](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/tag/nuke-ofx-17.1-dev-4429407)
+- `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip` — SHA-256 `2f0044e7a63d2d1dc499f90630a3dfa38f323bad194be17f53e1afe5e830381b`
+- `Shiftloom-Nuke-17.1-Win64-dev-4429407.zip` — SHA-256 `961434045cab0e41da3860cc406d69e2810da1a4eeb0332504af1c85d069d51b`
+- Each ZIP contains `ShiftloomFrameRepair.ofx.bundle/`, `ShiftloomMotionAlign.ofx.bundle/` and `SHA256SUMS` at its root.
+
+Install guides: [Linux](docs/INSTALL.md) · [Windows](docs/INSTALL-Nuke-Windows.md). The earlier native-module packages stay documented in the same guides under clearly marked legacy sections.
+
 ## Current downloads
 
 [Latest release](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest). Each file below is also kept in this repository's `downloads/` folder.
@@ -63,3 +74,10 @@ Building from source requires OpenCV 4.12.0 and the SDK for the selected host.
 | AE build source `ShiftloomMotionAlign-AE26.5-build-source-b6722596.zip` | `bfafdd364cf5e94b3629227f4e2a663b8bd79737234f267f1fcb4c34924b0dd2` |
 
 The binary packages include their third-party notices under `licenses/`.
+
+### Prerelease 4429407
+
+| File | SHA-256 |
+| --- | --- |
+| Nuke Linux OFX zip `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip` | `2f0044e7a63d2d1dc499f90630a3dfa38f323bad194be17f53e1afe5e830381b` |
+| Nuke Windows OFX zip `Shiftloom-Nuke-17.1-Win64-dev-4429407.zip` | `961434045cab0e41da3860cc406d69e2810da1a4eeb0332504af1c85d069d51b` |

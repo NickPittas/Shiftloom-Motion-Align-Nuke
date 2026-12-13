@@ -1,4 +1,100 @@
-# Install Shiftloom Motion Align for Nuke 17.1 on Linux
+# Install Shiftloom plug-ins for Nuke 17.1 on Linux
+
+This page covers the prerelease OFX packages (dev 4429407) and, in the legacy section, the earlier native-module packages. Linux x86-64 only; for Windows see [docs/INSTALL-Nuke-Windows.md](INSTALL-Nuke-Windows.md) and for downloads the [repository README](../README.md).
+
+## Prerelease OFX packages (dev 4429407)
+
+These are prerelease development builds of two OpenFX plug-ins for Nuke 17.1 on Linux x86-64: **Shiftloom Frame Repair** and **Shiftloom Motion Align**, shipped as OFX bundles instead of the native module described below. They were compiled and packaged from source; no live verification in a Nuke window is claimed yet.
+
+- Release page: <https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/tag/nuke-ofx-17.1-dev-4429407>
+- File: `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip` (SHA-256 `2f0044e7a63d2d1dc499f90630a3dfa38f323bad194be17f53e1afe5e830381b`; compare against the release page)
+- ZIP root contents: `ShiftloomFrameRepair.ofx.bundle/`, `ShiftloomMotionAlign.ofx.bundle/` and `SHA256SUMS`
+
+### Install
+
+Finish or cancel every running job, render and analysis in Nuke first. Never restart Nuke while any task is running.
+
+1. Extract the ZIP and check every member:
+
+   ```sh
+   unzip Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip -d Shiftloom-Nuke-17.1-dev-4429407
+   cd Shiftloom-Nuke-17.1-dev-4429407
+   sha256sum -c SHA256SUMS
+   ```
+
+   Every line must end in `OK`. Stop and re-download on any mismatch.
+
+2. Copy the two bundles intact into Nuke's system plug-in folder, preserving the executable bits (`cp -a` keeps them):
+
+   ```sh
+   sudo mkdir -p /usr/OFX/Nuke
+   sudo cp -a ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle /usr/OFX/Nuke/
+   ```
+
+   Nuke loads OFX plug-ins from its plug-in paths; see Foundry's [Loading OFX plug-ins](https://learn.foundry.com/nuke/current/content/comp_environment/configuring_nuke/loading_ofx_plugins.html).
+
+3. Restart Nuke (all jobs finished, per the note above).
+
+### Load for one session without installing
+
+Point `OFX_PLUGIN_PATH` at the extracted folder before starting Nuke; the bundles load for that session only:
+
+```sh
+OFX_PLUGIN_PATH=/path/to/Shiftloom-Nuke-17.1-dev-4429407 nuke
+```
+
+### Find the nodes
+
+Press **Tab** in the Node Graph and type `ShiftloomFrameRepair` or `ShiftloomMotionAlign`. No `init.py` or `menu.py` change is required. Both plug-ins request the **Shiftloom** grouping, so they should appear under a Shiftloom group; the exact placement and menu naming inside the host are unverified for this prerelease.
+
+Optional custom toolbar entry: create one node via Tab search, select it, and run in Nuke's Python Script Editor:
+
+```python
+print(nuke.selectedNode().Class())
+```
+
+Use the printed class names in a backed-up copy of your Nuke `menu.py` (on Linux `~/.nuke/menu.py`; on Windows the Nuke user folder that holds your `init.py`/`menu.py`). Back the file up before editing it:
+
+```python
+import nuke
+
+nuke.menu("Nodes").addCommand(
+    "Shiftloom OFX/Frame Repair",
+    lambda: nuke.createNode("REPLACE-WITH-PRINTED-CLASS"),
+)
+nuke.menu("Nodes").addCommand(
+    "Shiftloom OFX/Motion Align",
+    lambda: nuke.createNode("REPLACE-WITH-PRINTED-CLASS"),
+)
+```
+
+Do not guess the class names: use exactly what `Class()` printed. Restart Nuke after editing `menu.py`.
+
+### First use
+
+- **Motion Align**: connect the generated footage to **Source** and the original footage to **Target**. Leave **Follow Performance** off (its default) for first use and press **Analyse**. **Detect cuts**, **Keep whole Source frames** and the optional **Match mask** input behave as described in the legacy section below.
+- **Frame Repair**: a single-view filter with one **Source** input. Press **Analyse** to find repeated frames (they are added to **Frames**), then **Generate**. The default **FFmpeg** engine needs `ffmpeg` on your PATH with the `minterpolate` filter.
+- Both effects are single-view; the supported setup is full-resolution, directly connected Reads with correct input colorspaces (as in the legacy section below).
+
+**Engine provisioning.** The bundles include the worker scripts only; they install or download nothing themselves.
+
+- **RIFE CPU / RIFE CUDA** (Frame Repair engine; Motion Align **Sampling** under Follow Performance) need the Shiftloom app's provisioned RIFE profile: `<data dir>/python/rife` and `<data dir>/rife-profiles/cpu.json` / `cuda.json`.
+- Motion Align **Follow Performance** with **Priority** Face or Lips needs the provisioned face runtime: `<data dir>/python/motion-align-face/1.4.0` and `<data dir>/models/motion-align-face/float16-1/face_landmarker.task`.
+- The data dir is `SHIFTLOOM_DATA_DIR` when set, otherwise the Shiftloom app's per-user data folder (`~/.local/share/Shiftloom` on Linux, `%APPDATA%\Shiftloom` on Windows). Provision these through the Shiftloom application.
+- Without them, the affected mode refuses with a Status naming the missing piece; there is no fallback.
+
+### Upgrade and removal (scoped to these bundles)
+
+- **Upgrade**: finish all jobs, delete only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `/usr/OFX/Nuke` (or clear `OFX_PLUGIN_PATH`), copy the new bundles with `sudo cp -a`, restart Nuke.
+- **Removal**: delete those two bundle folders, or unset `OFX_PLUGIN_PATH`. No other Nuke files, settings or plug-ins are touched.
+
+### Troubleshooting
+
+- **Nodes missing from Tab search**: confirm both `.ofx.bundle` folders sit directly in `/usr/OFX/Nuke` (or in the `OFX_PLUGIN_PATH` folder), restart Nuke after all jobs finished, and check Nuke's startup log for load errors.
+- **Checksum mismatch**: re-download the ZIP; do not install it.
+- **Analyse/Generate refuses**: read **Status**; it names the missing piece (FFmpeg/`minterpolate`, RIFE profile, face runtime or CUDA device). Provision or install the named piece and retry.
+
+## Earlier packages: native module install (legacy)
 
 This is a local package for Linux x86-64, built against the Nuke 17.1v1 SDK. It is not for Windows, macOS or other Nuke versions.
 
