@@ -4,13 +4,12 @@
 
    Frozen values (must match FrameRepairAE.h exactly):
      Effect version  = PF_VERSION(1, 0, 0, PF_Stage_RELEASE, 1) = 525825
-     Out flags       = 0x02000006
-     Out flags 2     = 0x08021400
+     Out flags       = 0x02008016 (DEEP_COLOR_AWARE | NON_PARAM_VARY | WIDE_TIME_INPUT | SEQUENCE_DATA_NEEDS_FLATTENING |
+                       CUSTOM_UI; bit values from SDK 27 AE_Effect.h: 1<<2, 1<<1, 1<<4, 1<<15, 1<<25)
+     Out flags 2     = 0x08821400 (THREADED | AUTOMATIC_WIDE_TIME_INPUT | FLOAT_COLOR_AWARE | SMART_RENDER |
+                       SUPPORTS_GET_FLATTENED_SEQUENCE_DATA; bit values from SDK 27 AE_Effect.h)
      Name/Match name = "Shiftloom Frame Repair", Category "Shiftloom", entry point EffectMain
-     PiPL resource ID 16000
-
-   UNVERIFIED: the adapter sets PF_OutFlag_SEQUENCE_DATA_NEEDS_FLATTENING at run time in GLOBAL_SETUP. Its bit is not in
-   Global OutFlags below; the Windows build owner must confirm the SDK 27 bit value and add it here, or remove the runtime flag. */
+     PiPL resource ID 16000 */
 
 #include "AEConfig.h"
 #include "AE_EffectVers.h"
@@ -50,10 +49,10 @@ resource 'PiPL' (16000) {
 			0
 		},
 		AE_Effect_Global_OutFlags {
-			0x02000006
+			0x02008016
 		},
 		AE_Effect_Global_OutFlags_2 {
-			0x08021400
+			0x08821400
 		},
 		AE_Effect_Match_Name {
 			"Shiftloom Frame Repair"

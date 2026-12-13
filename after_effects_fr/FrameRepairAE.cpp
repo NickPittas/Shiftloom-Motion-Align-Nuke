@@ -1,14 +1,17 @@
 // Shiftloom Frame Repair - After Effects 26.5 adapter (plan R3.1 T16). See FrameRepairAE.h.
 //
-// IMPLEMENTATION STATUS (source only; not compiled, not run in the worker that wrote it):
-//   Connected: GLOBAL/PARAMS setup, the engine popup, the supervised Analyse and Generate transactions (UI thread, progress
-//   with cancel, undo group, exact marker-start revalidation, rollback of own insertions), the Generate publication through
-//   store::PublishJob (fresh input re-read, durable publish, undoable CHANGED_VALUE manifest switch), the transient sequence
-//   data lifecycle (invalid on setup, resetup, duplication and flatten), and SmartFX pre-render/render through
-//   store::verifyForRender with restoreAlpha.
-//   NOT connected (BLOCKED, named in the report): the Status and Results-folder custom UI surface and its PF_Event_DRAW that
-//   captures the instance identity. Until that capture exists the transient identity stays invalid and Analyse/Generate refuse
-//   with the message in reacquireInstance(). No Status text is drawn and no Results-folder path is shown.
+// IMPLEMENTATION STATUS (source only; not compiled here, not run in an After Effects session yet):
+//   Connected: GLOBAL/PARAMS setup (Engine popup, Analyse, Generate, hidden state, and the read-only Status and Results
+//   folder custom UI rows registered through PF_REGISTER_UI), the supervised Analyse and Generate transactions (UI thread,
+//   progress with cancel, undo group, exact marker-start revalidation, rollback of own insertions), the Generate publication
+//   through store::PublishJob (fresh input re-read, durable publish, undoable CHANGED_VALUE manifest switch), the transient
+//   sequence-data lifecycle (invalid on setup, resetup, duplication and flatten), SmartFX pre-render/render through
+//   store::verifyForRender with restoreAlpha, the PF_Cmd_EVENT / PF_Event_DRAW handler for the Status and Results rows
+//   (DRAWBOT text via PF_EffectCustomUISuite2::PF_GetDrawingReference), the identity capture during the Status draw
+//   (comp item ID, layer ID, Engine stream unique ID; PF interface calls only inside that draw), and the upstream Source read
+//   (AEGP_NewFromUpstreamOfEffect, AEGP_RenderAndCheckoutLayerFrame, AEGP_GetReceiptWorld, AEGP_WorldSuite3 accessors).
+//   Not implemented (reported): the pending-edit Status line ("Markers changed since Generate"); the Status row shows the
+//   saved result only. Not verified: every name marked UNVERIFIED below, the Windows build and the runtime behaviour.
 //
 // UNVERIFIED SDK assumptions: every call marked "UNVERIFIED" uses a name or argument order taken from the T4 evidence
 // (build/r31-evidence) or from memory and must be confirmed against the SDK 27 headers on the Windows build host.
@@ -25,6 +28,7 @@
 #include "AE_EffectCBSuites.h"
 #include "AE_GeneralPlug.h"
 #include "AE_EffectSuites.h"
+#include "adobesdk/DrawbotSuite.h"
 
 #include "after_effects_fr/FrameRepairAE.h"
 #include "framerepair/FrameRepair.h"
@@ -54,7 +58,10 @@ namespace ma = shiftloom::ma;
 namespace ae = shiftloom::fr::ae;
 
 static_assert(ae::kEffectVersion == 525825, "PiPL version");
-static_assert(ae::kOutFlags == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_NON_PARAM_VARY | PF_OutFlag_WIDE_TIME_INPUT), "out flags");
+static_assert(ae::kOutFlags ==
+                  (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_NON_PARAM_VARY | PF_OutFlag_WIDE_TIME_INPUT |
+                   PF_OutFlag_SEQUENCE_DATA_NEEDS_FLATTENING | PF_OutFlag_CUSTOM_UI),
+              "out flags");
 
 namespace {
 
@@ -121,8 +128,9 @@ struct Suites {
   SuiteRef<AEGP_StreamSuite7> stream;
   SuiteRef<AEGP_KeyframeSuite5> keyframe;  // UNVERIFIED: marker streams are read and written through the keyframe suite
   SuiteRef<AEGP_UtilitySuite6> util;
-  SuiteRef<AEGP_LayerRenderOptionsSuite1> lro;  // UNVERIFIED suite name/version (T4 names it AEGP_LayerRenderOptionsSuite1)
-  SuiteRef<AEGP_RenderSuite4> render;           // UNVERIFIED suite name/version (T4 names it AEGP_RenderSuite4)
+  SuiteRef<AEGP_LayerRenderOptionsSuite2> lro;  // AEGP_NewFromUpstreamOfEffect, SetTime, SetWorldType, Dispose (SDK 27)
+  SuiteRef<AEGP_RenderSuite5> render;           // AEGP_RenderAndCheckoutLayerFrame, AEGP_GetReceiptWorld, AEGP_CheckinFrame (SDK 27)
+  SuiteRef<AEGP_WorldSuite3> aegpWorld;         // receipt world accessors (SDK 27)
   SuiteRef<PF_WorldSuite2> world;
   SuiteRef<PF_HandleSuite1> handle;
   SuiteRef<PF_AppSuite6> app;  // UNVERIFIED: PF app suite version for the progress dialog (T4: kPFAppSuiteVersion6)
@@ -137,8 +145,9 @@ struct Suites {
         stream(b, kAEGPStreamSuite, kAEGPStreamSuiteVersion7),
         keyframe(b, kAEGPKeyframeSuite, kAEGPKeyframeSuiteVersion5),
         util(b, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6),
-        lro(b, kAEGPLayerRenderOptionsSuite, kAEGPLayerRenderOptionsSuiteVersion1),
-        render(b, kAEGPRenderSuite, kAEGPRenderSuiteVersion4),
+        lro(b, kAEGPLayerRenderOptionsSuite, kAEGPLayerRenderOptionsSuiteVersion2),
+        render(b, kAEGPRenderSuite, kAEGPRenderSuiteVersion5),
+        aegpWorld(b, kAEGPWorldSuite, kAEGPWorldSuiteVersion3),
         world(b, kPFWorldSuite, kPFWorldSuiteVersion2),
         handle(b, kPFHandleSuite, kPFHandleSuiteVersion1),
         app(b, kPFAppSuite, kPFAppSuiteVersion6) {}
@@ -384,8 +393,8 @@ Transient readTransient(const PF_HandleSuite1* hs, PF_Handle h) {
   hs->host_unlock_handle(h);
   if (t.magic != kTransientMagic || t.valid == 0) {
     refuse(
-        "Frame Repair: the instance identity has not been captured. The Status surface that captures it is not part of this "
-        "build, so Analyse and Generate stay refused.");
+        "Frame Repair: the instance identity has not been captured yet. Open the Effect Controls panel so the Status row draws, "
+        "then press the button again.");
   }
   return t;
 }
@@ -601,19 +610,27 @@ class UpstreamSource final : public fr::Source {
 
   std::size_t count() override { return static_cast<std::size_t>(tm_.count); }
 
+  // Full upstream of this effect at the requested native time, full scale, 32-bpc request (the host may return 8/16/32-bpc;
+  // frameFromReceipt reads whichever it returns). Every handle is disposed on every path, receipt before options.
   fr::Frame read(std::size_t ordinal) override {
     AEGP_LayerRenderOptionsH opts = nullptr;
-    ck(s_.lro->AEGP_NewFromUpstreamOfEffect(g_pluginId, effect_, &opts), "AEGP_NewFromUpstreamOfEffect");  // UNVERIFIED
-    Defer dOpts([&] { s_.lro->AEGP_DisposeLayerRenderOptions(opts); });  // UNVERIFIED name
-    ck(s_.lro->AEGP_SetTime(opts, timeOf(tm_, static_cast<std::int64_t>(ordinal))), "AEGP_SetTime");  // UNVERIFIED
-    ck(s_.lro->AEGP_SetDownsampleFactor(opts, 1, 1), "AEGP_SetDownsampleFactor");  // UNVERIFIED: full scale only
-    ck(s_.lro->AEGP_SetWorldType(opts, AEGP_WorldType_32), "AEGP_SetWorldType(32)");  // UNVERIFIED: 32-bpc capture
+    ck(s_.lro->AEGP_NewFromUpstreamOfEffect(g_pluginId, effect_, &opts), "AEGP_NewFromUpstreamOfEffect");
+    Defer dOpts([&] {
+      if (opts) s_.lro->AEGP_Dispose(opts);
+    });
+    ck(s_.lro->AEGP_SetTime(opts, timeOf(tm_, static_cast<std::int64_t>(ordinal))), "AEGP_SetTime");
+    ck(s_.lro->AEGP_SetDownsampleFactor(opts, 1, 1), "AEGP_SetDownsampleFactor");
+    ck(s_.lro->AEGP_SetWorldType(opts, AEGP_WorldType_32), "AEGP_SetWorldType(32)");
 
+    // Explicit supervised action only (Analyse/Generate). The synchronous call is the documented route for a user-requested
+    // operation; the host may show its own progress dialog for slow frames. No cancel callback is installed here.
     AEGP_FrameReceiptH receipt = nullptr;
-    ck(s_.render->AEGP_RenderAndCheckoutLayerFrame(opts, FALSE, nullptr, nullptr, &receipt), "AEGP_RenderAndCheckoutLayerFrame");  // UNVERIFIED args
-    Defer dReceipt([&] { s_.render->AEGP_CheckinFrame(receipt); });  // UNVERIFIED name
+    ck(s_.render->AEGP_RenderAndCheckoutLayerFrame(opts, nullptr, nullptr, &receipt), "AEGP_RenderAndCheckoutLayerFrame");
+    Defer dReceipt([&] {
+      if (receipt) s_.render->AEGP_CheckinFrame(receipt);
+    });
     AEGP_WorldH world = nullptr;
-    ck(s_.render->AEGP_GetReceiptWorld(receipt, &world), "AEGP_GetReceiptWorld");  // UNVERIFIED
+    ck(s_.render->AEGP_GetReceiptWorld(receipt, &world), "AEGP_GetReceiptWorld");
     return frameFromReceipt(world);
   }
 
@@ -626,10 +643,59 @@ class UpstreamSource final : public fr::Source {
   }
 
  private:
-  // BLOCKED (see the report): turning the AEGP receipt world into pixels needs AEGP_WorldSuite3 accessors that are not verified
-  // against SDK 27 in this build. Until they are, every Source read refuses with this named message. Nothing is substituted.
-  fr::Frame frameFromReceipt(AEGP_WorldH /*world*/) {
-    refuse("Frame Repair: the upstream Source pixels cannot be read in this build (receipt world accessors not verified; BLOCKED)");
+  // Reads the read-only receipt world through AEGP_WorldSuite3 (SDK 27 accessors: GetType, GetSize, GetRowBytes, GetBaseAddr8/16/32).
+  // Rows are taken top-first using the host rowbytes. Output is straight-or-premultiplied as the host supplies it; the frame is
+  // tagged Premultiplied, the same state the SmartFX input uses. Values are not converted to another colour space.
+  fr::Frame frameFromReceipt(AEGP_WorldH world) {
+    if (!world) refuse("Frame Repair: the host returned no pixels for a Source frame.");
+    if (!s_.aegpWorld) refuse("Frame Repair: the AEGP World Suite is unavailable in this After Effects build.");
+    AEGP_WorldType type = AEGP_WorldType_NONE;
+    ck(s_.aegpWorld->AEGP_GetType(world, &type), "AEGP_GetType");
+    A_long W = 0, H = 0;
+    ck(s_.aegpWorld->AEGP_GetSize(world, &W, &H), "AEGP_GetSize");
+    A_u_long rowbytes = 0;
+    ck(s_.aegpWorld->AEGP_GetRowBytes(world, &rowbytes), "AEGP_GetRowBytes");
+    if (W <= 0 || H <= 0) refuse("Frame Repair: a Source frame has no pixels.");
+    const std::uint32_t uw = static_cast<std::uint32_t>(W), uh = static_cast<std::uint32_t>(H);
+    fr::Frame f;
+    f.image = fr::Image(uw, uh);
+    const char* base = nullptr;
+    if (type == AEGP_WorldType_32) {
+      PF_PixelFloat* p0 = nullptr;
+      ck(s_.aegpWorld->AEGP_GetBaseAddr32(world, &p0), "AEGP_GetBaseAddr32");
+      base = reinterpret_cast<const char*>(p0);
+      for (std::uint32_t y = 0; y < uh; ++y) {
+        const PF_PixelFloat* p = reinterpret_cast<const PF_PixelFloat*>(base + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(rowbytes));
+        std::array<float, 4>* o = f.image.data.data() + static_cast<std::size_t>(y) * uw;
+        for (std::uint32_t x = 0; x < uw; ++x) o[x] = {p[x].red, p[x].green, p[x].blue, p[x].alpha};
+      }
+    } else if (type == AEGP_WorldType_16) {
+      PF_Pixel16* p0 = nullptr;
+      ck(s_.aegpWorld->AEGP_GetBaseAddr16(world, &p0), "AEGP_GetBaseAddr16");
+      base = reinterpret_cast<const char*>(p0);
+      for (std::uint32_t y = 0; y < uh; ++y) {
+        const PF_Pixel16* p = reinterpret_cast<const PF_Pixel16*>(base + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(rowbytes));
+        std::array<float, 4>* o = f.image.data.data() + static_cast<std::size_t>(y) * uw;
+        for (std::uint32_t x = 0; x < uw; ++x)
+          o[x] = {p[x].red / 32768.0f, p[x].green / 32768.0f, p[x].blue / 32768.0f, p[x].alpha / 32768.0f};
+      }
+    } else if (type == AEGP_WorldType_8) {
+      PF_Pixel8* p0 = nullptr;
+      ck(s_.aegpWorld->AEGP_GetBaseAddr8(world, &p0), "AEGP_GetBaseAddr8");
+      base = reinterpret_cast<const char*>(p0);
+      for (std::uint32_t y = 0; y < uh; ++y) {
+        const PF_Pixel8* p = reinterpret_cast<const PF_Pixel8*>(base + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(rowbytes));
+        std::array<float, 4>* o = f.image.data.data() + static_cast<std::size_t>(y) * uw;
+        for (std::uint32_t x = 0; x < uw; ++x)
+          o[x] = {p[x].red / 255.0f, p[x].green / 255.0f, p[x].blue / 255.0f, p[x].alpha / 255.0f};
+      }
+    } else {
+      refuse("Frame Repair: a Source frame has an unsupported pixel format (only 8, 16 and 32-bpc worlds are supported).");
+    }
+    f.alpha = fr::AlphaState::Premultiplied;
+    f.placement.formatWidth = f.image.width;
+    f.placement.formatHeight = f.image.height;
+    return f;
   }
 
   Suites& s_;
@@ -1193,11 +1259,176 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
 }
 
 // ======================================================================================================================
+// M2. Status and Results folder rows (read-only custom UI, Effect Controls window). Drawn only in PF_Cmd_EVENT / PF_Event_DRAW.
+//     The first Status draw captures the applied instance (comp item ID, layer ID, Engine stream unique ID) into the sequence
+//     data through the PF interface suite. Every handle and suite is released before the draw returns. Nothing is retained, and
+//     no PF interface call happens in supervision or SmartFX.
+//     UNVERIFIED on the Windows build: the DRAWBOT string type (the adapter passes A_UTF16Char; the SDK headers in this tree
+//     do not define DRAWBOT_UTF16Char), and the drawing reference from PF_GetDrawingReference.
+// ======================================================================================================================
+bool transientCaptured(const PF_HandleSuite1* hs, PF_Handle h) {
+  if (!h || hs->host_get_handle_size(h) != sizeof(Transient)) return false;
+  const void* p = hs->host_lock_handle(h);
+  if (!p) return false;
+  Transient t;
+  std::memcpy(&t, p, sizeof t);
+  hs->host_unlock_handle(h);
+  return t.magic == kTransientMagic && t.valid != 0;
+}
+
+// Captures the applied effect's identity. Called from the Status DRAW only.
+void captureInstanceIdentity(PF_InData* in) {
+  Suites s(in->pica_basicP);
+  if (!s.pfi) refuse("the PF Interface Suite is unavailable");
+  if (!s.handle) refuse("the PF Handle Suite is unavailable");
+  if (!in->sequence_data || s.handle->host_get_handle_size(in->sequence_data) != sizeof(Transient))
+    refuse("Frame Repair: the instance state is not ready yet; the Status row will capture it on the next draw.");
+
+  AEGP_LayerH layer = nullptr;
+  ck(s.pfi->AEGP_GetEffectLayer(in->effect_ref, &layer), "AEGP_GetEffectLayer");
+  AEGP_EffectRefH eff = nullptr;
+  ck(s.pfi->AEGP_GetNewEffectForEffect(g_pluginId, in->effect_ref, &eff), "AEGP_GetNewEffectForEffect");
+  Defer dEff([&] {
+    if (eff) s.effect->AEGP_DisposeEffect(eff);
+  });
+  AEGP_CompH comp = nullptr;
+  ck(s.layer->AEGP_GetLayerParentComp(layer, &comp), "AEGP_GetLayerParentComp");
+  AEGP_ItemH item = nullptr;
+  ck(s.comp->AEGP_GetItemFromComp(comp, &item), "AEGP_GetItemFromComp");
+
+  Transient t;
+  t.magic = kTransientMagic;
+  ck(s.item->AEGP_GetItemID(item, &t.compItemId), "AEGP_GetItemID");
+  AEGP_LayerIDVal lid = 0;
+  ck(s.layer->AEGP_GetLayerID(layer, &lid), "AEGP_GetLayerID");
+  t.layerId = lid;
+  t.streamId = engineStreamId(s, eff);
+  t.valid = 1;
+
+  // Written in place into the existing sequence data; the handle is locked only for the copy.
+  void* p = s.handle->host_lock_handle(in->sequence_data);
+  if (!p) refuse("Frame Repair: the instance state could not be locked.");
+  std::memcpy(p, &t, sizeof t);
+  s.handle->host_unlock_handle(in->sequence_data);
+}
+
+// Text of the two read-only rows, from the active snapshot in the state parameter. Reads nothing else.
+struct SurfaceText {
+  std::string status;
+  std::string results;
+};
+
+SurfaceText surfaceText(PF_InData* in) {
+  SurfaceText r;
+  r.results = st::defaultResultsRoot();
+  std::string text;
+  try {
+    text = readStateText(in);
+  } catch (const std::exception& e) {
+    r.status = e.what();
+    return r;
+  }
+  if (text.empty()) {
+    r.status = "No saved result yet. Analyse, then press Generate.";
+    return r;
+  }
+  try {
+    const st::Manifest m = st::parseManifest(text);
+    std::int64_t repaired = 0;
+    std::vector<std::int64_t> refused;
+    for (const st::OutputRecord& o : m.snapshot.outputs) {
+      if (o.state == st::OutputState::Resolved)
+        ++repaired;
+      else
+        refused.push_back(o.frame);
+    }
+    r.status = std::to_string(repaired) + (repaired == 1 ? " frame repaired" : " frames repaired");
+    if (!refused.empty()) {
+      r.status += ". Not repairable: ";
+      for (std::size_t i = 0; i < refused.size(); ++i) r.status += (i ? ", " : "") + std::to_string(refused[i]);
+    }
+    if (!m.root.empty()) r.results = m.root + "/" + m.instanceUid;
+  } catch (const st::StoreError& e) {
+    r.status = e.what();
+  }
+  return r;
+}
+
+std::wstring utf8ToWide(const std::string& s) {
+  if (s.empty()) return std::wstring(1, L'\0');
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) refuse("the text could not be converted for drawing");
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+  w.push_back(L'\0');  // DRAWBOT expects a terminated string
+  return w;
+}
+
+// Draws one line of text into the row (window coordinates from PF_EffectWindowInfo). Every DRAWBOT object is released.
+void drawSurfaceText(PF_InData* in, const PF_EventExtra* ev, const std::string& text) {
+  SuiteRef<PF_EffectCustomUISuite2> cui(in->pica_basicP, kPFEffectCustomUISuite, kPFEffectCustomUISuiteVersion2);
+  SuiteRef<DRAWBOT_DrawbotSuite1> db(in->pica_basicP, kDRAWBOT_DrawSuite, kDRAWBOT_DrawSuite_Version1);
+  SuiteRef<DRAWBOT_SupplierSuite1> sup(in->pica_basicP, kDRAWBOT_SupplierSuite, kDRAWBOT_SupplierSuite_Version1);
+  SuiteRef<DRAWBOT_SurfaceSuite2> surf(in->pica_basicP, kDRAWBOT_SurfaceSuite, kDRAWBOT_SurfaceSuite_Version2);
+  if (!cui || !db || !sup || !surf) refuse("the custom UI drawing suites are unavailable in this After Effects build");
+
+  DRAWBOT_DrawRef dr = nullptr;
+  if (cui->PF_GetDrawingReference(ev->contextH, &dr) != PF_Err_NONE || !dr) refuse("no drawing reference for the Frame Repair row");
+  DRAWBOT_SupplierRef supRef = nullptr;
+  DRAWBOT_SurfaceRef surfRef = nullptr;
+  if (db->GetSupplier(dr, &supRef) != 0 || db->GetSurface(dr, &surfRef) != 0) refuse("DRAWBOT supplier or surface is unavailable");
+
+  float fontSize = 12.0f;
+  if (sup->GetDefaultFontSize(supRef, &fontSize) != 0) refuse("DRAWBOT default font size is unavailable");
+  DRAWBOT_ColorRGBA color{0.92f, 0.92f, 0.92f, 1.0f};
+  DRAWBOT_BrushRef brush = nullptr;
+  if (sup->NewBrush(supRef, &color, &brush) != 0 || !brush) refuse("DRAWBOT brush is unavailable");
+  Defer dBrush([&] { sup->ReleaseObject(reinterpret_cast<DRAWBOT_ObjectRef>(brush)); });
+  DRAWBOT_FontRef font = nullptr;
+  if (sup->NewDefaultFont(supRef, fontSize, &font) != 0 || !font) refuse("DRAWBOT font is unavailable");
+  Defer dFont([&] { sup->ReleaseObject(reinterpret_cast<DRAWBOT_ObjectRef>(font)); });
+
+  const PF_UnionableRect& r = ev->effect_win.current_frame;
+  const float width = static_cast<float>(r.right - r.left) - 12.0f;
+  if (width <= 0.0f) return;
+  DRAWBOT_PointF32 origin{static_cast<float>(r.left) + 6.0f, static_cast<float>(r.top) + fontSize + 4.0f};
+  const std::wstring w = utf8ToWide(text);
+  // UNVERIFIED: the string parameter type. The SDK copy in this tree names DRAWBOT_UTF16Char but does not define it.
+  if (surf->DrawString(surfRef, brush, font, reinterpret_cast<const A_UTF16Char*>(w.c_str()), &origin, kDRAWBOT_TextAlignment_Left,
+                       kDRAWBOT_TextTruncation_PathEllipsis, width) != 0)
+    refuse("DRAWBOT could not draw the Frame Repair row");
+}
+
+// PF_Cmd_EVENT. Only PF_Event_DRAW on the Status and Results rows is handled. Errors are shown in the row, never thrown to the host.
+PF_Err eventHandler(PF_InData* in, PF_OutData* out, PF_EventExtra* ev) {
+  (void)out;
+  if (!ev || ev->e_type != PF_Event_DRAW) return PF_Err_NONE;
+  const A_long index = ev->effect_win.index;
+  if (index != ae::kParamStatus && index != ae::kParamResults) return PF_Err_NONE;
+  try {
+    SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+    if (index == ae::kParamStatus && hs && in->sequence_data && !transientCaptured(hs.get(), in->sequence_data))
+      captureInstanceIdentity(in);
+    const SurfaceText txt = surfaceText(in);
+    drawSurfaceText(in, ev, index == ae::kParamStatus ? txt.status : txt.results);
+    ev->evt_out_flags |= PF_EO_HANDLED_EVENT;
+  } catch (const std::exception& e) {
+    try {
+      drawSurfaceText(in, ev, e.what());
+      ev->evt_out_flags |= PF_EO_HANDLED_EVENT;
+    } catch (...) {
+    }
+  } catch (...) {
+  }
+  return PF_Err_NONE;
+}
+
+// ======================================================================================================================
 // N. Setup, sequence lifecycle, dispatch
 // ======================================================================================================================
 PF_Err globalSetup(PF_InData* in, PF_OutData* out) {
   out->my_version = ae::kEffectVersion;
-  out->out_flags = ae::kOutFlags | PF_OutFlag_SEQUENCE_DATA_NEEDS_FLATTENING;  // UNVERIFIED bit: see FrameRepairPiPL.r
+  out->out_flags = ae::kOutFlags;  // includes SEQUENCE_DATA_NEEDS_FLATTENING and CUSTOM_UI; matches FrameRepairPiPL.r
   out->out_flags2 = ae::kOutFlags2;
   SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
   if (!util) {
@@ -1263,6 +1494,22 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.uu.id = ae::kIdState;
   def.u.arb_d.refconPV = nullptr;
   addParamOrThrow(in, def);
+
+  // Read-only Status and Results folder rows: Effect Controls custom UI, drawn in PF_Cmd_EVENT / PF_Event_DRAW (section M2).
+  for (int row = 0; row < 2; ++row) {
+    std::memset(&def, 0, sizeof def);
+    def.param_type = PF_Param_NO_DATA;
+    def.ui_flags = PF_PUI_CONTROL;
+    def.ui_width = 300;  // pixels; the text is truncated to fit the row
+    def.ui_height = 22;
+    std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "%s", row == 0 ? "Status" : "Results folder");
+    def.uu.id = row == 0 ? ae::kIdStatus : ae::kIdResults;
+    addParamOrThrow(in, def);
+  }
+  PF_CustomUIInfo ui;
+  std::memset(&ui, 0, sizeof ui);
+  ui.events = PF_CustomEFlag_EFFECT;  // Effect Controls window only
+  if (PF_REGISTER_UI(in, &ui) != PF_Err_NONE) throw std::runtime_error("PF_REGISTER_UI failed");
 
   out->num_params = ae::kParamCount;
   return PF_Err_NONE;
@@ -1388,6 +1635,8 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutD
         return arbCallback(in_data, out_data, extra);
       case PF_Cmd_USER_CHANGED_PARAM:
         return userChangedParam(in_data, out_data, params, extra);
+      case PF_Cmd_EVENT:
+        return eventHandler(in_data, out_data, static_cast<PF_EventExtra*>(extra));
       case PF_Cmd_SMART_PRE_RENDER:
         return renderGuard(out_data, [&] { return smartPreRender(in_data, out_data, static_cast<PF_PreRenderExtra*>(extra)); });
       case PF_Cmd_SMART_RENDER:
