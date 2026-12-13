@@ -1108,6 +1108,53 @@ std::int64_t frameIndex(const RoleTime& r, std::int64_t ordinal) {
   return i;
 }
 
+// Full capture identity of one role: every field the published manifest, the recipes and the frame reads depend on,
+// except the host handles (a re-resolved layer may carry a different handle object for the same layer). Two
+// resolutions of the same live layer that differ in any field describe different inputs, even when every pixel is
+// identical: layer IDs, comp item, dimensions, rates, in point, duration, frame count and every frame time are all
+// part of the identity.
+bool sameCapture(const RoleTime& a, const RoleTime& b) {
+  if (a.layerId != b.layerId || a.compItemId != b.compItemId || a.width != b.width || a.height != b.height) return false;
+  if (a.k0 != b.k0 || a.n != b.n) return false;
+  const auto qSame = [](const Q& x, const Q& y) { return x.n == y.n && x.d == y.d; };
+  if (!qSame(a.fd, b.fd) || !qSame(a.par, b.par) || !qSame(a.inPt, b.inPt) || !qSame(a.dur, b.dur) || !qSame(a.rate, b.rate))
+    return false;
+  if (a.te.size() != b.te.size() || a.compTime.size() != b.compTime.size()) return false;
+  for (std::size_t i = 0; i < a.te.size(); ++i)
+    if (!qSame(a.te[i], b.te[i])) return false;
+  for (std::size_t i = 0; i < a.compTime.size(); ++i)
+    if (a.compTime[i].value != b.compTime[i].value || a.compTime[i].scale != b.compTime[i].scale) return false;
+  return true;
+}
+
+// The store's edit identity compared field by field (Edits carries no operator==).
+bool sameEdits(const store::Edits& a, const store::Edits& b) {
+  if (a.frames != b.frames || a.holdEnabled != b.holdEnabled || a.holdFrame != b.holdFrame) return false;
+  if (a.markerStarts.size() != b.markerStarts.size() || a.pairs.size() != b.pairs.size()) return false;
+  for (std::size_t i = 0; i < a.markerStarts.size(); ++i)
+    if (a.markerStarts[i].num != b.markerStarts[i].num || a.markerStarts[i].den != b.markerStarts[i].den) return false;
+  for (std::size_t i = 0; i < a.pairs.size(); ++i)
+    if (a.pairs[i] != b.pairs[i]) return false;
+  return true;
+}
+
+// The cycle-safe limit of the Target picker stream (SDK: re-query before each use) must positively evidence that the
+// supported ALL_EFFECTS stage is cycle-free. The host returns the highest stage value that will not introduce a
+// render cycle as one of the named sentinels or a 1-based effect index, and the sentinels carry no numeric ordering,
+// so only a limit that names ALL_EFFECTS itself is positive evidence; the limit is never compared numerically.
+// Any other result - a SOURCE or ONLY_MASKS sentinel, a bare effect index - is ambiguous or insufficient and
+// refuses with the reason.
+void requireCycleSafeAllEffects(const AEGP_StreamSuite7* streams, AEGP_StreamRefH targetStream, const char* when) {
+  AEGP_LayerParamStage limit = AEGP_LayerParamStage_SOURCE;
+  ck(streams->AEGP_GetStreamInputStageCycleSafeLimit(g_pluginId, targetStream, &limit),
+     "AEGP_GetStreamInputStageCycleSafeLimit(Target)");
+  diag(std::string("Target picker cycle-safe stage limit (") + when + "): " + std::to_string(static_cast<long>(limit)));
+  if (limit != AEGP_LayerParamStage_ALL_EFFECTS)
+    refuse("the Target layer's cycle-safe stage limit is " + std::to_string(static_cast<long>(limit)) +
+           ", which does not name the \"All Effects\" stage as cycle-free; the stage sentinels carry no ordering, so no other "
+           "limit is positive evidence that the Target's effect chain is render-cycle-free at \"All Effects\"");
+}
+
 // ARGB worlds (top row first): 8/16 bpc are integer, 32 bpc is float. Output Picture is top-down, premultiplied.
 void worldToPicture(AEGP_WorldType type, const void* base, std::uint32_t rowbytes, std::uint32_t w, std::uint32_t h, perf::Picture& out) {
   out.width = w;
@@ -1588,13 +1635,10 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   if (stage != AEGP_LayerParamStage_ALL_EFFECTS)
     refuse("the Target layer picker's stage must be \"All Effects\" (the stage popup of the Target layer parameter): "
            "the Target is analysed through the layer's masks and all effects");
-  // The cycle-safe limit of the same picker stream (SDK: re-query before each use). The host answers whether the
-  // Target's effect chain can introduce a render cycle; a host failure is a named refusal. The result is a named
-  // sentinel or a 1-based effect index with no defined ordering, so it is recorded as a diagnostic, never compared.
-  AEGP_LayerParamStage cycleSafeLimit = AEGP_LayerParamStage_SOURCE;
-  ck(stream->AEGP_GetStreamInputStageCycleSafeLimit(g_pluginId, targetStream, &cycleSafeLimit),
-     "AEGP_GetStreamInputStageCycleSafeLimit(Target)");
-  diag("Target picker cycle-safe stage limit: " + std::to_string(static_cast<long>(cycleSafeLimit)));
+  // The cycle-safe limit of the same picker stream (SDK: re-query before each use) must positively evidence that the
+  // supported ALL_EFFECTS stage is cycle-free before the Target layer is acquired or read; an ambiguous or
+  // insufficient limit refuses with the reason.
+  requireCycleSafeAllEffects(stream.get(), targetStream, "analysis");
   AEGP_LayerIDVal sourceId = 0;
   ck(lay->AEGP_GetLayerID(re.layer, &sourceId), "AEGP_GetLayerID(Source)");
   if (targetId == sourceId) refuse("the Target layer is the layer that carries this effect; choose a different layer");
@@ -1805,9 +1849,12 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     c.pixels(le.data(), static_cast<std::size_t>(pic.width) * pic.height);
   };
   // Publication identity: before any publication read, the Target picker must still select the same layer at the
-  // same supported stage. The published manifest describes the Target the analysis captured; a picker that moved
-  // would publish evidence the render no longer reproduces. The cycle-safe limit is re-queried here too (SDK:
-  // re-query before each use). Equality only - the negative sentinels carry no ordering.
+  // same supported stage with the same positive cycle-safe evidence (SDK: re-query before each use). The published
+  // manifest describes the Target the analysis captured; a picker that moved would publish evidence the render no
+  // longer reproduces. Both roles are then resolved again through the same resolution used at analysis time and
+  // compared in full - layer IDs, comp item, dimensions, rates, in point, duration, frame count and every frame
+  // time - because a layer whose interval or timing changed describes different inputs even when its pixels are
+  // identical. The freshly resolved roles serve the publication reads below.
   {
     AEGP_StreamValue2 val2;
     std::memset(&val2, 0, sizeof val2);
@@ -1816,12 +1863,18 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
        "AEGP_GetStreamLayerParamAndStageValue(Target, publication re-read)");
     const AEGP_LayerIDVal targetId2 = val2.val.layer_id;
     stream->AEGP_DisposeStreamValue(&val2);
-    AEGP_LayerParamStage cycleSafeLimit2 = AEGP_LayerParamStage_SOURCE;
-    ck(stream->AEGP_GetStreamInputStageCycleSafeLimit(g_pluginId, targetStream, &cycleSafeLimit2),
-       "AEGP_GetStreamInputStageCycleSafeLimit(Target, publication re-read)");
-    diag("Target picker cycle-safe stage limit at publication: " + std::to_string(static_cast<long>(cycleSafeLimit2)));
+    requireCycleSafeAllEffects(stream.get(), targetStream, "publication");
     if (targetId2 != targetId || stage2 != AEGP_LayerParamStage_ALL_EFFECTS)
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
+    AEGP_LayerH targetLayer2 = nullptr;
+    if (lay->AEGP_GetLayerFromLayerID(re.comp, targetId2, &targetLayer2) != A_Err_NONE || !targetLayer2)
+      refuse("the chosen Target layer is not in this composition");
+    const RoleTime tgFresh = resolveRole(in->pica_basicP, targetLayer2, "target");
+    const RoleTime sgFresh = resolveRole(in->pica_basicP, re.layer, "source");
+    if (!sameCapture(tgFresh, tg) || !sameCapture(sgFresh, sg))
+      throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
+    tg = tgFresh;
+    sg = sgFresh;
   }
 
   // Record every input the engine evaluated, each under its analysis-time digest (S-2/M-3). job.recordInput
@@ -1844,10 +1897,31 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   callbacks.maskConnected = [] { return false; };
   // Every store cancellation check - before and during re-verification, and the final check before the
   // durable rename and the manifest switch - refreshes the dialog on this thread: PF_Interrupt_CANCEL
-  // caches the cancellation and returns normally; a genuine dialog failure throws by name.
+  // caches the cancellation and returns normally; a genuine dialog failure throws by name. The dialog pump lets
+  // the user change the picker and the controls, and the manifest mutation happens after the store's own settings
+  // and edits comparison, so every pump re-verifies the live picker (layer, stage, cycle-safe evidence) and the
+  // controls through fresh balanced drawOptions reads against the press-time values. A change throws the named
+  // InputsChanged store failure: the cancelled callback's exceptions propagate out of the store unchanged (only the
+  // switchManifest callback is remapped), and the previous result stays active.
   callbacks.cancelled = [&]() {
     pollCancel();
-    return cancelFlag.load();
+    if (cancelFlag.load()) return true;
+    AEGP_StreamValue2 val3;
+    std::memset(&val3, 0, sizeof val3);
+    AEGP_LayerParamStage stage3 = AEGP_LayerParamStage_SOURCE;
+    ck(stream->AEGP_GetStreamLayerParamAndStageValue(g_pluginId, targetStream, &val3, &stage3),
+       "AEGP_GetStreamLayerParamAndStageValue(Target, dialog pump re-check)");
+    const AEGP_LayerIDVal targetId3 = val3.val.layer_id;
+    stream->AEGP_DisposeStreamValue(&val3);
+    AEGP_LayerParamStage limit3 = AEGP_LayerParamStage_SOURCE;
+    ck(stream->AEGP_GetStreamInputStageCycleSafeLimit(g_pluginId, targetStream, &limit3),
+       "AEGP_GetStreamInputStageCycleSafeLimit(Target, dialog pump re-check)");
+    if (targetId3 != targetId || stage3 != AEGP_LayerParamStage_ALL_EFFECTS || limit3 != AEGP_LayerParamStage_ALL_EFFECTS)
+      throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
+    const Options live = drawOptions(in);
+    if (settingsOf(live) != snapshot.settings || !sameEdits(editsOf(live), snapshot.edits))
+      throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
+    return false;
   };
   callbacks.switchManifest = [&](const std::string& manifestText) {
     // Reached only after a durable publication. The previous manifest is kept if this fails.
