@@ -29,6 +29,74 @@ OfxStatus requireLoaded(const OfxCommon& common) {
   return common.loaded() ? kOfxStatOK : kOfxStatErrFatal;
 }
 
+// A fetched suite is usable only when every function on this helper surface is
+// present. A partially implemented suite is treated as missing, so the
+// documented V2-then-V1 fallback stays in control and an unusable capability
+// remains explicitly observable instead of crashing on a null function.
+OfxStatus validateImageEffectV1(const OfxImageEffectSuiteV1* s) {
+  if (s == nullptr) return kOfxStatErrMissingHostFeature;
+  if (s->getPropertySet == nullptr || s->getParamSet == nullptr ||
+      s->clipDefine == nullptr || s->clipGetHandle == nullptr ||
+      s->abort == nullptr) {
+    return kOfxStatErrMissingHostFeature;
+  }
+  return kOfxStatOK;
+}
+
+OfxStatus validatePropertyV1(const OfxPropertySuiteV1* s) {
+  if (s == nullptr) return kOfxStatErrMissingHostFeature;
+  if (s->propSetPointer == nullptr || s->propSetString == nullptr ||
+      s->propSetDouble == nullptr || s->propSetInt == nullptr ||
+      s->propGetPointer == nullptr || s->propGetString == nullptr ||
+      s->propGetInt == nullptr) {
+    return kOfxStatErrMissingHostFeature;
+  }
+  return kOfxStatOK;
+}
+
+OfxStatus validateParameterV1(const OfxParameterSuiteV1* s) {
+  if (s == nullptr) return kOfxStatErrMissingHostFeature;
+  if (s->paramDefine == nullptr || s->paramGetHandle == nullptr ||
+      s->paramGetPropertySet == nullptr || s->paramGetValue == nullptr ||
+      s->paramGetValueAtTime == nullptr || s->paramSetValue == nullptr ||
+      s->paramEditBegin == nullptr || s->paramEditEnd == nullptr) {
+    return kOfxStatErrMissingHostFeature;
+  }
+  return kOfxStatOK;
+}
+
+OfxStatus validateProgressV2(const OfxProgressSuiteV2* s) {
+  if (s == nullptr) return kOfxStatErrMissingHostFeature;
+  if (s->progressStart == nullptr || s->progressUpdate == nullptr ||
+      s->progressEnd == nullptr) {
+    return kOfxStatErrMissingHostFeature;
+  }
+  return kOfxStatOK;
+}
+
+OfxStatus validateProgressV1(const OfxProgressSuiteV1* s) {
+  if (s == nullptr) return kOfxStatErrMissingHostFeature;
+  if (s->progressStart == nullptr || s->progressUpdate == nullptr ||
+      s->progressEnd == nullptr) {
+    return kOfxStatErrMissingHostFeature;
+  }
+  return kOfxStatOK;
+}
+
+OfxStatus validateMessageV2(const OfxMessageSuiteV2* s) {
+  if (s == nullptr) return kOfxStatErrMissingHostFeature;
+  if (s->setPersistentMessage == nullptr || s->clearPersistentMessage == nullptr) {
+    return kOfxStatErrMissingHostFeature;
+  }
+  return kOfxStatOK;
+}
+
+OfxStatus validateMessageV1(const OfxMessageSuiteV1* s) {
+  if (s == nullptr) return kOfxStatErrMissingHostFeature;
+  if (s->message == nullptr) return kOfxStatErrMissingHostFeature;
+  return kOfxStatOK;
+}
+
 // Blind effect/instance handles are void* at the API boundary; suite functions
 // take the typed OfxImageEffectHandle.
 OfxImageEffectHandle asEffectHandle(void* handle) {
@@ -49,43 +117,62 @@ OfxStatus OfxCommon::fetchSuites() {
     return kOfxStatErrFatal;  // setHost must run before kOfxActionLoad
   }
 
-  // Required suites: fail clearly when any is missing.
+  // Required suites: fail clearly when any is missing or incomplete.
   const void* suite = nullptr;
   OfxStatus status = fetchSuite(*this, kOfxImageEffectSuite, 1, &suite);
   if (status == kOfxStatOK) {
-    mSuites.imageEffect = static_cast<const OfxImageEffectSuiteV1*>(suite);
-  } else {
-    return status;
+    status = validateImageEffectV1(static_cast<const OfxImageEffectSuiteV1*>(suite));
+    if (status == kOfxStatOK) {
+      mSuites.imageEffect = static_cast<const OfxImageEffectSuiteV1*>(suite);
+    }
   }
+  if (status != kOfxStatOK) return status;
+
   status = fetchSuite(*this, kOfxPropertySuite, 1, &suite);
   if (status == kOfxStatOK) {
-    mSuites.property = static_cast<const OfxPropertySuiteV1*>(suite);
-  } else {
-    return status;
+    status = validatePropertyV1(static_cast<const OfxPropertySuiteV1*>(suite));
+    if (status == kOfxStatOK) {
+      mSuites.property = static_cast<const OfxPropertySuiteV1*>(suite);
+    }
   }
+  if (status != kOfxStatOK) return status;
+
   status = fetchSuite(*this, kOfxParameterSuite, 1, &suite);
   if (status == kOfxStatOK) {
-    mSuites.parameter = static_cast<const OfxParameterSuiteV1*>(suite);
-  } else {
-    return status;
+    status = validateParameterV1(static_cast<const OfxParameterSuiteV1*>(suite));
+    if (status == kOfxStatOK) {
+      mSuites.parameter = static_cast<const OfxParameterSuiteV1*>(suite);
+    }
   }
+  if (status != kOfxStatOK) return status;
 
-  // Optional-with-fallback suites: absence stays observable, never fatal.
+  // Optional-with-fallback suites: choose the usable V2, else V1, else stay
+  // explicitly unavailable. A suite is only stored when every function this
+  // surface calls is present; absence is observable, never fatal.
   suite = nullptr;
-  if (fetchSuite(*this, kOfxProgressSuite, 2, &suite) == kOfxStatOK) {
+  if (fetchSuite(*this, kOfxProgressSuite, 2, &suite) == kOfxStatOK &&
+      validateProgressV2(static_cast<const OfxProgressSuiteV2*>(suite)) == kOfxStatOK) {
     mSuites.progressV2 = static_cast<const OfxProgressSuiteV2*>(suite);
   }
-  suite = nullptr;
-  if (fetchSuite(*this, kOfxProgressSuite, 1, &suite) == kOfxStatOK) {
-    mSuites.progressV1 = static_cast<const OfxProgressSuiteV1*>(suite);
+  if (mSuites.progressV2 == nullptr) {
+    suite = nullptr;
+    if (fetchSuite(*this, kOfxProgressSuite, 1, &suite) == kOfxStatOK &&
+        validateProgressV1(static_cast<const OfxProgressSuiteV1*>(suite)) == kOfxStatOK) {
+      mSuites.progressV1 = static_cast<const OfxProgressSuiteV1*>(suite);
+    }
   }
+
   suite = nullptr;
-  if (fetchSuite(*this, kOfxMessageSuite, 2, &suite) == kOfxStatOK) {
+  if (fetchSuite(*this, kOfxMessageSuite, 2, &suite) == kOfxStatOK &&
+      validateMessageV2(static_cast<const OfxMessageSuiteV2*>(suite)) == kOfxStatOK) {
     mSuites.messageV2 = static_cast<const OfxMessageSuiteV2*>(suite);
   }
-  suite = nullptr;
-  if (fetchSuite(*this, kOfxMessageSuite, 1, &suite) == kOfxStatOK) {
-    mSuites.messageV1 = static_cast<const OfxMessageSuiteV1*>(suite);
+  if (mSuites.messageV2 == nullptr) {
+    suite = nullptr;
+    if (fetchSuite(*this, kOfxMessageSuite, 1, &suite) == kOfxStatOK &&
+        validateMessageV1(static_cast<const OfxMessageSuiteV1*>(suite)) == kOfxStatOK) {
+      mSuites.messageV1 = static_cast<const OfxMessageSuiteV1*>(suite);
+    }
   }
 
   return kOfxStatOK;
@@ -254,6 +341,8 @@ OfxStatus getParamInt(const OfxCommon& common, OfxParamHandle param, int* out) {
 }
 
 OfxStatus getParamBool(const OfxCommon& common, OfxParamHandle param, bool* out) {
+  // Reject a null output before reading: never write through a bad pointer.
+  if (out == nullptr) return kOfxStatErrBadHandle;
   int value = 0;
   OfxStatus status = getParamInt(common, param, &value);
   if (status != kOfxStatOK) return status;
@@ -322,7 +411,9 @@ OfxStatus getParamType(const OfxCommon& common, OfxParamHandle param,
   OfxPropertySetHandle props = nullptr;
   status = common.suites().parameter->paramGetPropertySet(param, &props);
   if (status != kOfxStatOK) return status;
-  return getPropString(common, props, kOfxPropType, out);
+  // The parameter type lives on kOfxParamPropType; kOfxPropType on a property
+  // set is the object category of that set, not the parameter type.
+  return getPropString(common, props, kOfxParamPropType, out);
 }
 
 OfxStatus isPushButton(const OfxCommon& common, OfxParamHandle param, bool* out) {
@@ -392,6 +483,61 @@ OfxStatus setParamLabelMode(const OfxCommon& common, OfxParamHandle param, bool 
                        value ? kOfxParamStringIsLabel : kOfxParamStringIsSingleLine);
 }
 
+// Descriptor-time variants: paramGetHandle is banned during describe
+// (ofxParam.h), so descriptor parameter properties are set directly on the
+// property set returned by paramDefine. These are the only legal way to set
+// animation, persistence and undo properties while describing.
+OfxStatus setParamPropOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                            const char* prop, bool value) {
+  OfxStatus status = requireLoaded(common);
+  if (status != kOfxStatOK) return status;
+  if (props == nullptr || prop == nullptr) return kOfxStatErrBadHandle;
+  return setPropInt(common, props, prop, value ? 1 : 0);
+}
+
+OfxStatus setParamSecretOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                              bool value) {
+  return setParamPropOnSet(common, props, kOfxParamPropSecret, value);
+}
+
+OfxStatus setParamAnimatesOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                bool value) {
+  return setParamPropOnSet(common, props, kOfxParamPropAnimates, value);
+}
+
+OfxStatus setParamPersistantOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                  bool value) {
+  return setParamPropOnSet(common, props, kOfxParamPropPersistant, value);
+}
+
+OfxStatus setParamCanUndoOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                               bool value) {
+  return setParamPropOnSet(common, props, kOfxParamPropCanUndo, value);
+}
+
+OfxStatus setParamEvaluateOnChangeOnSet(const OfxCommon& common,
+                                        OfxPropertySetHandle props, bool value) {
+  return setParamPropOnSet(common, props, kOfxParamPropEvaluateOnChange, value);
+}
+
+OfxStatus setParamMultilineOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                 bool value) {
+  OfxStatus status = requireLoaded(common);
+  if (status != kOfxStatOK) return status;
+  if (props == nullptr) return kOfxStatErrBadHandle;
+  return setPropString(common, props, kOfxParamPropStringMode,
+                       value ? kOfxParamStringIsMultiLine : kOfxParamStringIsSingleLine);
+}
+
+OfxStatus setParamLabelModeOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                 bool value) {
+  OfxStatus status = requireLoaded(common);
+  if (status != kOfxStatOK) return status;
+  if (props == nullptr) return kOfxStatErrBadHandle;
+  return setPropString(common, props, kOfxParamPropStringMode,
+                       value ? kOfxParamStringIsLabel : kOfxParamStringIsSingleLine);
+}
+
 // ---------------------------------------------------------------------------
 // Undo grouping (checked, balanced)
 // ---------------------------------------------------------------------------
@@ -432,6 +578,9 @@ ParamEditGroup::~ParamEditGroup() {
 
 OfxStatus ProgressScope::start(const OfxCommon& common, void* instance,
                                const char* label, const char* messageId) {
+  // Reject a repeated start before reaching the host: one start and exactly
+  // one end per successfully started progress object.
+  if (mActive) return kOfxStatErrExists;
   OfxStatus status = requireLoaded(common);
   if (status != kOfxStatOK) return status;
   if (instance == nullptr || label == nullptr) return kOfxStatErrBadHandle;
@@ -562,9 +711,11 @@ OfxStatus classifyChange(const OfxCommon& common, OfxPropertySetHandle inArgs,
 
   std::string type;
   status = getPropString(common, inArgs, kOfxPropType, type);
-  if (status != kOfxStatOK && status != kOfxStatErrUnknown) return status;
-  // A missing type property is not fatal: treat as non-parameter change.
-  if (status == kOfxStatOK) {
+  if (status != kOfxStatOK) {
+    // A missing type property stays a non-parameter change; a real failure
+    // propagates instead of being silently swallowed.
+    if (status != kOfxStatErrUnknown) return status;
+  } else {
     out.isParameter = type == kOfxTypeParameter ||
                       type == kOfxTypeParameterInstance;
   }
@@ -576,7 +727,13 @@ OfxStatus classifyChange(const OfxCommon& common, OfxPropertySetHandle inArgs,
   }
 
   std::string reason;
-  if (getPropString(common, inArgs, kOfxPropChangeReason, reason) == kOfxStatOK) {
+  status = getPropString(common, inArgs, kOfxPropChangeReason, reason);
+  if (status != kOfxStatOK) {
+    // Unknown reason leaves every flag false: an unknown or missing reason is
+    // not a positively identified user edit and is never forwarded. A real
+    // failure propagates.
+    if (status != kOfxStatErrUnknown) return status;
+  } else {
     out.userEdited = reason == kOfxChangeUserEdited;
     out.pluginEdited = reason == kOfxChangePluginEdited;
     out.timeChanged = reason == kOfxChangeTime;
@@ -612,9 +769,13 @@ OfxStatus dispatchAction(OfxCommon& common, const EffectCallbacks& cb,
     if (cb.describeInContext == nullptr) return kOfxStatReplyDefault;
     // The context being described arrives on inArgs as
     // kOfxImageEffectPropContext.
+    // The context property is required: a read failure propagates rather
+    // than describing blind with an empty context.
     std::string context;
     if (inArgs != nullptr) {
-      getPropString(common, inArgs, kOfxImageEffectPropContext, context);
+      const OfxStatus contextStatus =
+          getPropString(common, inArgs, kOfxImageEffectPropContext, context);
+      if (contextStatus != kOfxStatOK) return contextStatus;
     }
     return cb.describeInContext(common, const_cast<void*>(handle), context.c_str());
   }
@@ -631,9 +792,13 @@ OfxStatus dispatchAction(OfxCommon& common, const EffectCallbacks& cb,
     ChangeInfo info;
     const OfxStatus status = classifyChange(common, inArgs, info);
     if (status != kOfxStatOK) return status;
-    // Suppress recursive plug-in edits and non-parameter changes; forward
-    // user-edited parameter changes (the adapter checks the push button).
-    if (!info.isParameter || info.pluginEdited) return kOfxStatReplyDefault;
+    // Forward only positively identified user-edited parameter changes. Time
+    // changes, recursive plug-in edits and unknown or missing reasons are
+    // never forwarded; the adapter checks the push button.
+    if (!info.isParameter || !info.userEdited || info.pluginEdited ||
+        info.timeChanged) {
+      return kOfxStatReplyDefault;
+    }
     return cb.instanceChanged(common, const_cast<void*>(handle), inArgs, outArgs);
   }
 

@@ -21,8 +21,12 @@ if(NOT SHIFTLOOM_OFX_SDK_DIR OR SHIFTLOOM_OFX_SDK_DIR STREQUAL "")
 endif()
 
 set(_shiftloom_ofx_include "${SHIFTLOOM_OFX_SDK_DIR}/include")
+# Required list covers the headers this surface includes directly plus the
+# transitive SDK headers they pull in (ofxInteract.h, ofxMemory.h,
+# ofxMultiThread.h), so an incomplete SDK root fails configuration clearly.
 foreach(_shiftloom_ofx_header IN ITEMS
-    ofxCore.h ofxProperty.h ofxParam.h ofxImageEffect.h ofxProgress.h ofxMessage.h)
+    ofxCore.h ofxProperty.h ofxParam.h ofxImageEffect.h ofxProgress.h ofxMessage.h
+    ofxInteract.h ofxMemory.h ofxMultiThread.h)
   if(NOT EXISTS "${_shiftloom_ofx_include}/${_shiftloom_ofx_header}")
     message(FATAL_ERROR
       "OpenFX SDK header missing: ${_shiftloom_ofx_include}/${_shiftloom_ofx_header}. "

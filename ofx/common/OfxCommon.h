@@ -27,8 +27,11 @@ namespace ofx {
 // ---------------------------------------------------------------------------
 
 // Suites fetched from the host during kOfxActionLoad. A null member means that
-// suite/version is unavailable; progressUsable()/messageUsable() gate the
-// documented V2-then-V1 fallbacks.
+// suite/version is unavailable. A suite is only stored when every function on
+// this helper surface is present; a partially implemented suite counts as
+// unavailable, so progressUsable()/messageUsable() reflect the documented
+// V2-then-V1 fallback picking the usable version or staying explicitly
+// unavailable.
 struct Suites {
   const OfxImageEffectSuiteV1* imageEffect = nullptr;
   const OfxPropertySuiteV1* property = nullptr;
@@ -152,7 +155,9 @@ OfxStatus setParamInt(const OfxCommon& common, OfxParamHandle param, int value);
 OfxStatus setParamString(const OfxCommon& common, OfxParamHandle param,
                          const char* value);
 
-// Parameter type of a handle ("OfxParamTypePushButton" etc.). Checked copy.
+// Parameter type of a handle ("OfxParamTypePushButton" etc.), read from
+// kOfxParamPropType — kOfxPropType on a property set is the object category,
+// not the parameter type. Checked copy.
 OfxStatus getParamType(const OfxCommon& common, OfxParamHandle param,
                        std::string& out);
 OfxStatus isPushButton(const OfxCommon& common, OfxParamHandle param, bool* out);
@@ -173,6 +178,27 @@ OfxStatus setParamEvaluateOnChange(const OfxCommon& common, OfxParamHandle param
 // (Status, Results folder). Setting false restores single-line mode.
 OfxStatus setParamMultiline(const OfxCommon& common, OfxParamHandle param, bool value);
 OfxStatus setParamLabelMode(const OfxCommon& common, OfxParamHandle param, bool value);
+
+// Descriptor-time variants: operate directly on the property set returned by
+// paramDefine. paramGetHandle is banned during describe (ofxParam.h), so these
+// are the only legal way to set descriptor parameter properties such as
+// animation, persistence and undo.
+OfxStatus setParamPropOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                            const char* prop, bool value);
+OfxStatus setParamSecretOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                              bool value);
+OfxStatus setParamAnimatesOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                bool value);
+OfxStatus setParamPersistantOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                  bool value);
+OfxStatus setParamCanUndoOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                               bool value);
+OfxStatus setParamEvaluateOnChangeOnSet(const OfxCommon& common,
+                                        OfxPropertySetHandle props, bool value);
+OfxStatus setParamMultilineOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                 bool value);
+OfxStatus setParamLabelModeOnSet(const OfxCommon& common, OfxPropertySetHandle props,
+                                 bool value);
 
 // ---------------------------------------------------------------------------
 // Undo grouping (checked, balanced)
@@ -216,7 +242,9 @@ class ProgressScope {
   ProgressScope& operator=(const ProgressScope&) = delete;
   ~ProgressScope();
 
-  // messageId may be null or "" (no XML override). Returns non-OK on failure.
+  // messageId may be null or "" (no XML override). A repeated start is
+  // rejected before reaching the host: exactly one end per success.
+  // Returns non-OK on failure.
   OfxStatus start(const OfxCommon& common, void* instance, const char* label,
                   const char* messageId = nullptr);
   // Fraction clamped to [0,1]. kOfxStatReplyNo is returned as-is: the caller
@@ -262,10 +290,13 @@ struct ChangeInfo {
   bool timeChanged = false;      // kOfxChangeTime
 };
 
-// Inspects kOfxPropType, kOfxPropName and kOfxPropChangeReason. A user-edit
-// reason alone is not sufficient to dispatch an operation: undo, redo, resets
-// and restored values can carry it. Recursive plug-in changes are flagged so
-// callers can ignore them; the effect adapter owns the operation invoked.
+// Inspects kOfxPropType, kOfxPropName and kOfxPropChangeReason. Real property
+// read failures propagate; a missing type or reason leaves the change
+// unidentified. User-edit identification is positive: undo, redo, resets and
+// restored values can carry kOfxChangeUserEdited, so the dispatcher forwards
+// only positively identified user edits and never recursive plug-in changes,
+// time changes or unknown reasons. The effect adapter owns the operation
+// invoked.
 OfxStatus classifyChange(const OfxCommon& common, OfxPropertySetHandle inArgs,
                          ChangeInfo& out);
 
@@ -290,10 +321,11 @@ struct EffectCallbacks {
 };
 
 // Routes the standard lifecycle actions. kOfxActionLoad fetches suites;
-// kOfxActionInstanceChanged forwards only user-edited parameter changes and
-// suppresses recursive plug-in edits; everything else is unhandled
-// (kOfxStatReplyDefault). Begin/EndInstanceChanged are not assumed to
-// authorize parameter writes on their own.
+// kOfxActionInstanceChanged forwards only positively identified user-edited
+// parameter changes and suppresses recursive plug-in edits, time changes and
+// unknown reasons; a required property read failure propagates. Everything
+// else is unhandled (kOfxStatReplyDefault). Begin/EndInstanceChanged are not
+// assumed to authorize parameter writes on their own.
 OfxStatus dispatchAction(OfxCommon& common, const EffectCallbacks& cb,
                          const char* action, const void* handle,
                          OfxPropertySetHandle inArgs,
