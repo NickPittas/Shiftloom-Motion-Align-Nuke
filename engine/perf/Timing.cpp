@@ -334,13 +334,12 @@ std::vector<Decision> solveTiming(Inputs& in, const PerformanceOptions& options,
         v = (x[after->second] - x[before->second]) / (static_cast<double>(after->first) - static_cast<double>(before->first));
       std::vector<double> current(cols, kInf);
       std::vector<std::optional<std::size_t>> bp(cols);
-      dcMinimize(previous, x.data(), v, 0, cols - 1, 0, cols - 1, bp, cancelled);
+      dcMinimize(previous, x.data() + dLo, v, 0, cols - 1, 0, cols - 1, bp, cancelled);
       checkCancel(cancelled);
       for (std::size_t i = 0; i < cols; ++i) {
         if (!std::isfinite(unary[row][i]) || !bp[i]) continue;
         const std::size_t k = *bp[i];
-        // Parity with the app: the DP and the retained phases index x by the shot-local column (no donor offset).
-        const double d = x[i] - x[k] - v;
+        const double d = x[dLo + i] - x[dLo + k] - v;
         current[i] = unary[row][i] + previous[k] + kStepPenalty * d * d;
       }
       back[row] = std::move(bp);
@@ -394,7 +393,7 @@ std::vector<Decision> solveTiming(Inputs& in, const PerformanceOptions& options,
     for (std::size_t row = 0; row < rows; ++row)
       if (statuses[row] != RowStatus::Unresolved) {
         retained.push_back(row);
-        phases[row] = x[chosen[row]];
+        phases[row] = x[dLo + chosen[row]];
       }
     for (std::size_t k = 0; k + 1 < retained.size(); ++k) {
       const std::size_t a = retained[k], b = retained[k + 1];
@@ -412,7 +411,7 @@ std::vector<Decision> solveTiming(Inputs& in, const PerformanceOptions& options,
       const auto first = std::find(eligible.begin(), eligible.end(), 1);
       if (first == eligible.end()) refuse(shotName + " has eligible evidence but no eligible donor to start its timing");
       const std::size_t i = static_cast<std::size_t>(first - eligible.begin());
-      for (std::size_t row = 0; row < rows; ++row) phases[row] = x[i] + rateV * static_cast<double>(row);
+      for (std::size_t row = 0; row < rows; ++row) phases[row] = x[dLo + i] + rateV * static_cast<double>(row);
     }
     std::vector<std::pair<std::optional<std::size_t>, std::optional<std::size_t>>> bracket(rows);
     if (!retained.empty()) {
@@ -442,6 +441,7 @@ std::vector<Decision> solveTiming(Inputs& in, const PerformanceOptions& options,
         phase = hiX;
         clamped[row] = 1;
       }
+      phases[row] = phase;
       std::optional<std::size_t> best;
       double bestDistance = kInf;
       for (std::size_t i = loCol; i <= hiCol; ++i) {
@@ -454,7 +454,7 @@ std::vector<Decision> solveTiming(Inputs& in, const PerformanceOptions& options,
       }
       if (!best) refuse(shotName + " has no eligible donor to fill Target row " + std::to_string(sLo + row));
       chosen[row] = *best;
-      // The stored phase of a filled row stays the interpolation; only the donor snaps.
+      // The stored phase of a filled row is its interpolation bounded to its bracket; only the donor snaps.
     }
 
     std::optional<std::size_t> previousDonor;
