@@ -396,6 +396,17 @@ PF_Handle resetupTransient(const PF_HandleSuite1* hs, PF_Handle existing) {
 // A flattened copy holds no identity: an empty handle, which unflattens to an invalid record through resetup.
 PF_Handle newEmptyFlatHandle(const PF_HandleSuite1* hs) { return hs->host_new_handle(0); }
 
+// Allocates the empty flat replacement first, so an allocation failure leaves the live sequence data untouched.
+PF_Err flatSequenceHandle(PF_InData* in, PF_OutData* out, bool disposeLive) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  PF_Handle flat = newEmptyFlatHandle(hs.get());
+  if (!flat) return PF_Err_OUT_OF_MEMORY;  // allocation failure: the live handle stays intact
+  if (disposeLive && in->sequence_data) hs->host_dispose_handle(in->sequence_data);
+  out->sequence_data = flat;
+  return PF_Err_NONE;
+}
+
 // Reads the captured identity for an operation. Refuses when none is valid.
 Transient readTransient(const PF_HandleSuite1* hs, PF_Handle h) {
   if (!h || hs->host_get_handle_size(h) != sizeof(Transient)) refuse("Frame Repair: this instance has no captured identity.");
@@ -468,16 +479,28 @@ Instance reacquireInstance(Suites& s, const Transient& t) {
   for (A_long i = 0; i < numEffects; ++i) {
     AEGP_EffectRefH eff = nullptr;
     ck(s.effect->AEGP_GetLayerEffectByIndex(g_pluginId, inst.layer, i, &eff), "AEGP_GetLayerEffectByIndex");  // UNVERIFIED
+    // Every acquired candidate is disposed on every branch and every exception, except the single kept match.
+    Defer dEff([&] {
+      if (eff && eff != inst.effect) s.effect->AEGP_DisposeEffect(eff);
+    });
+    // Only a Shiftloom Frame Repair effect may carry the saved stream ID: filter by the registered match name first.
+    // Unrelated effects are skipped without ever touching their parameter streams.
+    AEGP_InstalledEffectKey key = AEGP_InstalledEffectKey_NONE;
+    ck(s.effect->AEGP_GetInstalledKeyFromLayerEffect(eff, &key), "AEGP_GetInstalledKeyFromLayerEffect");
+    A_char matchName[AEGP_MAX_EFFECT_MATCH_NAME_SIZE] = {0};
+    ck(s.effect->AEGP_GetEffectMatchName(key, matchName), "AEGP_GetEffectMatchName");
+    if (std::strcmp(matchName, ae::kEffectName) != 0) continue;
+    // The Engine parameter stream must exist before it is requested (SDK: the index is valid in [0, num-1]).
+    A_long numParams = 0;
+    ck(s.effect->AEGP_GetEffectNumParamStreams(eff, &numParams), "AEGP_GetEffectNumParamStreams");
+    if (numParams <= ae::kParamEngine) {
+      refuse("Frame Repair: an applied instance is missing its Engine parameter stream; the instance was not used.");
+    }
     const std::int32_t sid = engineStreamId(s, eff);
-    if (sid == t.streamId) {
-      ++matches;
-      if (matches == 1) {
-        inst.effect = eff;  // kept for the caller, who disposes it
-      } else {
-        s.effect->AEGP_DisposeEffect(eff);
-      }
-    } else {
-      s.effect->AEGP_DisposeEffect(eff);
+    if (sid != t.streamId) continue;  // same effect, different instance: never the first identical effect
+    ++matches;
+    if (matches == 1) {
+      inst.effect = eff;  // kept for the caller, who disposes it
     }
   }
   if (matches != 1) {
@@ -1631,15 +1654,13 @@ PF_Err sequenceResetup(PF_InData* in, PF_OutData* out) {
   return PF_Err_NONE;
 }
 
-PF_Err sequenceFlatten(PF_InData* in, PF_OutData* out) {
-  (void)in;
-  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
-  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
-  PF_Handle h = newEmptyFlatHandle(hs.get());
-  if (!h) return PF_Err_OUT_OF_MEMORY;
-  out->sequence_data = h;  // the live in->sequence_data is left untouched
-  return PF_Err_NONE;
-}
+// SEQUENCE_FLATTEN: the SDK (AE_Effect.h) requires freeing the un-flat data and setting out_data->sequence_data to the
+// new flat data. The flat handle is allocated first; the live handle is disposed only after that allocation succeeds.
+PF_Err sequenceFlatten(PF_InData* in, PF_OutData* out) { return flatSequenceHandle(in, out, true); }
+
+// GET_FLATTENED_SEQUENCE_DATA: returns an independent allocation; the original live sequence handle stays intact
+// (SDK AE_Effect.h), and SEQUENCE_SETDOWN later disposes it exactly once.
+PF_Err sequenceGetFlattened(PF_InData* in, PF_OutData* out) { return flatSequenceHandle(in, out, false); }
 
 PF_Err sequenceSetdown(PF_InData* in, PF_OutData* /*out*/) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
@@ -1725,8 +1746,9 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutD
       case PF_Cmd_SEQUENCE_RESETUP:
         return sequenceResetup(in_data, out_data);
       case PF_Cmd_SEQUENCE_FLATTEN:
-      case PF_Cmd_GET_FLATTENED_SEQUENCE_DATA:
         return sequenceFlatten(in_data, out_data);
+      case PF_Cmd_GET_FLATTENED_SEQUENCE_DATA:
+        return sequenceGetFlattened(in_data, out_data);
       case PF_Cmd_SEQUENCE_SETDOWN:
         return sequenceSetdown(in_data, out_data);
       case PF_Cmd_ARBITRARY_CALLBACK:
