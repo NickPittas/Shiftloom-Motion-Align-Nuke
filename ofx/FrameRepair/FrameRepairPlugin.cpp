@@ -16,7 +16,6 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -233,6 +232,47 @@ class RepairSink final : public fr::Sink {
   std::vector<Staged> staged_;
 };
 
+// fr::Source wrapper (T20 finding 3): records the identity digest of every successfully read frame
+// at read time, through an in-memory reader that feeds the exact frame the core received, so the
+// publication certifies the pixels actually used instead of a later re-read of the host clip.
+// Recording failures surface as Sink errors: the core swallows ordinary Input errors around donor
+// reads, which would hide a recording failure as an unreadable frame.
+class RecordingSource final : public fr::Source {
+ public:
+  RecordingSource(SourceAdapter& adapter, const SourceClip& clip, store::PublishJob& publish)
+      : adapter_(adapter), clip_(clip), publish_(publish) {}
+  std::size_t count() override { return adapter_.count(); }
+  fr::Frame read(std::size_t ordinal) override {
+    fr::Frame frame = adapter_.read(ordinal);
+    store::InputKey key;
+    key.role = store::Role::Source;
+    key.frame = clip_.first() + static_cast<std::int64_t>(ordinal);
+    key.view = kViewId;
+    // The pixel vector stays alive until the synchronous consumer.pixels call completes.
+    const std::vector<std::uint8_t> pixels = SourceClip::identityPixels(frame);
+    store::InputReader reader = [this, &frame, &pixels](const store::InputKey& request,
+                                                        store::FrameConsumer& consumer) {
+      consumer.image(clip_.meta(request.frame, frame));
+      consumer.pixels(pixels.data(), static_cast<std::size_t>(frame.image.width) * frame.image.height);
+    };
+    try {
+      publish_.recordInput(key, reader);
+    } catch (const std::exception& e) {
+      throw fr::Error(fr::ErrorKind::Sink,
+                      std::string("Frame Repair could not record the evaluated input: ") + e.what());
+    }
+    return frame;
+  }
+  fr::Digest digest(std::size_t ordinal, const fr::Frame& frame) override {
+    return adapter_.digest(ordinal, frame);
+  }
+
+ private:
+  SourceAdapter& adapter_;
+  const SourceClip& clip_;
+  store::PublishJob& publish_;
+};
+
 // Appends detected frame numbers to the user's Frames text, keeping that text verbatim.
 std::string appendNumbers(const std::string& text, const std::vector<std::int64_t>& numbers) {
   std::string joined;
@@ -246,20 +286,74 @@ std::string appendNumbers(const std::string& text, const std::vector<std::int64_
   return out + joined;
 }
 
-// Replaces the active manifest and the Status line in one undo group, after publication is durable.
-// Returns false (and leaves the previous manifest in place) when the write fails.
-bool switchManifest(void* instance, const std::string& text, const std::string& statusLine) {
+// Observed outcome of a manifest switch attempt (T20 finding 5): the store treats a false return or
+// a thrown exception as "the previous result is kept", which is only observed truth when
+// OldConfirmed. Indeterminate means neither state could be confirmed after the attempt.
+enum class SwitchOutcome {
+  OldConfirmed,
+  NewConfirmed,
+  Indeterminate,
+};
+
+// Replaces the Status line and the active manifest in one undo group (Status first, manifest last),
+// after publication is durable. On any failed write or group end, both previous values are restored
+// in one balanced group, then the active manifest is read back: the returned value and the observed
+// outcome reflect what is actually in place, not what was attempted.
+bool switchManifest(void* instance, const std::string& text, const std::string& statusLine,
+                    SwitchOutcome& outcome) {
+  const Params p = fetchParams(instance);
+  const std::string prevManifest = readText(p.manifest);
+  const std::string prevStatus = readText(p.status);
+
+  bool wrote = false;
   try {
-    const Params p = fetchParams(instance);
     ofx::ParamEditGroup group;
     check(group.begin(g_common, p.set, "Generate frame repairs"), "undo group");
-    check(ofx::setParamString(g_common, p.manifest, text.c_str()), "manifest write");
     check(ofx::setParamString(g_common, p.status, statusLine.c_str()), "Status write");
+    check(ofx::setParamString(g_common, p.manifest, text.c_str()), "manifest write");
     check(group.end(), "undo group end");
-    return true;
-  } catch (const std::exception&) {
-    return false;
+    wrote = true;
+  } catch (...) {
   }
+  if (wrote) {
+    outcome = SwitchOutcome::NewConfirmed;
+    return true;
+  }
+
+  // Restore both previous values in one balanced group; a failed restore is a secondary error.
+  try {
+    ofx::ParamEditGroup restore;
+    check(restore.begin(g_common, p.set, "Generate frame repairs restore"), "undo group");
+    check(ofx::setParamString(g_common, p.manifest, prevManifest.c_str()), "manifest restore");
+    check(ofx::setParamString(g_common, p.status, prevStatus.c_str()), "Status restore");
+    check(restore.end(), "undo group end");
+  } catch (const std::exception& e) {
+    reportFailure(instance, std::string("Frame Repair could not restore the previous result: ") + e.what());
+  }
+
+  // Read back the active manifest: only observed state decides the outcome.
+  std::string active;
+  bool readBack = false;
+  try {
+    active = readText(p.manifest);
+    readBack = true;
+  } catch (const std::exception& e) {
+    reportFailure(instance, std::string("Frame Repair could not read back the manifest: ") + e.what());
+  }
+  if (readBack) {
+    if (active == prevManifest) {
+      outcome = SwitchOutcome::OldConfirmed;
+      return false;
+    }
+    if (active == text) {
+      outcome = SwitchOutcome::NewConfirmed;
+      return true;
+    }
+  }
+  reportFailure(instance,
+                "Frame Repair result state is indeterminate: the manifest switch failed and the active "
+                "manifest could not be confirmed. Check the manifest before rendering.");
+  return false;
 }
 
 // Analyse: adds the missing repeated frames to Frames. Writes nothing on cancel or failure.
@@ -321,7 +415,8 @@ OfxStatus runAnalyse(void* instance) {
 }
 
 // Generate: repairs the requested frames and publishes one snapshot. Keeps the previous snapshot on
-// any failure, cancellation, empty or wholly unresolved result.
+// any failure, cancellation, empty or wholly unresolved result; an indeterminate manifest switch is
+// reported as such instead of claiming the previous result is kept.
 OfxStatus runGenerate(void* instance) {
   const Params p = fetchParams(instance);
   const std::string framesText = readText(p.frames);
@@ -342,6 +437,7 @@ OfxStatus runGenerate(void* instance) {
   check(progress.start(g_common, instance, "Generating frame repairs"), "progress start");
   HostJob job(instance, progress);
   RepairSink sink(publish);
+  RecordingSource source(adapter, clip, publish);
 
   fr::GenerateOptions options;
   options.engine = engine;
@@ -350,7 +446,7 @@ OfxStatus runGenerate(void* instance) {
 
   fr::Summary summary;
   try {
-    summary = fr::generate(adapter, requests, options, sink, job);
+    summary = fr::generate(source, requests, options, sink, job);
   } catch (const std::exception& e) {
     progress.end();
     const auto* core = dynamic_cast<const fr::Error*>(&e);
@@ -374,7 +470,6 @@ OfxStatus runGenerate(void* instance) {
   snapshot.edits = editsFor(framesText, clip);
 
   store::InputReader reader = makeInputReader(clip);
-  std::set<std::int64_t> recorded;
   auto sourceKey = [](std::int64_t frame) {
     store::InputKey key;
     key.role = store::Role::Source;
@@ -390,9 +485,6 @@ OfxStatus runGenerate(void* instance) {
     record.required = {sourceKey(record.frame),
                        sourceKey(clip.first() + static_cast<std::int64_t>(s.donorA)),
                        sourceKey(clip.first() + static_cast<std::int64_t>(s.donorB))};
-    for (const store::InputKey& key : record.required) {
-      if (recorded.insert(key.frame).second) publish.recordInput(key, reader);
-    }
     record.files = {s.payload};
     record.recipe = encodeRecipe(s.width, s.height, s.blend, s.engine);
     snapshot.outputs.push_back(record);
@@ -414,13 +506,20 @@ OfxStatus runGenerate(void* instance) {
   callbacks.edits = [instance]() { return currentEdits(instance); };
   callbacks.maskConnected = []() { return false; };
   callbacks.cancelled = [&job]() { return job.cancelled(); };
-  callbacks.switchManifest = [instance, statusLine](const std::string& text) {
-    return switchManifest(instance, text, statusLine);
+  SwitchOutcome outcome = SwitchOutcome::OldConfirmed;
+  callbacks.switchManifest = [instance, statusLine, &outcome](const std::string& text) {
+    return switchManifest(instance, text, statusLine, outcome);
   };
   try {
     publish.publish(snapshot, callbacks);
   } catch (const std::exception& e) {
-    setStatus(p, e.what());
+    if (outcome == SwitchOutcome::Indeterminate) {
+      // The store's generic "the previous result is kept" claim was not observed; say what is known.
+      setStatus(p, "Frame Repair result state is indeterminate; the previous result is not confirmed kept. "
+                   "Check the manifest before rendering.");
+    } else {
+      setStatus(p, e.what());
+    }
   }
   return kOfxStatOK;
 }
