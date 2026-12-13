@@ -258,14 +258,16 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       sample.phase = donor;
       sample.op.a = donor;
       sample.reason = SampleReason::Strict;
-      if (!pinned[i] && phase >= previous && phase < s.end - 1 && phase != std::floor(phase)) {
+      const bool interpolate = phase >= previous && phase < s.end - 1 && phase != std::floor(phase);
+      // Advance the original timing curve even when this particular output is pinned.
+      previous = interpolate ? phase : result.recipes[i].donorIndex[0];
+      if (!pinned[i] && interpolate) {
         const auto lo = static_cast<std::uint32_t>(phase);
         sample.phase = phase;
         sample.op = {SampleOpKind::Between, lo, lo + 1, phase - lo};
         sample.reason = SampleReason::Refined;
         out.recipes[i].held = false;
       }
-      previous = sample.phase;
     }
   }
   cp.tick();

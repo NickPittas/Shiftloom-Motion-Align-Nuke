@@ -34,27 +34,10 @@ bundles=(ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle)
 for bundle in "${bundles[@]}"; do
   [[ -x "$bundle/Contents/Linux-x86-64/${bundle%.bundle}" ]] || exit 1
 done
-if [[ $panel != remove ]]; then
-  sudo -- /bin/bash -eu -c '
-    dest=/usr/OFX/Nuke
-    mkdir -p "$dest"
-    stage=$(mktemp -d "$dest/.shiftloom-XXXXXXXX")
-    trap "rm -rf -- \"\$stage\"" EXIT
-    for bundle in ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle; do
-      cp -R --no-preserve=ownership -- "$bundle" "$stage/"
-      chmod -R a+rX,go-w "$stage/$bundle"
-    done
-    for bundle in ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle; do
-      rm -rf -- "$dest/$bundle"
-      mv -T -- "$stage/$bundle" "$dest/$bundle"
-    done
-  '
-  echo "Installed both Shiftloom OFX nodes."
-fi
-if [[ $panel != no ]]; then
-python3 - "$panel" <<'PY'
+panel_files() {
+python3 - "$1" <<'PY'
 from pathlib import Path
-import shutil, sys
+import os, shutil, sys
 home = Path.home()/".nuke"
 menu = home/"menu.py"
 dest = home/"Shiftloom"
@@ -63,14 +46,21 @@ if menu.is_symlink() or dest.is_symlink():
     sys.exit("Panel install stopped at a symbolic link. Your scripts were left alone.")
 src = menu.read_bytes() if menu.exists() else b""
 owned = dest/".shiftloom-panel"
-if dest.exists() and not owned.is_file():
+if owned.is_symlink() or (dest.exists() and not owned.is_file()):
     sys.exit("Existing ~/.nuke/Shiftloom folder is not owned by this installer.")
 files = ("__init__.py","panel.py","preview.py","widgets.py","results.py","delivery.py")
-if sys.argv[1]=="yes":
+if sys.argv[1] in ("check","yes"):
+    for path in (home,dest,menu):
+        if path.exists() and not os.access(path, os.W_OK):
+            sys.exit(f"Panel location is not writable: {path}")
+    for name in files:
+        target = dest/name
+        if target.is_symlink() or (target.exists() and (not target.is_file() or target.stat().st_nlink!=1 or not os.access(target,os.W_OK))):
+            sys.exit(f"Refusing to overwrite {target}")
+    if sys.argv[1]=="check": sys.exit(0)
     dest.mkdir(parents=True,exist_ok=True)
     owned.touch()
     for name in files:
-        if (dest/name).is_symlink(): sys.exit("Refusing to overwrite a link")
         shutil.copyfile(Path("Shiftloom")/name,dest/name)
     if line not in src.splitlines():
         with menu.open("ab") as f:
@@ -85,5 +75,26 @@ else:
         if not any(dest.iterdir()): dest.rmdir()
     print("Removed the Shiftloom panel. OFX nodes and saved results are unchanged.")
 PY
+}
+if [[ $panel == yes ]]; then panel_files check; fi
+if [[ $panel != remove ]]; then
+  grep -E '  Shiftloom(MotionAlign|FrameRepair)\.ofx\.bundle/' SHA256SUMS > bundles.sha256
+  sudo -- /bin/bash -eu -c '
+    dest=/usr/OFX/Nuke
+    mkdir -p "$dest"
+    stage=$(mktemp -d "$dest/.shiftloom-XXXXXXXX")
+    trap "rm -rf -- \"\$stage\"" EXIT
+    for bundle in ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle; do
+      cp -R --no-preserve=ownership -- "$bundle" "$stage/"
+      chmod -R a+rX,go-w "$stage/$bundle"
+    done
+    for bundle in ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle; do
+      rm -rf -- "$dest/$bundle"
+      mv -T -- "$stage/$bundle" "$dest/$bundle"
+    done
+  '
+  (cd /usr/OFX/Nuke && sha256sum --check --quiet "$work/bundles.sha256")
+  echo "Installed and verified both Shiftloom OFX nodes."
 fi
+if [[ $panel != no ]]; then panel_files "$panel"; fi
 exit 0

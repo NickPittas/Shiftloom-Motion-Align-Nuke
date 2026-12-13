@@ -33,7 +33,8 @@ QWidget#loom {background:#1d2329;color:#dde6ec}
 
 
 def row(parent, *items):
-    layout = W.QHBoxLayout()
+    layout = W.QBoxLayout(W.QBoxLayout.LeftToRight)
+    layout.setObjectName("responsive")
     layout.setSpacing(5)
     parent.addLayout(layout)
     for item in items:
@@ -61,7 +62,7 @@ def number(low, high, value, name):
     s.setButtonSymbols(W.QAbstractSpinBox.NoButtons)
     s.setAlignment(Qt.AlignCenter)
     s.setKeyboardTracking(False)
-    s.setMinimumWidth(49)
+    s.setFixedWidth(66)
     return s
 
 

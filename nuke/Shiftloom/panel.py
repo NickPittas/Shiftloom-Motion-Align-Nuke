@@ -88,6 +88,9 @@ class Panel(W.QScrollArea):
         self.title = W.QLabel("Motion Align" if self.ma else "Frame Repair")
         self.title.setObjectName("heading")
         self.name = W.QLabel()
+        self.name.setWordWrap(True)
+        self.name.setMinimumWidth(0)
+        self.name.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
         self.pin = W.QCheckBox("Pin node")
         row(layout, self.title, None, self.pin)
         self.analyse = button(
@@ -123,6 +126,7 @@ class Panel(W.QScrollArea):
                 field.editingFinished.connect(self.set_bounds)
             row(layout, "Start", self.bounds[0], "End", self.bounds[1], None)
             self.extents = W.QLabel()
+            self.extents.setWordWrap(True)
             layout.addWidget(self.extents)
         self.check(layout)
         view = card(layout)
@@ -159,6 +163,9 @@ class Panel(W.QScrollArea):
         self.fold = button("Mapping" if self.ma else "Repairs", self.expand, "fold")
         self.fold.setCheckable(True)
         layout.addWidget(self.fold)
+        self.counts = W.QLabel()
+        self.counts.setWordWrap(True)
+        layout.addWidget(self.counts)
         self.tabs = W.QTabWidget()
         self.tables = []
         for label in (
@@ -198,6 +205,25 @@ class Panel(W.QScrollArea):
         self.destination.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
         layout.addWidget(self.destination)
         self.sync()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "body"):
+            self.reflow()
+
+    def reflow(self):
+        # Let Qt stack only the rows that do not fit the active Nuke dock.
+        available = self.viewport().width() - 42
+        for layout in self.body.findChildren(W.QBoxLayout, "responsive"):
+            controls = [layout.itemAt(i).widget() for i in range(layout.count())]
+            width = sum(
+                w.sizeHint().width() + 5 for w in controls if w and not w.isHidden()
+            )
+            layout.setDirection(
+                W.QBoxLayout.TopToBottom
+                if width > available
+                else W.QBoxLayout.LeftToRight
+            )
 
     def check(self, layout):
         def toggle(key, label):
@@ -427,6 +453,7 @@ class Panel(W.QScrollArea):
         )
         self.signature = signature
         self.update_frame()
+        self.reflow()
 
     def open_folder(self):
         if not self.active.is_dir() or not G.QDesktopServices.openUrl(
@@ -461,7 +488,10 @@ class Panel(W.QScrollArea):
         self.tabs.setVisible(self.fold.isChecked())
         if not self.ma:
             self.clear.setVisible(self.fold.isChecked())
-        self.fold.setText(("▾ " if self.fold.isChecked() else "▸ ") + self.summary)
+        self.fold.setText(
+            ("▾ " if self.fold.isChecked() else "▸ ") + self.summary.split("   ")[0]
+        )
+        self.counts.setText(self.summary.split("   ", 1)[-1])
 
     def fold_preview(self):
         self.output.setVisible(self.disclose.isChecked())
@@ -519,7 +549,13 @@ class Panel(W.QScrollArea):
             self.info.setText(
                 ("Repaired" if f in self.requested else "Removal pending")
                 if f in self.saved
-                else ("Queued" if f in self.requested else "Original")
+                else (
+                    "Unresolved"
+                    if f in self.requested and f in self.snap.rows
+                    else "Queued"
+                    if f in self.requested
+                    else "Original"
+                )
             )
             states = [True, f in self.saved, f in self.saved]
             jumps = self.requested
@@ -566,7 +602,13 @@ class Panel(W.QScrollArea):
             key = (role, frame, hashes, self.text if role == 2 else "")
             if not hashes or key not in self.cache:
                 pix = capture(node, self.kind, role, frame)
-                if self.node != node or node["manifest"].value() != self.text:
+                current = node if role == 2 else self.owner.input(role)
+                if (
+                    self.node != node
+                    or node["manifest"].value() != self.text
+                    or current != link
+                    or (hashes and tuple(map(str, link.opHashes())) != hashes)
+                ):
                     raise ValueError("Preview changed")
                 if not hashes:
                     return pix
@@ -678,22 +720,17 @@ class Panel(W.QScrollArea):
     def match_state(self, *args):
         if not hasattr(self, "manual"):
             return
-        locked = []
         for label, (field, lock, slider, prev, nxt) in zip(
             ("Target", "Source"), self.rails
         ):
             free = not lock.isChecked()
-            if not free:
-                locked.append(label)
             lock.setText("Lock" if free else "Locked")
             field.setEnabled(free)
             slider.setEnabled(free)
             prev.setEnabled(free and field.value() > field.minimum())
             nxt.setEnabled(free and field.value() < field.maximum())
         self.open_match.setText(
-            ("▾" if self.open_match.isChecked() else "▸")
-            + " Match frames    "
-            + (" + ".join(locked) + " held" if locked else "Scrub independently")
+            ("▾" if self.open_match.isChecked() else "▸") + " Match frames"
         )
         t, s = (x[0].value() for x in self.rails)
         self.add.setText(
@@ -884,11 +921,18 @@ class Panel(W.QScrollArea):
 
     def repair_data(self):
         active, wanted = self.saved, self.requested
-        removed, queued = active - wanted, wanted - active
+        unresolved = (wanted & self.snap.rows.keys()) - active
+        removed, queued = active - wanted, wanted - active - unresolved
         self.clear.setEnabled(bool(wanted))
         lo, hi = self.ranges[0]
         outside = {v for v in wanted if not lo <= v <= hi}
         source = self.node.input(0)
+        # Solver rows refer to Target time. Only compare them with the scan
+        # when delivery uses that same timebase.
+        if source and source.knob("shiftloomRange"):
+            source = (
+                solver(source) if source["shiftloomRange"].value() == "Target" else None
+            )
         if source and KINDS.get(source.Class()) == "MotionAlign":
             rows = Snapshot(source["manifest"].value(), True).rows
             outside.update(
@@ -907,6 +951,8 @@ class Panel(W.QScrollArea):
             if f in active
             else BLUE
             if f in queued
+            else "#a5a9bd"
+            if f in unresolved and f not in outside
             else GOLD
             for f in active | wanted | outside
         }
@@ -917,6 +963,8 @@ class Panel(W.QScrollArea):
             f'<font color="{SEA}">■ Saved</font>　<font color="{BLUE}">■ Queued</font>　<font color="{ROSE}">■ To remove</font>　<font color="{GOLD}">■ Outside scan</font>'
         )
         self.summary = f"Repairs   {len(active)} saved · {len(queued)} queued · {len(groups(wanted))} ranges"
+        if unresolved:
+            self.summary += f" · {len(unresolved)} unresolved"
         if removed:
             self.summary += f" · {len(removed)} to remove"
         if outside:
