@@ -356,17 +356,11 @@ RifeProfile parseProfile(const std::string& bytes, Backend backend) {
   // conversion is the app's own — nearest nanosecond, ties-to-even — so e.g.
   // 0.00000000075 s is one nanosecond, not zero; the baseline is now and the
   // only ceiling is representability from there, no arbitrary fraction.
-  const Clock::duration room = Clock::time_point::max() - Clock::now();
   auto deadline = [&](const char* key) {
     const double s = r.at(key).asNumber();
-    std::uint64_t total = 0;
-    // The same checked conversion every use applies; the total is bounded
-    // before any narrowing, so 9223372036.9 s is refused, not wrapped.
-    if (!nanosFromSecs(s, total) || total == 0)
-      throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
-    const Clock::duration d =
-        std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(total)));
-    if (d.count() <= 0 || d > room) throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
+    // The same checked phase deadline every use applies, from one fresh clock reading.
+    Clock::time_point checked{};
+    if (!phaseDeadline(s, checked)) throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
     return s;
   };
   p.openDeadlineSecs = deadline("open_deadline_secs");
