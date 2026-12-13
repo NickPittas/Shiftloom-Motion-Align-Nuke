@@ -908,16 +908,70 @@ std::string manifestText(const ofx::OfxCommon& c, void* instance) {
   return text;
 }
 
-bool switchManifest(const ofx::OfxCommon& c, void* instance, const std::string& text) {
+// The definite outcome of a manifest switch. The store reports every false or throwing switch as
+// "the previous result is kept"; only PreviousKept makes that claim true, so the caller needs the
+// distinction to suppress the misleading claim when the active manifest is unknown.
+enum class SwitchState { NotAttempted, PreviousKept, Applied, Indeterminate };
+
+struct SwitchResult {
+  SwitchState state = SwitchState::NotAttempted;
+  std::string hostError;      // the write or the undo group reported a failure
+  std::string rollbackError;  // restoring the previous value failed
+};
+
+// Transactional switch: snapshot the previous value, write inside one balanced undo group, and on any
+// host failure attempt restoration and read the parameter back so the outcome is definite: previous
+// confirmed -> false; the new value still active despite the host error -> true, with the host and
+// rollback errors reported separately; neither confirmed -> Indeterminate.
+bool switchManifest(const ofx::OfxCommon& c, void* instance, const std::string& text, SwitchResult& result) {
+  result = SwitchResult{};
   OfxParamSetHandle set = nullptr;
-  if (ofx::effectParamSet(c, instance, &set) != kOfxStatOK || set == nullptr) return false;
+  if (ofx::effectParamSet(c, instance, &set) != kOfxStatOK || set == nullptr) {
+    result.state = SwitchState::PreviousKept;  // the parameter was never addressed; nothing was written
+    return false;
+  }
   OfxParamHandle p = nullptr;
-  if (ofx::getParamHandle(c, set, "manifest", &p) != kOfxStatOK || p == nullptr) return false;
+  if (ofx::getParamHandle(c, set, "manifest", &p) != kOfxStatOK || p == nullptr) {
+    result.state = SwitchState::PreviousKept;
+    return false;
+  }
+  std::string previous;
+  const OfxStatus snapshotted = ofx::getParamString(c, p, previous);
   ofx::ParamEditGroup group;
-  if (group.begin(c, set, "Motion Align analysis") != kOfxStatOK) return false;
-  const bool wrote = ofx::setParamString(c, p, text.c_str()) == kOfxStatOK;
-  const OfxStatus ended = group.end();
-  return wrote && ended == kOfxStatOK;
+  if (group.begin(c, set, "Motion Align analysis") != kOfxStatOK) {
+    result.state = SwitchState::PreviousKept;  // the group never opened; nothing was written
+    return false;
+  }
+  const OfxStatus wrote = ofx::setParamString(c, p, text.c_str());
+  const OfxStatus ended = group.end();  // balanced exactly once; the destructor is a no-op afterwards
+  if (wrote == kOfxStatOK && ended == kOfxStatOK) {
+    result.state = SwitchState::Applied;
+    return true;
+  }
+  result.hostError = wrote != kOfxStatOK ? "manifest write failed (" + std::to_string(wrote) + ")"
+                                         : "manifest undo group failed (" + std::to_string(ended) + ")";
+  if (snapshotted == kOfxStatOK) {
+    const OfxStatus restored = ofx::setParamString(c, p, previous.c_str());
+    if (restored != kOfxStatOK)
+      result.rollbackError = "restoring the previous manifest failed (" + std::to_string(restored) + ")";
+  } else {
+    result.rollbackError = "the previous manifest value could not be snapshotted";
+  }
+  std::string current;
+  if (ofx::getParamString(c, p, current) != kOfxStatOK) {
+    result.state = SwitchState::Indeterminate;  // the readback reported no definite state
+    return false;
+  }
+  if (current == text) {
+    result.state = SwitchState::Applied;  // the new value is active despite the host error
+    return true;
+  }
+  if (snapshotted == kOfxStatOK && current == previous) {
+    result.state = SwitchState::PreviousKept;  // the previous value is confirmed active
+    return false;
+  }
+  result.state = SwitchState::Indeterminate;
+  return false;
 }
 
 // Status is a pure function of the saved manifest and the current controls (S-2a). Never writes the manifest.
@@ -948,6 +1002,36 @@ void refreshStatus(const ofx::OfxCommon& c, void* instance) {
     setStatus(c, instance, "Result ready.");
   } catch (const std::exception& e) {
     setStatus(c, instance, std::string("Settings invalid: ") + e.what());
+  }
+}
+
+// Status for an exit that kept the saved manifest (failed or cancelled Analyse). Reuses the pending
+// comparison refreshStatus applies — the saved manifest against the current controls and mask — and
+// composes it with the outcome, so the status never claims a state the retained manifest does not
+// support and never drops a saved-result error. Never throws.
+std::string retainedStatus(const ofx::OfxCommon& c, void* instance, const std::string& outcome) {
+  std::string text;
+  try {
+    text = manifestText(c, instance);
+  } catch (const std::exception&) {
+    return outcome + " The saved manifest could not be read.";
+  }
+  if (text.empty()) return outcome + " " + kNoResult;
+  store::Manifest m;
+  try {
+    m = store::parseManifest(text);
+  } catch (const std::exception&) {
+    return outcome + " Saved result is damaged or made by newer plug-in. Press Analyse.";
+  }
+  try {
+    const SnapshotInputs in = snapshotInputs(readControls(c, instance));
+    const store::Pending pending = store::pendingChanges(m, in.settings, in.edits);
+    if (pending.edits || pending.settings) return outcome + " Settings changed since Analyse. Press Analyse.";
+    if (clipConnected(c, instance, kMaskClip) != m.snapshot.maskConnected)
+      return outcome + " Match mask changed since Analyse. Press Analyse.";
+    return outcome + " The previous result is still ready.";
+  } catch (const std::exception& e) {
+    return outcome + " Settings invalid: " + e.what();
   }
 }
 
@@ -983,6 +1067,7 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
   std::atomic<bool> cancelled{false};
   std::atomic<float> fraction{0.0f};
   ofx::ProgressScope progress;
+  SwitchResult switchResult;  // filled by the switchManifest callback; read after/around publish
   Host h;
   h.common = &c;
   h.instance = instance;
@@ -1048,13 +1133,17 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     perf::Failure failure;
     const perf::Status st = perf::analyse(request, hooks, analysis, failure);
     if (st == perf::Status::Cancelled || cancelled.load()) {
-      setStatus(c, instance, "Analyse cancelled. The previous result is kept.");
+      setStatus(c, instance, retainedStatus(c, instance, "Analyse cancelled."));
       return;
     }
     if (st != perf::Status::Ok) {
-      setStatus(c, instance, "Analyse failed: " + failure.message + " The previous result is kept.");
+      setStatus(c, instance, retainedStatus(c, instance, "Analyse failed: " + failure.message));
       return;
     }
+
+    // The engine ran synchronously; poll the host now so an abort or progress refusal cancels before
+    // serialization and any publication work start.
+    pollHost(h);
 
     const std::string text = perf::serializeAnalysis(analysis);
     job.addPayload(kAnalysisFile, text.data(), text.size());
@@ -1070,23 +1159,51 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     callbacks.settings = [&c, instance]() { return snapshotInputs(readControls(c, instance)).settings; };
     callbacks.edits = [&c, instance]() { return snapshotInputs(readControls(c, instance)).edits; };
     callbacks.maskConnected = [&c, instance]() { return clipConnected(c, instance, kMaskClip); };
-    callbacks.cancelled = [&cancelled]() { return cancelled.load(); };
-    callbacks.switchManifest = [&c, instance](const std::string& manifest) { return switchManifest(c, instance, manifest); };
+    // Every store cancellation check polls the host (including the final checks before the durable
+    // rename and before the manifest switch): a host abort or progress ReplyNo is a cancellation,
+    // cached before it is reported; a non-cancellation progress failure propagates by name instead.
+    callbacks.cancelled = [&h, &cancelled]() {
+      try {
+        pollHost(h);
+      } catch (const std::exception&) {
+        if (cancelled.load()) return true;
+        throw;
+      }
+      return false;
+    };
+    callbacks.switchManifest = [&c, instance, &switchResult](const std::string& manifest) {
+      return switchManifest(c, instance, manifest, switchResult);
+    };
     job.publish(snapshot, callbacks);
-    setStatus(c, instance, "Result ready.");
+    if (switchResult.hostError.empty() && switchResult.rollbackError.empty()) {
+      setStatus(c, instance, "Result ready.");
+    } else {
+      std::string warning = switchResult.hostError;
+      if (!switchResult.rollbackError.empty()) {
+        if (!warning.empty()) warning += "; ";
+        warning += switchResult.rollbackError;
+      }
+      setStatus(c, instance, "Result ready. Manifest switch warning: " + warning + ".");
+    }
   } catch (const store::StoreError& e) {
     if (e.code() == store::Code::Cancelled) {
-      setStatus(c, instance, "Analyse cancelled. The previous result is kept.");
+      setStatus(c, instance, retainedStatus(c, instance, "Analyse cancelled."));
     } else if (e.code() == store::Code::InputsChanged) {
-      setStatus(c, instance, "Inputs or settings changed during Analyse; press again. The previous result is kept.");
+      setStatus(c, instance, retainedStatus(c, instance, "Inputs or settings changed during Analyse; press again."));
+    } else if (e.code() == store::Code::ManifestSwitchFailed && switchResult.state == SwitchState::Indeterminate) {
+      // The store's "previous result is kept" claim is not established: neither the write nor the
+      // readback reported a definite state. Report the indeterminate result instead of the claim.
+      setStatus(c, instance,
+                "Analyse failed: the manifest switch result is unknown; neither the previous nor the new "
+                "result is confirmed. Check the saved manifest before relying on a result.");
     } else {
-      setStatus(c, instance, std::string("Analyse failed: ") + e.what() + " The previous result is kept.");
+      setStatus(c, instance, retainedStatus(c, instance, std::string("Analyse failed: ") + e.what()));
     }
   } catch (const std::exception& e) {
     if (cancelled.load()) {
-      setStatus(c, instance, "Analyse cancelled. The previous result is kept.");
+      setStatus(c, instance, retainedStatus(c, instance, "Analyse cancelled."));
     } else {
-      setStatus(c, instance, std::string("Analyse failed: ") + e.what() + " The previous result is kept.");
+      setStatus(c, instance, retainedStatus(c, instance, std::string("Analyse failed: ") + e.what()));
     }
   }
 }
