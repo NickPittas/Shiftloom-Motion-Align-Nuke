@@ -12,6 +12,10 @@ namespace {
 constexpr std::uint32_t kMaxSide = 16384;
 constexpr std::uint64_t kMaxMessage = 134217792;
 constexpr std::uint32_t kColorPolicy = 2;
+// The app's sampling.rs:216-241 allowance terms: the largest recipe the writer accepts (MAX_JSON) and the free
+// destination reserve beyond the pictures (DISK_RESERVE).
+constexpr std::uint64_t kMaxRecipe = 16ull << 20;
+constexpr std::uint64_t kDiskReserve = 64ull << 20;
 
 struct Donor {
   DonorProof proof;
@@ -81,8 +85,8 @@ bool samePicture(const DonorProof& proof, const Picture& p) {
 }
 
 SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>& resolved, RifeBackend backend,
-                         const RifeFactory& factory, FrameReader& reader, SlotStore& store, const CancelFn& cancelled,
-                         const std::function<void(float)>& progress) {
+                         const RifeFactory& factory, FrameReader& reader, InputIdentity& identity, SlotStore& store,
+                         const CancelFn& cancelled, const std::function<void(float)>& progress) {
   checkCancel(cancelled);
   if (resolved.size() != inputs.targetCount) refuse("the sample rows do not match the Target rows");
   const DonorTable& table = inputs.coverage;
@@ -138,6 +142,10 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
       checkCancel(cancelled);
       Donor d;
       d.picture = readFrame(reader, Role::Source, table.frames[index]);
+      // The analysis staged this frame's identity; only pixels that still match it may be synthesized. A change
+      // caught here refuses even if it were changed back before publication.
+      if (!identity.verify(Role::Source, table.frames[index], d.picture))
+        refuse(at + "the Source frame changed since the analysis staged it");
       d.proof.index = index;
       d.proof.graph = table.frames[index];
       d.proof.native = table.native[index];
@@ -167,6 +175,16 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
     std::string error;
     if (!session) {
       checkCancel(cancelled);
+      // Bounded destination preflight, mirroring the app's sampling.rs: the deduplicated requests' picture bytes,
+      // the largest recipe allowance and a 64 MiB reserve, in checked arithmetic, before the worker opens. Empty
+      // requests never reach here; they bypass RIFE above.
+      const std::uint64_t total = requests.size();
+      const std::uint64_t perPicture = static_cast<std::uint64_t>(width) * height * 16;
+      if (perPicture > ~std::uint64_t(0) / total || perPicture * total > ~std::uint64_t(0) - kMaxRecipe - kDiskReserve)
+        refuse("the synthesized pictures are too large");
+      const std::uint64_t needed = perPicture * total + kMaxRecipe + kDiskReserve;
+      if (!store.reserve(needed, error))
+        refuse("the sample destination is " + error + " for " + std::to_string(total) + " synthesized pictures");
       session = factory(backend, cancelled, error);
       checkCancel(cancelled);
       if (!session) refuse(error.empty() ? std::string("no qualified RIFE profile was given") : error);

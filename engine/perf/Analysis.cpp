@@ -1,5 +1,6 @@
 #include "engine/perf/Analysis.h"
 
+#include <cmath>
 #include <cstring>
 #include <type_traits>
 
@@ -129,6 +130,14 @@ void io(Archive& a, Analysis& v) {
       v.originX, v.originY, v.donorFrames, v.donorNative, v.recipes, v.shots, v.decisions, v.sampled, v.samples);
 }
 
+// The shipped digest function writes lowercase hex; a ready identity carries only these.
+bool isHex64(const std::string& s) {
+  if (s.size() != 64) return false;
+  for (const char c : s)
+    if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return false;
+  return true;
+}
+
 void validate(const Analysis& a) {
   const std::size_t n = a.recipes.size(), m = a.donorFrames.size();
   if (n == 0 || m == 0) refuse("empty analysis");
@@ -162,19 +171,66 @@ void validate(const Analysis& a) {
     if (d.donor >= m || d.shot >= a.shots.size() || r.donorIndex[0] != d.donor) refuse("decision out of range");
     if (d.hold && (!a.settings.performance.holdAfter || d.graph <= *a.settings.performance.holdAfter)) refuse("bad hold row");
   }
+  // The hold decisions are exactly the rows after the active end, and the active end is the hold_after frame.
+  std::size_t activeEnd = n;
+  for (std::size_t i = 0; i < n; ++i)
+    if (a.decisions[i].hold) { activeEnd = i; break; }
+  if (a.settings.performance.holdAfter) {
+    const std::int64_t r = *a.settings.performance.holdAfter - a.targetStart;
+    if (r < 0 || static_cast<std::size_t>(r) + 1 != activeEnd) refuse("the hold rows do not start after the active end");
+  } else if (activeEnd != n) refuse("hold rows exist without a hold_after frame");
+  if (a.settings.performance.sampling > Sampling::RifeCuda) refuse("the sampling method is unknown");
   const bool fractional = a.settings.performance.sampling != Sampling::Whole;
   if (a.sampled != fractional) refuse("the sample map does not match the settings");
   if (!a.sampled) return;
   if (a.samples.rows.size() != n || a.samples.veto.size() != m) refuse("the sample map is incomplete");
-  for (const SampledRow& s : a.samples.rows) {
+  if (a.samples.backend != RifeBackend::Cpu && a.samples.backend != RifeBackend::Cuda)
+    refuse("the sample map names an unknown backend");
+  for (std::size_t i = 0; i < n; ++i) {
+    const SampledRow& s = a.samples.rows[i];
     const std::size_t limit = s.op == SampleOpKind::Direct ? m : s.op == SampleOpKind::Between ? a.samples.slots.size() : n;
     if (s.op > SampleOpKind::Hold || s.index >= limit) refuse("sample row out of range");
+    if (s.reason > SampleReason::Held || s.protect > Protect::NotNeighbour) refuse("a sample row carries an unknown enum");
+    if ((s.op == SampleOpKind::Hold) != a.decisions[i].hold) refuse("a hold row does not match its decision");
+    // A hold aliases the actual active end and copies its phase exactly.
+    if (s.op == SampleOpKind::Hold && (s.index + 1 != activeEnd || s.phaseBits != a.samples.rows[activeEnd - 1].phaseBits))
+      refuse("the hold rows do not alias the active end");
   }
-  for (const Slot& s : a.samples.slots)
+  for (const Slot& s : a.samples.slots) {
     if (s.lo >= m || s.hi >= m || s.width == 0 || s.height == 0 ||
         s.bytes != static_cast<std::uint64_t>(s.width) * s.height * 16 || s.proof[0].index != s.lo || s.proof[1].index != s.hi)
       refuse("bad sample slot");
-  if (!a.samples.slots.empty() && !a.samples.ready) refuse("the sample map names no worker");
+    if (s.hi != s.lo + 1 || a.donorNative[s.hi] - a.donorNative[s.lo] != 1) refuse("the slot names non-adjacent donors");
+    if (s.proof[0].graph != a.donorFrames[s.lo] || s.proof[1].graph != a.donorFrames[s.hi] ||
+        s.proof[0].native != a.donorNative[s.lo] || s.proof[1].native != a.donorNative[s.hi])
+      refuse("the slot proofs do not match the donor table");
+    bool oneShot = false;
+    for (const Shot& span : a.shots)
+      if (s.lo >= span.sourceBegin && s.hi < span.sourceEnd) oneShot = true;
+    if (!oneShot) refuse("the slot names donors across a cut");
+    double fraction = 0.0;
+    std::memcpy(&fraction, &s.fractionBits, sizeof fraction);
+    if (!std::isfinite(fraction) || fraction <= 0.0 || fraction >= 1.0) refuse("the slot has no interior fraction");
+    if (s.alpha > Alpha::Straight) refuse("the slot names an unknown alpha");
+  }
+  std::int64_t previous = -1;
+  for (const DonorProof& d : a.samples.donors) {
+    if (d.index >= m || d.graph != a.donorFrames[d.index] || d.native != a.donorNative[d.index] ||
+        static_cast<std::int64_t>(d.index) <= previous)
+      refuse("the donor proofs do not match the donor table");
+    previous = d.index;
+  }
+  // Slots exist only with a complete, verified worker identity behind them.
+  if (!a.samples.slots.empty()) {
+    if (!a.samples.ready) refuse("the sample map names no worker");
+    const RifeIdentity& r = *a.samples.ready;
+    if (r.protocol != kRifeProtocol || r.adapter != kRifeAdapter)
+      refuse("the sample map names an unverified worker protocol");
+    if (r.backend != (a.settings.performance.sampling == Sampling::RifeCuda ? "cuda" : "cpu") ||
+        !isHex64(r.sourceTreeSha256) || !isHex64(r.flownetSha256) || !isHex64(r.runtimeLockSha256) ||
+        !isHex64(r.manifestSha256) || !isHex64(r.workerSha256))
+      refuse("the sample map carries an incomplete worker identity");
+  }
 }
 
 }  // namespace

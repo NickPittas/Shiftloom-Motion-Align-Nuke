@@ -13,7 +13,7 @@ namespace shiftloom::ma::perf {
 
 struct Settings {
   bool followPerformance = false;
-  bool detectCuts = true;
+  bool detectCuts = false;  // off by default, as the app's stored Detect cuts value
   bool wholeFrames = false;  // ignored by Follow Performance
   bool matchMask = false;    // the optional Match mask was connected
   PerformanceOptions performance;

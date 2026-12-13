@@ -171,7 +171,7 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   if (fractional) {
     const std::vector<ResolvedSample> resolved = resolveSamples(inputs, decisions, options, hooks.cancelled);
     out.samples = stageSamples(inputs, resolved, options.sampling == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu,
-                               hooks.rife, *hooks.reader, *hooks.slots, hooks.cancelled,
+                               hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots, hooks.cancelled,
                                [&](float f) { progress(Stage::Solving, solve + (0.99f - solve) * f); });
     out.sampled = true;
   }

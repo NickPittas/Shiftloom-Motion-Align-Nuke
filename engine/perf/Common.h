@@ -85,6 +85,9 @@ class InputIdentity {
 class SlotStore {
  public:
   virtual ~SlotStore() = default;
+  // Bounded destination capacity preflight: whether the destination can still hold `bytes`. false with a named
+  // `error`: "unavailable" when the bound cannot be inspected, "insufficient" when the bytes would exceed it.
+  virtual bool reserve(std::uint64_t bytes, std::string& error) = 0;
   virtual bool put(std::uint32_t slot, const std::uint8_t* bytes, std::size_t size, std::string& error) = 0;
   virtual bool get(std::uint32_t slot, std::vector<std::uint8_t>& bytes, std::string& error) = 0;
 };

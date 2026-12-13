@@ -14,6 +14,12 @@ namespace shiftloom::ma::perf {
 
 enum class RifeBackend : std::uint8_t { Cpu = 1, Cuda = 2 };
 
+// The strict worker protocol and adapter. The shared client verifies them against its own pinned constants at open
+// (framerepair/Rife.cpp kProtocol/kAdapter) and does not expose them, so a successful strict open proves them and
+// the binding persists these verified values in the ready identity.
+inline constexpr const char* kRifeProtocol = "shiftloom-rife-1";
+inline constexpr const char* kRifeAdapter = "shiftloom-rife-worker-1";
+
 // The strict worker's resolved ready identity. Opaque to engine/perf beyond storage and slot keying.
 struct RifeIdentity {
   std::string protocol, adapter, backend, device, deviceName, python, torch;
@@ -73,8 +79,10 @@ struct SamplesData {
 std::string pixelDigest(const Picture& picture);
 bool samePicture(const DonorProof& proof, const Picture& picture);
 
+// `identity` is the InputIdentity the analysis staged: every donor re-read here must still match what it recorded
+// before its pixels are synthesized.
 SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>& resolved, RifeBackend backend,
-                         const RifeFactory& factory, FrameReader& reader, SlotStore& store, const CancelFn& cancelled,
-                         const std::function<void(float)>& progress);
+                         const RifeFactory& factory, FrameReader& reader, InputIdentity& identity, SlotStore& store,
+                         const CancelFn& cancelled, const std::function<void(float)>& progress);
 
 }  // namespace shiftloom::ma::perf

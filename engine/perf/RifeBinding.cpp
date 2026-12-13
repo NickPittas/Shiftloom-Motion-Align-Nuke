@@ -19,11 +19,14 @@ class SharedSampler : public RifeSampler {
   SharedSampler(std::unique_ptr<fr::RifeSession> session, RifeBackend backend, CancelFn cancelled)
       : session_(std::move(session)), backend_(backend), cancelled_(std::move(cancelled)) {}
 
-  // The client checks protocol, adapter and device against its own constants and does not expose them; the pinned
+  // The client checks protocol, adapter and device against its own pinned constants at open and does not expose
+  // them; a successful strict open therefore proves them, so the binding persists the verified values. The pinned
   // worker and manifest digests identify that build.
   RifeIdentity identity() override {
     const fr::RifeIdentity& id = session_->identity();
     RifeIdentity out;
+    out.protocol = kRifeProtocol;
+    out.adapter = kRifeAdapter;
     out.backend = out.device = backend_ == RifeBackend::Cuda ? "cuda" : "cpu";
     out.deviceName = id.deviceName;
     out.python = id.python;
