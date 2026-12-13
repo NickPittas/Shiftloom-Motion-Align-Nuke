@@ -36,6 +36,7 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -390,9 +391,36 @@ std::string dataDirectory() {
   const char* local = std::getenv("LOCALAPPDATA");
   return std::string(local ? local : "") + "\\Shiftloom";
 }
+// Worker tools resolve beside the installed ShiftloomMotionAlign2AE.aex: packaging stages tools/ next to it
+// (rife_worker.py, motion_align_face.py, motion-align-face-lock.txt; cmake/AfterEffectsMotionAlign2.cmake).
+// No environment, cwd, host-executable or build-tree fallback. When the module cannot be located, the result is
+// empty and the dependent routes fail with their own named missing-worker errors (Face.cpp, framerepair/Rife.cpp).
+// UTF-8 text of a wide string, so a Unicode path reaches the workers unchanged. Empty on conversion failure.
+std::string utf8FromWide(const std::wstring& wide) {
+  if (wide.empty()) return std::string();
+  const int n = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+  if (n <= 0) return std::string();
+  std::string out(static_cast<std::size_t>(n), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), n, nullptr, nullptr) <= 0)
+    return std::string();
+  return out;
+}
+
+// Address probe: any address inside this module resolves the installed .aex (FrameRepairPlugin.cpp precedent).
+void* moduleProbe() { return nullptr; }
+
 std::string toolsDirectory() {
-  const char* env = std::getenv("SHIFTLOOM_TOOLS_DIR");
-  return (env && *env) ? std::string(env) : std::string();
+  HMODULE handle = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&moduleProbe), &handle) == 0)
+    return std::string();
+  constexpr DWORD kCapacity = 32768;
+  std::wstring buffer(kCapacity, L'\0');
+  const DWORD length = GetModuleFileNameW(handle, buffer.data(), kCapacity);
+  // A length of 0 or at capacity means the module path was not located or was truncated: treat the tools as absent.
+  if (length == 0 || length >= kCapacity) return std::string();
+  const std::filesystem::path tools = std::filesystem::path(std::wstring(buffer.data(), length)).parent_path() / "tools";
+  return utf8FromWide(tools.wstring());
 }
 std::string tempDirectory() {
   const char* env = std::getenv("TEMP");
