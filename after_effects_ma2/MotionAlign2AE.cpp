@@ -1,0 +1,1958 @@
+// Shiftloom Motion Align 2 - After Effects SmartFX adapter (plan R3.1 T17). See MotionAlign2AE.h.
+//
+// Structure of this file
+//   A. host-neutral helpers: exact rationals, SDK suite RAII, handle helpers, pixel conversion
+//   B. transient UI identity (sequence data, captured at the permitted DRAW event) and the hidden manifest callbacks
+//   C. parameter setup, stream visibility, supervised callbacks (no PFInterfaceSuite1 outside DRAW / FRAME_SETUP / RENDER)
+//   D. Analyse (UI thread): reacquire the effect from the captured identity, resolve both layers, run the shared engine,
+//      publish through the store, then switch the manifest parameter
+//   E. SmartPreRender / SmartRender: verify the saved result through the store, reconstruct through the shared engine
+//
+// Threading: Analyse runs on the UI thread. Every frame read (the only AEGP render call) happens on the UI thread, and progress
+// and Cancel are pumped from those reads. The engine's solver threads only see atomics; they never call the host.
+#include "AEConfig.h"
+#include "AE_EffectVers.h"
+#include "AE_PluginData.h"
+#include "AE_Effect.h"
+#include "AE_EffectCB.h"
+#include "AE_Macros.h"
+#include "AE_EffectCBSuites.h"
+#include "AE_GeneralPlug.h"
+#include "AE_EffectSuites.h"
+
+#include <windows.h>
+#include <intrin.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <new>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "after_effects_ma2/MotionAlign2AE.h"
+#include "engine/ContentIdentity.h"
+#include "engine/perf/Analysis.h"
+#include "engine/perf/Coverage.h"
+#include "engine/perf/Dispatch.h"
+#include "engine/perf/Face.h"
+#include "engine/perf/Reconstruction.h"
+#include "engine/perf/RifeBinding.h"
+#include "engine/perf/Sampling.h"
+#include "engine/perf/Timing.h"
+#include "store/ResultStore.h"
+
+namespace ma = shiftloom::ma;
+namespace perf = shiftloom::ma::perf;
+namespace store = shiftloom::store;
+namespace ma2 = shiftloom::ma2::ae;
+
+static_assert(ma2::kEffectVersion == 525825, "PiPL version");
+static_assert(ma2::kOutFlags == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_NON_PARAM_VARY | PF_OutFlag_WIDE_TIME_INPUT), "out flags");
+static_assert(ma2::kOutFlags2 == (PF_OutFlag2_SUPPORTS_THREADED_RENDERING | PF_OutFlag2_AUTOMATIC_WIDE_TIME_INPUT |
+                                  PF_OutFlag2_FLOAT_COLOR_AWARE | PF_OutFlag2_SUPPORTS_SMART_RENDER),
+              "out flags 2");
+
+namespace {
+
+// A refusal is an honest, user-facing "cannot be done as supported" (never a silent fallback).
+struct Refusal : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+struct Aborted {};  // the user cancelled
+
+[[noreturn]] void refuse(const std::string& why) { throw Refusal(why); }
+
+// ======================================================================================================================
+// A1. Exact rationals (int64, always reduced, den > 0). Every overflow refuses.
+// ======================================================================================================================
+struct Q {
+  std::int64_t n = 0, d = 1;
+};
+
+bool mulOv(std::int64_t a, std::int64_t b, std::int64_t& r) {
+  long long hi = 0;
+  const long long lo = _mul128(a, b, &hi);
+  r = lo;
+  return hi != (lo >> 63);
+}
+bool addOv(std::int64_t a, std::int64_t b, std::int64_t& r) {
+  const std::uint64_t ua = static_cast<std::uint64_t>(a), ub = static_cast<std::uint64_t>(b);
+  r = static_cast<std::int64_t>(ua + ub);
+  return ((a ^ r) & (b ^ r)) < 0;
+}
+std::int64_t gcd64(std::int64_t a, std::int64_t b) {
+  a = a < 0 ? -a : a;
+  b = b < 0 ? -b : b;
+  while (b != 0) {
+    const std::int64_t t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+Q qMake(std::int64_t n, std::int64_t d) {
+  if (d == 0 || n == std::numeric_limits<std::int64_t>::min() || d == std::numeric_limits<std::int64_t>::min())
+    refuse("internal: invalid time rational");
+  if (d < 0) {
+    n = -n;
+    d = -d;
+  }
+  const std::int64_t g = gcd64(n, d);
+  if (g > 1) {
+    n /= g;
+    d /= g;
+  }
+  return Q{n, d};
+}
+Q qAdd(const Q& a, const Q& b) {
+  const std::int64_t g = gcd64(a.d, b.d), ad = a.d / g, bd = b.d / g;
+  std::int64_t t1, t2, num, den;
+  if (mulOv(a.n, bd, t1) || mulOv(b.n, ad, t2) || addOv(t1, t2, num) || mulOv(a.d, bd, den))
+    refuse("time arithmetic overflowed (times are not exactly representable)");
+  return qMake(num, den);
+}
+Q qNeg(const Q& a) { return Q{-a.n, a.d}; }
+Q qSub(const Q& a, const Q& b) { return qAdd(a, qNeg(b)); }
+Q qMul(const Q& a, const Q& b) {
+  std::int64_t n, d;
+  if (mulOv(a.n, b.n, n) || mulOv(a.d, b.d, d)) refuse("time arithmetic overflowed (times are not exactly representable)");
+  return qMake(n, d);
+}
+Q qDiv(const Q& a, const Q& b) {
+  if (b.n == 0) refuse("internal: division by a zero time");
+  return qMul(a, qMake(b.d, b.n));
+}
+Q qFromInt(std::int64_t v) { return Q{v, 1}; }
+std::int64_t qFloor(const Q& a) {
+  std::int64_t f = a.n / a.d;
+  if (a.n % a.d != 0 && a.n < 0) --f;
+  return f;
+}
+std::int64_t qCeil(const Q& a) {
+  std::int64_t c = a.n / a.d;
+  if (a.n % a.d != 0 && a.n > 0) ++c;
+  return c;
+}
+bool qLess(const Q& a, const Q& b) { return qSub(a, b).n < 0; }
+Q qFromTime(const A_Time& t) {
+  if (t.scale == 0) refuse("the host reported a time with scale 0");
+  return qMake(static_cast<std::int64_t>(t.value), static_cast<std::int64_t>(t.scale));
+}
+A_Time qToTime(const Q& q) {
+  if (q.d > static_cast<std::int64_t>(std::numeric_limits<A_u_long>::max()) || q.n > std::numeric_limits<A_long>::max() ||
+      q.n < std::numeric_limits<A_long>::min())
+    refuse("a time is not representable as a host time (value/scale exceeds 32 bits)");
+  A_Time t;
+  t.value = static_cast<A_long>(q.n);
+  t.scale = static_cast<A_u_long>(q.d);
+  return t;
+}
+std::string qStr(const Q& q) { return std::to_string(q.n) + "/" + std::to_string(q.d); }
+Q qParse(const std::string& s) {
+  const std::size_t slash = s.find('/');
+  if (slash == std::string::npos) refuse("damaged time text in the saved result");
+  return qMake(std::stoll(s.substr(0, slash)), std::stoll(s.substr(slash + 1)));
+}
+// Exact rational for a frame rate produced by dividing integers (continued fractions, bounded denominator).
+bool exactRate(double f, Q& out) {
+  if (!(f > 0.0) || !std::isfinite(f)) return false;
+  std::int64_t h0 = 0, h1 = 1, k0 = 1, k1 = 0;
+  double x = f;
+  for (int i = 0; i < 48; ++i) {
+    const double a = std::floor(x);
+    if (a > 1.0e9) return false;
+    const std::int64_t ai = static_cast<std::int64_t>(a);
+    const std::int64_t h2 = ai * h1 + h0, k2 = ai * k1 + k0;
+    if (k2 > 1000000) return false;
+    h0 = h1;
+    h1 = h2;
+    k0 = k1;
+    k1 = k2;
+    if (k1 > 0 && static_cast<double>(h1) / static_cast<double>(k1) == f) {
+      out = qMake(h1, k1);
+      return true;
+    }
+    const double frac = x - a;
+    if (frac < 1.0e-12) return false;
+    x = 1.0 / frac;
+  }
+  return false;
+}
+
+// ======================================================================================================================
+// A2. Host SDK helpers
+// ======================================================================================================================
+template <class S>
+class SuiteRef {
+ public:
+  SuiteRef(SPBasicSuite* b, const char* name, int version) : b_(b), name_(name), version_(version) {
+    const void* p = nullptr;
+    if (b_ && b_->AcquireSuite(name_, version_, &p) == 0) s_ = static_cast<const S*>(p);
+  }
+  ~SuiteRef() {
+    if (s_) b_->ReleaseSuite(name_, version_);
+  }
+  SuiteRef(const SuiteRef&) = delete;
+  SuiteRef& operator=(const SuiteRef&) = delete;
+  const S* get() const { return s_; }
+  const S* operator->() const { return s_; }
+  explicit operator bool() const { return s_ != nullptr; }
+
+ private:
+  SPBasicSuite* b_;
+  const char* name_;
+  int version_;
+  const S* s_ = nullptr;
+};
+
+void ck(A_Err err, const char* what) {
+  if (err != A_Err_NONE) refuse(std::string("After Effects reported an error (") + std::to_string(static_cast<int>(err)) + ") during: " + what);
+}
+
+AEGP_PluginID g_pluginId = 0;  // set once in GLOBAL_SETUP (single-threaded); read-only afterwards
+
+void setMessage(PF_OutData* out, const std::string& msg) {
+  std::snprintf(out->return_msg, sizeof(out->return_msg), "%s", msg.c_str());
+  out->out_flags |= PF_OutFlag_DISPLAY_ERROR_MESSAGE;
+}
+
+// Non-modal diagnostic channel (debugger / DebugView); never shown as a host dialog.
+void diag(const std::string& msg) {
+  const std::string line = "[Shiftloom Motion Align 2] " + msg + "\n";
+  OutputDebugStringA(line.c_str());
+}
+
+// Handle helpers (PF handle suite). Text handles hold the hidden manifest; the state is never typed or keyframed.
+PF_Handle newHandleText(const PF_HandleSuite1* hs, const std::string& text) {
+  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(text.size()));
+  if (!h) return nullptr;
+  void* p = hs->host_lock_handle(h);
+  if (!p) {
+    hs->host_dispose_handle(h);
+    return nullptr;
+  }
+  if (!text.empty()) std::memcpy(p, text.data(), text.size());
+  hs->host_unlock_handle(h);
+  return h;
+}
+std::string readHandleText(const PF_HandleSuite1* hs, PF_Handle h) {
+  if (!h) return std::string();
+  const std::size_t n = static_cast<std::size_t>(hs->host_get_handle_size(h));
+  const void* p = hs->host_lock_handle(h);
+  if (!p) refuse("the Motion Align 2 state parameter could not be locked");
+  std::string s(static_cast<const char*>(p), n);
+  hs->host_unlock_handle(h);
+  return s;
+}
+
+// ======================================================================================================================
+// B. Transient UI identity (sequence data). Captured at the permitted DRAW event; identifiers only, never raw handles.
+// ======================================================================================================================
+struct UiIdentity {
+  std::uint32_t magic = 0x4D413249;     // "MA2I"
+  std::uint32_t valid = 0;              // 1 only after a DRAW captured the identity of this instance
+  std::int64_t compItemId = 0;          // comp item ID of the layer that carries this effect
+  std::int64_t layerId = 0;             // layer ID of the Source layer (this effect's layer)
+  std::int32_t detectCutsStreamId = 0;  // AEGP_GetUniqueStreamID of this instance's Detect cuts stream
+};
+
+UiIdentity readUi(const PF_HandleSuite1* hs, PF_Handle h) {
+  UiIdentity u;
+  if (!h || static_cast<std::size_t>(hs->host_get_handle_size(h)) < sizeof(UiIdentity)) return UiIdentity();
+  const void* p = hs->host_lock_handle(h);
+  if (!p) return UiIdentity();
+  std::memcpy(&u, p, sizeof u);
+  hs->host_unlock_handle(h);
+  if (u.magic != 0x4D413249) return UiIdentity();
+  return u;
+}
+bool writeUi(const PF_HandleSuite1* hs, PF_Handle h, const UiIdentity& u) {
+  if (!h || static_cast<std::size_t>(hs->host_get_handle_size(h)) < sizeof(UiIdentity)) return false;
+  void* p = hs->host_lock_handle(h);
+  if (!p) return false;
+  std::memcpy(p, &u, sizeof u);
+  hs->host_unlock_handle(h);
+  return true;
+}
+
+// The hidden manifest callbacks (frozen pattern): text payload, copy/flatten/unflatten, never typed or keyframed.
+PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
+  (void)out;
+  PF_ArbParamsExtra* x = static_cast<PF_ArbParamsExtra*>(extra);
+  if (!x) return PF_Err_BAD_CALLBACK_PARAM;
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  try {
+    switch (x->which_function) {
+      case PF_Arbitrary_NEW_FUNC: {
+        PF_Handle h = newHandleText(hs.get(), std::string());
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.new_func_params.arbPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_DISPOSE_FUNC:
+        if (x->u.dispose_func_params.arbH) hs->host_dispose_handle(x->u.dispose_func_params.arbH);
+        return PF_Err_NONE;
+      case PF_Arbitrary_COPY_FUNC: {
+        const std::string t = x->u.copy_func_params.src_arbH ? readHandleText(hs.get(), x->u.copy_func_params.src_arbH) : std::string();
+        PF_Handle h = newHandleText(hs.get(), t);
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.copy_func_params.dst_arbPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_FLAT_SIZE_FUNC:
+        *x->u.flat_size_func_params.flat_data_sizePLu = static_cast<A_u_long>(hs->host_get_handle_size(x->u.flat_size_func_params.arbH));
+        return PF_Err_NONE;
+      case PF_Arbitrary_FLATTEN_FUNC: {
+        const std::string t = readHandleText(hs.get(), x->u.flatten_func_params.arbH);
+        if (x->u.flatten_func_params.buf_sizeLu < t.size()) return PF_Err_BAD_CALLBACK_PARAM;
+        if (!t.empty()) std::memcpy(x->u.flatten_func_params.flat_dataPV, t.data(), t.size());
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_UNFLATTEN_FUNC: {
+        const std::string t = x->u.unflatten_func_params.buf_sizeLu == 0
+                                  ? std::string()
+                                  : std::string(static_cast<const char*>(x->u.unflatten_func_params.flat_dataPV), x->u.unflatten_func_params.buf_sizeLu);
+        PF_Handle h = newHandleText(hs.get(), t);
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.unflatten_func_params.arbPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_INTERP_FUNC: {
+        PF_Handle h = newHandleText(hs.get(), readHandleText(hs.get(), x->u.interp_func_params.left_arbH));
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.interp_func_params.interpPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_COMPARE_FUNC:
+        *x->u.compare_func_params.compareP = readHandleText(hs.get(), x->u.compare_func_params.a_arbH) ==
+                                                     readHandleText(hs.get(), x->u.compare_func_params.b_arbH)
+                                                 ? PF_ArbCompare_EQUAL
+                                                 : PF_ArbCompare_NOT_EQUAL;
+        return PF_Err_NONE;
+      case PF_Arbitrary_PRINT_SIZE_FUNC:
+        *x->u.print_size_func_params.print_sizePLu = 1;
+        return PF_Err_NONE;
+      case PF_Arbitrary_PRINT_FUNC:
+        if (x->u.print_func_params.print_sizeLu == 0) return PF_Err_BAD_CALLBACK_PARAM;
+        x->u.print_func_params.print_bufferPC[0] = '\0';
+        return PF_Err_NONE;
+      case PF_Arbitrary_SCAN_FUNC:
+        return PF_Err_CANNOT_PARSE_KEYFRAME_TEXT;
+      default:
+        return PF_Err_BAD_CALLBACK_PARAM;
+    }
+  } catch (const Refusal&) {
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  } catch (const std::bad_alloc&) {
+    return PF_Err_OUT_OF_MEMORY;
+  }
+}
+
+// ======================================================================================================================
+// C. Parameters, visibility and supervised callbacks
+// ======================================================================================================================
+std::string g_resultsChoice;  // the per-user results root, shown read-only (the popup's single choice)
+
+std::string dataDirectory() {
+  const char* env = std::getenv("SHIFTLOOM_DATA_DIR");
+  if (env && *env) return env;
+  const char* local = std::getenv("LOCALAPPDATA");
+  return std::string(local ? local : "") + "\\Shiftloom";
+}
+std::string toolsDirectory() {
+  const char* env = std::getenv("SHIFTLOOM_TOOLS_DIR");
+  return (env && *env) ? std::string(env) : std::string();
+}
+std::string tempDirectory() {
+  const char* env = std::getenv("TEMP");
+  return env ? std::string(env) : std::string();
+}
+
+PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
+  // Added in the fixed order of ma2::ParamIndex. Stable disk ids: kDiskIdBase + index.
+  auto add = [&](PF_ParamDef& def, int index) {
+    def.uu.id = static_cast<A_u_long>(ma2::kDiskIdBase + index);
+    const PF_Err e = PF_ADD_PARAM(in, -1, &def);
+    if (e != PF_Err_NONE) refuse("PF_ADD_PARAM failed for parameter " + std::to_string(index) + " (" + std::to_string(static_cast<int>(e)) + ")");
+  };
+  auto checkbox = [&](const std::string& name, int index) {
+    PF_ParamDef def;
+    std::memset(&def, 0, sizeof def);
+    def.param_type = PF_Param_CHECKBOX;
+    std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "%s", name.c_str());
+    def.u.bd.value = 0;
+    def.u.bd.dephault = 0;
+    def.u.bd.u.nameptr = "";
+    def.flags = PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY;
+    add(def, index);
+  };
+  auto popup = [&](const char* name, const char* choices, int index, A_long dephault, bool readOnly, bool supervised) {
+    PF_ParamDef def;
+    std::memset(&def, 0, sizeof def);
+    def.param_type = PF_Param_POPUP;
+    std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "%s", name);
+    def.u.pd.value = dephault;
+    def.u.pd.dephault = dephault;
+    def.u.pd.u.namesptr = choices;
+    A_long count = 1;
+    for (const char* c = choices; *c; ++c)
+      if (*c == '|') ++count;
+    def.u.pd.num_choices = count;
+    def.flags = PF_ParamFlag_CANNOT_TIME_VARY | (supervised ? PF_ParamFlag_SUPERVISE : 0);
+    if (readOnly) def.ui_flags = PF_PUI_DISABLED;
+    add(def, index);
+  };
+  auto slider = [&](const char* name, int index) {
+    PF_ParamDef def;
+    std::memset(&def, 0, sizeof def);
+    def.param_type = PF_Param_SLIDER;
+    std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "%s", name);
+    def.u.sd.value = 0;
+    def.u.sd.dephault = 0;
+    def.u.sd.valid_min = 0;
+    def.u.sd.valid_max = 1000000;
+    def.u.sd.slider_min = 0;
+    def.u.sd.slider_max = 1000000;
+    def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+    add(def, index);
+  };
+
+  PF_ParamDef def;
+  // 1: Target layer picker (native, the original Target at the current time).
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_LAYER;
+  std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Target");
+  def.u.ld.dephault = PF_LayerDefault_NONE;
+  def.flags = PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY;
+  add(def, ma2::kParamTarget);
+
+  // 2: Analyse button (supervised; progress and Cancel on the UI thread).
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_BUTTON;
+  std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Analyse");
+  def.u.button_d.u.namesptr = "Analyse";
+  def.flags = PF_ParamFlag_SUPERVISE;
+  add(def, ma2::kParamAnalyze);
+
+  // 3: Status (read-only): legal states only. The detailed refusal text is returned through return_msg.
+  popup("Status",
+        "Not analysed|Analysed|Refused|Analysis cancelled|Changed since Analyse: Analyse again|Analysed: some frames uncertain",
+        ma2::kParamStatus, ma2::kStNotAnalysed, true, false);
+
+  // 4: Results folder (read-only): the per-user results root as the single choice of a disabled popup.
+  g_resultsChoice = store::defaultResultsRoot();
+  popup("Results folder", g_resultsChoice.c_str(), ma2::kParamResults, 1, true, false);
+
+  checkbox("Detect cuts", ma2::kParamDetectCuts);
+  checkbox("Keep whole Source frames", ma2::kParamKeepWhole);
+  checkbox("Follow Performance", ma2::kParamFollow);
+  popup("Priority", "Face|Lips", ma2::kParamPriority, ma2::kPriorityFace, false, false);
+  popup("Sampling", "Whole Frames|RIFE CPU|RIFE CUDA", ma2::kParamSampling, ma2::kSamplingWhole, false, false);
+  for (int i = 0; i < ma2::kPairCount; ++i) {
+    const std::string n = std::to_string(i + 1);
+    checkbox("Pair " + n + " enabled", ma2::pairEnableIndex(i));
+    slider(("Pair " + n + " Target frame").c_str(), ma2::pairTargetIndex(i));
+    slider(("Pair " + n + " Source frame").c_str(), ma2::pairSourceIndex(i));
+  }
+  checkbox("Hold after frame", ma2::kParamHoldEnable);
+  slider("Hold Target frame", ma2::kParamHoldFrame);
+
+  // 36: the hidden, persistent, undoable manifest of the active snapshot. An empty value means "no result yet".
+  {
+    SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+    if (!hs) refuse("the PF Handle Suite is unavailable");
+    PF_Handle dflt = newHandleText(hs.get(), std::string());
+    if (!dflt) refuse("out of memory creating the Motion Align 2 state parameter");
+    std::memset(&def, 0, sizeof def);
+    def.param_type = PF_Param_ARBITRARY_DATA;
+    def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+    std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Shiftloom result");
+    def.ui_width = 0;
+    def.ui_height = 0;
+    def.ui_flags = PF_PUI_NO_ECW_UI | PF_PUI_INVISIBLE;
+    def.u.arb_d.value = nullptr;
+    def.u.arb_d.pad = 0;
+    def.u.arb_d.dephault = dflt;
+    def.u.arb_d.id = static_cast<A_long>(ma2::kDiskIdBase + ma2::kParamState);
+    def.u.arb_d.refconPV = nullptr;
+    add(def, ma2::kParamState);
+  }
+  out->num_params = ma2::kParamCount;
+  return PF_Err_NONE;
+}
+
+// The Follow Performance rows are hidden with AEGP_SetDynamicStreamFlag(HIDDEN). Only the non-undoable form accepts HIDDEN.
+// Values are retained: hiding never changes a stream value.
+void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
+  SuiteRef<AEGP_StreamSuite7> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  if (!stream) return;
+  AEGP_StreamRefH followStream = nullptr;
+  if (stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, ma2::kParamFollow, &followStream) != A_Err_NONE || !followStream) return;
+  AEGP_StreamValue2 value;
+  std::memset(&value, 0, sizeof value);
+  A_Time t = {0, 1};
+  const bool got = stream->AEGP_GetNewStreamValue(g_pluginId, followStream, AEGP_LTimeMode_LayerTime, &t, FALSE, &value) == A_Err_NONE;
+  const bool follow = got && value.val.one_d != 0.0;
+  if (got) stream->AEGP_DisposeStreamValue(&value);
+  stream->AEGP_DisposeStream(followStream);
+
+  std::vector<int> conditional = {ma2::kParamPriority, ma2::kParamSampling, ma2::kParamHoldEnable, ma2::kParamHoldFrame};
+  for (int i = 0; i < ma2::kPairCount; ++i) {
+    conditional.push_back(ma2::pairEnableIndex(i));
+    conditional.push_back(ma2::pairTargetIndex(i));
+    conditional.push_back(ma2::pairSourceIndex(i));
+  }
+  for (int index : conditional) {
+    AEGP_StreamRefH st = nullptr;
+    if (stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, index, &st) != A_Err_NONE || !st) continue;
+    stream->AEGP_SetDynamicStreamFlag(st, AEGP_DynStreamFlag_HIDDEN, FALSE, follow ? FALSE : TRUE);
+    stream->AEGP_DisposeStream(st);
+  }
+}
+
+// PF_Cmd_EVENT: the permitted DRAW capture. Stores identifiers only; effect and stream handles are disposed here.
+PF_Err handleEvent(PF_InData* in, PF_OutData* out, void* extra) {
+  (void)out;
+  PF_EventExtra* e = static_cast<PF_EventExtra*>(extra);
+  if (!e || e->e_type != PF_Event_DRAW) return PF_Err_NONE;
+  SuiteRef<AEGP_PFInterfaceSuite1> pfi(in->pica_basicP, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1);
+  SuiteRef<AEGP_LayerSuite9> layer(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
+  SuiteRef<AEGP_CompSuite13> comp(in->pica_basicP, kAEGPCompSuite, kAEGPCompSuiteVersion13);
+  SuiteRef<AEGP_ItemSuite9> item(in->pica_basicP, kAEGPItemSuite, kAEGPItemSuiteVersion9);
+  SuiteRef<AEGP_StreamSuite7> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_EffectSuite5> effect(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!pfi || !layer || !comp || !item || !stream || !effect || !hs) return PF_Err_NONE;
+
+  AEGP_LayerH effLayer = nullptr;
+  if (pfi->AEGP_GetEffectLayer(in->effect_ref, &effLayer) != A_Err_NONE || !effLayer) return PF_Err_NONE;
+  AEGP_LayerIDVal lid = 0;
+  if (layer->AEGP_GetLayerID(effLayer, &lid) != A_Err_NONE) return PF_Err_NONE;
+  AEGP_CompH parent = nullptr;
+  if (layer->AEGP_GetLayerParentComp(effLayer, &parent) != A_Err_NONE || !parent) return PF_Err_NONE;
+  AEGP_ItemH compItem = nullptr;
+  A_long cid = 0;
+  if (comp->AEGP_GetItemFromComp(parent, &compItem) != A_Err_NONE || item->AEGP_GetItemID(compItem, &cid) != A_Err_NONE) return PF_Err_NONE;
+
+  AEGP_EffectRefH eff = nullptr;
+  if (pfi->AEGP_GetNewEffectForEffect(g_pluginId, in->effect_ref, &eff) != A_Err_NONE || !eff) return PF_Err_NONE;
+  AEGP_StreamRefH detect = nullptr;
+  int32_t uniqueId = 0;
+  const bool ok = stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, ma2::kParamDetectCuts, &detect) == A_Err_NONE && detect &&
+                  stream->AEGP_GetUniqueStreamID(detect, &uniqueId) == A_Err_NONE;
+  if (detect) stream->AEGP_DisposeStream(detect);
+  if (ok) {
+    applyFollowVisibility(in->pica_basicP, eff);
+    UiIdentity u;
+    u.valid = 1;
+    u.compItemId = cid;
+    u.layerId = lid;
+    u.detectCutsStreamId = uniqueId;
+    writeUi(hs.get(), static_cast<PF_Handle>(in->sequence_data), u);
+  }
+  effect->AEGP_DisposeEffect(eff);
+  e->evt_out_flags = 0;
+  return PF_Err_NONE;
+}
+
+PF_Err sequenceSetup(PF_InData* in, PF_OutData* out) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(sizeof(UiIdentity)));
+  if (!h) return PF_Err_OUT_OF_MEMORY;
+  writeUi(hs.get(), h, UiIdentity());
+  out->sequence_data = h;
+  return PF_Err_NONE;
+}
+PF_Err sequenceResetup(PF_InData* in, PF_OutData* out) {
+  // Duplication and reload land here: the captured identity belongs to the original instance, so it is invalidated.
+  if (!in->sequence_data) return sequenceSetup(in, out);
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  PF_Handle h = static_cast<PF_Handle>(in->sequence_data);
+  writeUi(hs.get(), h, UiIdentity());
+  out->sequence_data = h;
+  return PF_Err_NONE;
+}
+PF_Err sequenceSetdown(PF_InData* in) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (hs && in->sequence_data) hs->host_dispose_handle(static_cast<PF_Handle>(in->sequence_data));
+  return PF_Err_NONE;
+}
+
+// Values read on the UI thread from the current parameter values.
+struct Options {
+  bool followPerformance = false, detectCuts = false, keepWhole = false;
+  A_long priority = ma2::kPriorityFace, sampling = ma2::kSamplingWhole;
+  bool holdEnabled = false;
+  std::int64_t holdFrame = 0;
+  std::vector<std::pair<std::int64_t, std::int64_t>> pairs;  // enabled (target, source)
+};
+
+Options readOptions(PF_ParamDef* params[]) {
+  Options o;
+  o.detectCuts = params[ma2::kParamDetectCuts]->u.bd.value != 0;
+  o.keepWhole = params[ma2::kParamKeepWhole]->u.bd.value != 0;
+  o.followPerformance = params[ma2::kParamFollow]->u.bd.value != 0;
+  o.priority = params[ma2::kParamPriority]->u.pd.value;
+  o.sampling = params[ma2::kParamSampling]->u.pd.value;
+  o.holdEnabled = params[ma2::kParamHoldEnable]->u.bd.value != 0;
+  o.holdFrame = params[ma2::kParamHoldFrame]->u.sd.value;
+  for (int i = 0; i < ma2::kPairCount; ++i) {
+    if (params[ma2::pairEnableIndex(i)]->u.bd.value == 0) continue;
+    o.pairs.emplace_back(params[ma2::pairTargetIndex(i)]->u.sd.value, params[ma2::pairSourceIndex(i)]->u.sd.value);
+  }
+  return o;
+}
+
+void setStatus(PF_ParamDef* params[], A_long v) {
+  params[ma2::kParamStatus]->u.pd.value = v;
+  params[ma2::kParamStatus]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+}
+
+// The settings and edits the store compares (deterministic text, fixed order).
+store::Settings settingsOf(const Options& o) {
+  store::Settings s;
+  s.emplace_back("follow", o.followPerformance ? "1" : "0");
+  s.emplace_back("detectCuts", o.detectCuts ? "1" : "0");
+  s.emplace_back("keepWhole", o.keepWhole ? "1" : "0");
+  s.emplace_back("priority", std::to_string(o.priority));
+  s.emplace_back("sampling", std::to_string(o.sampling));
+  s.emplace_back("holdEnabled", o.holdEnabled ? "1" : "0");
+  s.emplace_back("holdFrame", std::to_string(o.holdFrame));
+  return s;
+}
+store::Edits editsOf(const Options& o) {
+  store::Edits e;
+  e.pairs = o.pairs;
+  e.holdEnabled = o.holdEnabled;
+  e.holdFrame = o.holdFrame;
+  return e;
+}
+
+// ======================================================================================================================
+// D. Analyse (UI thread)
+// ======================================================================================================================
+// Progress dialog with Cancel (PFAppSuite6). Created, pumped and disposed on the UI thread only.
+class AnalyzeProgress {
+ public:
+  explicit AnalyzeProgress(PF_InData* in) : in_(in), app_(in->pica_basicP, kPFAppSuite, kPFAppSuiteVersion6) {
+    last_ = std::chrono::steady_clock::now();
+    if (!create("Motion Align 2: preparing Analyse")) diag("progress dialog unavailable; falling back to PF_PROGRESS / PF_ABORT");
+    update(true);
+  }
+  ~AnalyzeProgress() {
+    if (dlg_) app_->PF_DisposeAppProgressDialog(dlg_);
+  }
+  AnalyzeProgress(const AnalyzeProgress&) = delete;
+  AnalyzeProgress& operator=(const AnalyzeProgress&) = delete;
+
+  // Completed work units out of `total`. Returns true once the user has asked to cancel (sticky).
+  bool pump(std::uint64_t done, std::uint64_t total, bool force = false) {
+    total_ = std::max<std::uint64_t>(total, 1);
+    done_ = std::max(done_, std::min(done, total_));
+    update(force);
+    return cancelled_;
+  }
+  bool cancelled() const { return cancelled_; }
+  void finish() {
+    done_ = total_;
+    update(true);
+  }
+
+ private:
+  static std::vector<A_UTF16Char> utf16(const std::string& a) {
+    std::vector<A_UTF16Char> v;
+    for (char c : a) v.push_back(static_cast<A_UTF16Char>(static_cast<unsigned char>(c)));
+    v.push_back(0);
+    return v;
+  }
+  bool create(const std::string& title) {
+    if (!app_) return false;
+    const std::vector<A_UTF16Char> t = utf16(title), c = utf16("Cancel");
+    PF_AppProgressDialogP h = nullptr;
+    if (app_->PF_CreateNewAppProgressDialog(t.data(), c.data(), FALSE, &h) != PF_Err_NONE || !h) return false;
+    dlg_ = h;
+    return true;
+  }
+  void update(bool force) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && now - last_ < std::chrono::milliseconds(100)) return;
+    last_ = now;
+    const A_long tl = static_cast<A_long>(std::min<std::uint64_t>(total_, 1000000000u));
+    const A_long dl = static_cast<A_long>(std::min<std::uint64_t>(done_, static_cast<std::uint64_t>(tl)));
+    if (dlg_) {
+      if (app_->PF_AppProgressDialogUpdate(dlg_, dl, tl) == PF_Interrupt_CANCEL) cancelled_ = true;
+    } else {
+      if (PF_PROGRESS(in_, dl, tl) != PF_Err_NONE || PF_ABORT(in_) != PF_Err_NONE) cancelled_ = true;
+    }
+  }
+
+  PF_InData* in_;
+  SuiteRef<PFAppSuite6> app_;
+  PF_AppProgressDialogP dlg_ = nullptr;
+  std::chrono::steady_clock::time_point last_;
+  std::uint64_t total_ = 1, done_ = 0;
+  bool cancelled_ = false;
+};
+
+// The resolved frame model of one role. "target" is the picker layer; "source" is this effect's own layer.
+struct RoleTime {
+  std::string name;
+  AEGP_LayerH layer = nullptr;
+  AEGP_CompH comp = nullptr;
+  std::int64_t layerId = 0, compItemId = 0;
+  std::int64_t width = 0, height = 0;
+  Q fd, par, inPt, dur, rate;
+  std::int64_t k0 = 0, n = 0;
+  std::vector<Q> te;             // layer-local time of each native frame k0..k0+n-1
+  std::vector<A_Time> compTime;  // the same frames in comp time (host render times)
+};
+
+Q captureTime(const RoleTime& r, std::int64_t i) {
+  const Q nominal = qMul(qFromInt(r.k0 + i), r.fd);
+  return qLess(nominal, r.inPt) ? r.inPt : nominal;
+}
+
+// Resolves one role's layer into its exact native frame model. Anything ambiguous or unsupported is refused with the reason.
+RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& name) {
+  SuiteRef<AEGP_LayerSuite9> lay(basic, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
+  SuiteRef<AEGP_CompSuite13> cmp(basic, kAEGPCompSuite, kAEGPCompSuiteVersion13);
+  SuiteRef<AEGP_ItemSuite9> itm(basic, kAEGPItemSuite, kAEGPItemSuiteVersion9);
+  SuiteRef<AEGP_FootageSuite5> fot(basic, kAEGPFootageSuite, kAEGPFootageSuiteVersion5);
+  if (!lay || !cmp || !itm || !fot) refuse("the AEGP layer, comp, item or footage suites are unavailable");
+  const std::string L = name == "target" ? "Target" : "Source";
+  RoleTime g;
+  g.name = name;
+  g.layer = layer;
+  AEGP_LayerIDVal lid = 0;
+  ck(lay->AEGP_GetLayerID(layer, &lid), "AEGP_GetLayerID");
+  g.layerId = lid;
+  ck(lay->AEGP_GetLayerParentComp(layer, &g.comp), "AEGP_GetLayerParentComp");
+  {
+    AEGP_ItemH ci = nullptr;
+    A_long cidv = 0;
+    ck(cmp->AEGP_GetItemFromComp(g.comp, &ci), "AEGP_GetItemFromComp");
+    ck(itm->AEGP_GetItemID(ci, &cidv), "AEGP_GetItemID(comp)");
+    g.compItemId = cidv;
+  }
+  AEGP_LayerFlags flags = 0;
+  ck(lay->AEGP_GetLayerFlags(layer, &flags), "AEGP_GetLayerFlags");
+  if (flags & AEGP_LayerFlag_TIME_REMAPPING) refuse(L + " layer uses time remapping; the frame mapping would be ambiguous (unsupported)");
+  if (flags & (AEGP_LayerFlag_FRAME_BLENDING | AEGP_LayerFlag_ADVANCED_FRAME_BLENDING)) refuse(L + " layer uses frame blending (unsupported)");
+  if (flags & AEGP_LayerFlag_COLLAPSE) refuse(L + " layer is collapsed / continuously rasterized (unsupported)");
+  if (flags & (AEGP_LayerFlag_ADJUSTMENT_LAYER | AEGP_LayerFlag_NULL_LAYER)) refuse(L + " layer is an adjustment or null layer and has no source frames");
+
+  A_Ratio stretch;
+  ck(lay->AEGP_GetLayerStretch(layer, &stretch), "AEGP_GetLayerStretch");
+  if (stretch.num != stretch.den) refuse(L + " layer is time-stretched; only 100% stretch is supported");
+
+  AEGP_ItemH item = nullptr;
+  ck(lay->AEGP_GetLayerSourceItem(layer, &item), "AEGP_GetLayerSourceItem");
+  if (!item) refuse(L + " layer has no source item (solid, text, shape or camera layers are unsupported)");
+  AEGP_ItemType it = AEGP_ItemType_NONE;
+  ck(itm->AEGP_GetItemType(item, &it), "AEGP_GetItemType");
+  if (it != AEGP_ItemType_FOOTAGE && it != AEGP_ItemType_COMP) refuse(L + " layer source is neither footage nor a composition");
+  A_long iw = 0, ih = 0;
+  ck(itm->AEGP_GetItemDimensions(item, &iw, &ih), "AEGP_GetItemDimensions");
+  if (iw < 8 || ih < 8) refuse(L + " source is too small to analyse");
+  g.width = iw;
+  g.height = ih;
+  A_Ratio par;
+  ck(itm->AEGP_GetItemPixelAspectRatio(item, &par), "AEGP_GetItemPixelAspectRatio");
+  if (par.num <= 0 || par.den == 0) refuse(L + " source reports an invalid pixel aspect ratio");
+  g.par = qMake(par.num, static_cast<std::int64_t>(par.den));
+  A_Time dur;
+  ck(itm->AEGP_GetItemDuration(item, &dur), "AEGP_GetItemDuration");
+  const Q itemDur = qFromTime(dur);
+
+  if (it == AEGP_ItemType_FOOTAGE) {
+    AEGP_ItemFlags iflags = 0;
+    ck(itm->AEGP_GetItemFlags(item, &iflags), "AEGP_GetItemFlags");
+    if (iflags & (AEGP_ItemFlag_MISSING | AEGP_ItemFlag_MISSING_PROXY)) refuse(L + " footage is missing");
+    if (iflags & AEGP_ItemFlag_USING_PROXY) refuse(L + " footage is displaying its proxy (unsupported)");
+    if (!(iflags & AEGP_ItemFlag_HAS_VIDEO)) refuse(L + " footage has no video");
+    if (iflags & AEGP_ItemFlag_STILL) refuse(L + " footage is a still image; a frame sequence is required");
+    AEGP_FootageH fh = nullptr;
+    ck(fot->AEGP_GetMainFootageFromItem(item, &fh), "AEGP_GetMainFootageFromItem");
+    AEGP_FootageSignature sig = AEGP_FootageSignature_NONE;
+    ck(fot->AEGP_GetFootageSignature(fh, &sig), "AEGP_GetFootageSignature");
+    if (sig == AEGP_FootageSignature_SOLID || sig == AEGP_FootageSignature_MISSING) refuse(L + " footage is a solid or placeholder");
+    AEGP_FootageInterp fi;
+    std::memset(&fi, 0, sizeof fi);
+    ck(fot->AEGP_GetFootageInterpretation(item, FALSE, &fi), "AEGP_GetFootageInterpretation");
+    // UNVERIFIED GAP: the field-order (interlace) check needs the SDK FIEL_* constants, which are not in the headers
+    // available here. Field-separated footage is therefore not refused yet; reported as a limitation.
+    if (fi.pd != AEGP_PulldownPhase_NO_PULLDOWN) refuse(L + " footage has a pulldown interpretation (unsupported)");
+    if (fi.loop.loops != 1) refuse(L + " footage is looped in its interpretation (unsupported)");
+    Q fps;
+    const double selRate = (fi.conform_fpsF == 0.0) ? fi.native_fpsF : fi.conform_fpsF;
+    if (!exactRate(selRate, fps)) refuse(L + " footage frame rate is not an exact rational (ambiguous frame times)");
+    g.rate = fps;
+    g.fd = qDiv(qFromInt(1), fps);
+  } else {
+    AEGP_CompH ch = nullptr;
+    ck(cmp->AEGP_GetCompFromItem(item, &ch), "AEGP_GetCompFromItem");
+    A_Time fdur;
+    ck(cmp->AEGP_GetCompFrameDuration(ch, &fdur), "AEGP_GetCompFrameDuration");
+    g.fd = qFromTime(fdur);
+    if (g.fd.n <= 0) refuse(L + " composition reports an invalid frame duration");
+    g.rate = qDiv(qFromInt(1), g.fd);
+  }
+
+  A_Time t;
+  ck(lay->AEGP_GetLayerInPoint(layer, AEGP_LTimeMode_LayerTime, &t), "AEGP_GetLayerInPoint");
+  g.inPt = qFromTime(t);
+  ck(lay->AEGP_GetLayerDuration(layer, AEGP_LTimeMode_LayerTime, &t), "AEGP_GetLayerDuration");
+  g.dur = qFromTime(t);
+  if (g.inPt.n < 0) refuse(L + " layer starts before its source begins (negative source time)");
+  if (qSub(qAdd(g.inPt, g.dur), itemDur).n > 0) refuse(L + " layer extends past the end of its source (frames would be held or looped)");
+  const std::int64_t k0 = qFloor(qDiv(g.inPt, g.fd)), kEnd = qCeil(qDiv(qAdd(g.inPt, g.dur), g.fd));
+  if (kEnd - k0 < 2) refuse(L + " layer has fewer than two frames");
+  if (kEnd - k0 > 4096) refuse(L + " layer has more than 4096 frames (the analysis limit)");
+  g.k0 = k0;
+  g.n = kEnd - k0;
+  for (std::int64_t i = 0; i < g.n; ++i) {
+    const Q te = captureTime(g, i);
+    g.te.push_back(te);
+    A_Time layerT = qToTime(te), compT;
+    ck(lay->AEGP_ConvertLayerToCompTime(layer, &layerT, &compT), "AEGP_ConvertLayerToCompTime");
+    g.compTime.push_back(compT);
+  }
+  return g;
+}
+
+// Maps a native frame ordinal of a role to its index, refusing anything outside the analysed range.
+std::int64_t frameIndex(const RoleTime& r, std::int64_t ordinal) {
+  const std::int64_t i = ordinal - r.k0;
+  if (i < 0 || i >= r.n) refuse(r.name + " frame " + std::to_string(ordinal) + " is outside the analysed range");
+  return i;
+}
+
+// ARGB worlds (top row first): 8/16 bpc are integer, 32 bpc is float. Output Picture is top-down, premultiplied.
+void worldToPicture(AEGP_WorldType type, const void* base, std::uint32_t rowbytes, std::uint32_t w, std::uint32_t h, perf::Picture& out) {
+  out.width = w;
+  out.height = h;
+  out.formatWidth = w;
+  out.formatHeight = h;
+  out.originX = 0;
+  out.originY = 0;
+  out.alpha = perf::Alpha::Premultiplied;
+  out.rgba.assign(static_cast<std::size_t>(w) * h * 4, 0.0f);
+  for (std::uint32_t y = 0; y < h; ++y) {
+    const std::uint8_t* row = static_cast<const std::uint8_t*>(base) + static_cast<std::ptrdiff_t>(y) * rowbytes;
+    for (std::uint32_t x = 0; x < w; ++x) {
+      float* o = &out.rgba[(static_cast<std::size_t>(y) * w + x) * 4];
+      if (type == AEGP_WorldType_8) {
+        const PF_Pixel8* p = reinterpret_cast<const PF_Pixel8*>(row) + x;
+        o[0] = p->red / 255.0f;
+        o[1] = p->green / 255.0f;
+        o[2] = p->blue / 255.0f;
+        o[3] = p->alpha / 255.0f;
+      } else if (type == AEGP_WorldType_16) {
+        const PF_Pixel16* p = reinterpret_cast<const PF_Pixel16*>(row) + x;
+        o[0] = p->red / 32768.0f;
+        o[1] = p->green / 32768.0f;
+        o[2] = p->blue / 32768.0f;
+        o[3] = p->alpha / 32768.0f;
+      } else {
+        const PF_PixelFloat* p = reinterpret_cast<const PF_PixelFloat*>(row) + x;
+        o[0] = p->red;
+        o[1] = p->green;
+        o[2] = p->blue;
+        o[3] = p->alpha;
+      }
+    }
+  }
+}
+
+// Store digest of one picture under its metadata: the store's own digest function is the single source of truth.
+std::vector<std::uint8_t> bottomUpBytes(const perf::Picture& p) {
+  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(p.width) * p.height * 16);
+  std::size_t at = 0;
+  for (std::int64_t y = static_cast<std::int64_t>(p.height) - 1; y >= 0; --y) {
+    const float* row = &p.rgba[static_cast<std::size_t>(y) * p.width * 4];
+    std::memcpy(&bytes[at], row, static_cast<std::size_t>(p.width) * 16);
+    at += static_cast<std::size_t>(p.width) * 16;
+  }
+  return bytes;
+}
+
+ma::FrameMeta frameMeta(const RoleTime& r, std::int64_t ordinal) {
+  ma::FrameMeta m;
+  m.role = r.name;
+  m.frame = ordinal;
+  m.rangeFirst = r.k0;
+  m.rangeLast = r.k0 + r.n - 1;
+  const Q t = r.te[static_cast<std::size_t>(frameIndex(r, ordinal))];
+  m.time = ma::Rational{t.n, t.d};
+  m.timeOrigin = ma::Rational{0, 1};
+  m.fps = ma::Rational{r.rate.n, r.rate.d};
+  m.par = ma::Rational{r.par.n, r.par.d};
+  m.view = "main";
+  m.proxy[0] = ma::Rational{1, 1};
+  m.proxy[1] = ma::Rational{1, 1};
+  m.format[0] = 0;
+  m.format[1] = 0;
+  m.format[2] = r.width;
+  m.format[3] = r.height;
+  m.bbox[0] = 0;
+  m.bbox[1] = 0;
+  m.bbox[2] = r.width;
+  m.bbox[3] = r.height;
+  m.channels = "RGBA";
+  return m;
+}
+
+store::Role storeRole(perf::Role r) { return r == perf::Role::Target ? store::Role::Target : store::Role::Source; }
+
+ma::Digest digestPicture(const store::InputKey& key, const ma::FrameMeta& meta, const perf::Picture& picture) {
+  const std::vector<std::uint8_t> le = bottomUpBytes(picture);
+  store::InputReader reader = [&](const store::InputKey&, store::FrameConsumer& c) {
+    c.image(meta);
+    c.pixels(le.data(), static_cast<std::size_t>(picture.width) * picture.height);
+  };
+  return store::digestInput(key, reader);
+}
+
+// Ordering for the digest maps.
+struct KeyLess {
+  bool operator()(const store::InputKey& a, const store::InputKey& b) const {
+    if (a.role != b.role) return a.role < b.role;
+    if (a.frame != b.frame) return a.frame < b.frame;
+    return a.view < b.view;
+  }
+};
+
+// The engine's identity: at Analyse it records every full frame; at render it verifies against the saved digests and metadata.
+class AeIdentity : public perf::InputIdentity {
+ public:
+  AeIdentity(const RoleTime& target, const RoleTime& source) : target_(target), source_(source) {}
+  // Render mode: the saved digests and the saved metadata of every input the render may read.
+  std::map<store::InputKey, ma::Digest, KeyLess> expected;
+  std::map<store::InputKey, ma::FrameMeta, KeyLess> metas;
+  bool record(perf::Role role, std::int64_t frame, const perf::Picture& picture, std::string& error) override {
+    try {
+      store::InputKey key;
+      key.role = storeRole(role);
+      key.frame = frame;
+      key.view = "main";
+      const RoleTime& r = role == perf::Role::Target ? target_ : source_;
+      recorded[key] = digestPicture(key, frameMeta(r, frame), picture);
+      return true;
+    } catch (const std::exception& e) {
+      error = e.what();
+      return false;
+    }
+  }
+  bool verify(perf::Role role, std::int64_t frame, const perf::Picture& picture) override {
+    store::InputKey key;
+    key.role = storeRole(role);
+    key.frame = frame;
+    key.view = "main";
+    const auto ex = expected.find(key);
+    if (ex == expected.end()) return false;
+    const auto mt = metas.find(key);
+    if (mt == metas.end()) return false;
+    return digestPicture(key, mt->second, picture) == ex->second;
+  }
+  std::map<store::InputKey, ma::Digest, KeyLess> recorded;
+
+ private:
+  const RoleTime& target_;
+  const RoleTime& source_;
+};
+
+// In-memory slot storage for fractional samples. The reserve preflight uses the physical memory the system reports.
+class MemorySlots : public perf::SlotStore {
+ public:
+  bool reserve(std::uint64_t bytes, std::string& error) override {
+    MEMORYSTATUSEX mem;
+    mem.dwLength = sizeof mem;
+    if (!GlobalMemoryStatusEx(&mem)) {
+      error = "unavailable";
+      return false;
+    }
+    if (bytes > mem.ullAvailPhys / 2) {
+      error = "insufficient";
+      return false;
+    }
+    return true;
+  }
+  bool put(std::uint32_t slot, const std::uint8_t* bytes, std::size_t size, std::string& error) override {
+    try {
+      slots_[slot].assign(bytes, bytes + size);
+      return true;
+    } catch (const std::bad_alloc&) {
+      error = "out of memory";
+      return false;
+    }
+  }
+  bool get(std::uint32_t slot, std::vector<std::uint8_t>& bytes, std::string& error) override {
+    const auto it = slots_.find(slot);
+    if (it == slots_.end()) {
+      error = "missing";
+      return false;
+    }
+    bytes = it->second;
+    return true;
+  }
+  std::map<std::uint32_t, std::vector<std::uint8_t>> slots_;
+};
+
+// Reads one native frame of a role through the AEGP render chain. Receipts are checked in on every path. UI thread only.
+class AeFrameReader : public perf::FrameReader {
+ public:
+  AeFrameReader(SPBasicSuite* basic, const RoleTime& target, const RoleTime& source, AEGP_EffectRefH effect, AnalyzeProgress& progress,
+                std::atomic<bool>& cancelFlag, std::atomic<std::uint64_t>& done, std::uint64_t total)
+      : basic_(basic), target_(target), source_(source), effect_(effect), progress_(progress), cancelFlag_(cancelFlag), done_(done), total_(total) {}
+
+  bool read(perf::Role role, std::int64_t frame, perf::Picture& out, std::string& error) override {
+    try {
+      const RoleTime& r = role == perf::Role::Target ? target_ : source_;
+      const std::int64_t i = frameIndex(r, frame);
+      if (progress_.pump(done_.load(), total_)) {
+        cancelFlag_.store(true);
+        error = "cancelled";
+        return false;
+      }
+      SuiteRef<AEGP_RenderSuite5> render(basic_, kAEGPRenderSuite, kAEGPRenderSuiteVersion5);
+      SuiteRef<AEGP_LayerRenderOptionsSuite2> opts(basic_, kAEGPLayerRenderOptionsSuite, kAEGPLayerRenderOptionsSuiteVersion2);
+      SuiteRef<AEGP_WorldSuite3> world(basic_, kAEGPWorldSuite, kAEGPWorldSuiteVersion3);
+      if (!render || !opts || !world) refuse("the AEGP render suites are unavailable in this After Effects build");
+
+      AEGP_LayerRenderOptionsH options = nullptr;
+      if (role == perf::Role::Target) {
+        ck(opts->AEGP_NewFromLayer(g_pluginId, target_.layer, &options), "AEGP_NewFromLayer(Target)");
+      } else {
+        ck(opts->AEGP_NewFromUpstreamOfEffect(g_pluginId, effect_, &options), "AEGP_NewFromUpstreamOfEffect(Source)");
+      }
+      struct OptsGuard {
+        const AEGP_LayerRenderOptionsSuite2* s;
+        AEGP_LayerRenderOptionsH h;
+        ~OptsGuard() {
+          if (h) s->AEGP_Dispose(h);
+        }
+      } optsGuard{opts.get(), options};
+
+      ck(opts->AEGP_SetTime(options, r.compTime[static_cast<std::size_t>(i)]), "AEGP_SetTime");
+      ck(opts->AEGP_SetWorldType(options, AEGP_WorldType_32), "AEGP_SetWorldType");
+      ck(opts->AEGP_SetDownsampleFactor(options, 1, 1), "AEGP_SetDownsampleFactor");
+
+      AEGP_FrameReceiptH receipt = nullptr;
+      ck(render->AEGP_RenderAndCheckoutLayerFrame(options, nullptr, nullptr, &receipt), "AEGP_RenderAndCheckoutLayerFrame");
+      struct ReceiptGuard {
+        const AEGP_RenderSuite5* s;
+        AEGP_FrameReceiptH h;
+        ~ReceiptGuard() {
+          if (h) s->AEGP_CheckinFrame(h);
+        }
+      } receiptGuard{render.get(), receipt};
+      AEGP_WorldH worldH = nullptr;
+      ck(render->AEGP_GetReceiptWorld(receipt, &worldH), "AEGP_GetReceiptWorld");
+      AEGP_WorldType type = AEGP_WorldType_8;
+      ck(world->AEGP_GetType(worldH, &type), "AEGP_GetType(world)");
+      A_long wl = 0, hl = 0;
+      ck(world->AEGP_GetSize(worldH, &wl, &hl), "AEGP_GetSize(world)");
+      if (static_cast<std::int64_t>(wl) != r.width || static_cast<std::int64_t>(hl) != r.height)
+        refuse(r.name + " frame " + std::to_string(frame) + " is " + std::to_string(wl) + "x" + std::to_string(hl) +
+               " but the analysed native layer is " + std::to_string(r.width) + "x" + std::to_string(r.height) +
+               "; reduced resolution or cropped regions are unsupported");
+      A_u_long rowbytes = 0;
+      ck(world->AEGP_GetRowBytes(worldH, &rowbytes), "AEGP_GetRowBytes");
+      void* base = nullptr;
+      if (type == AEGP_WorldType_8) {
+        PF_Pixel8* p = nullptr;
+        ck(world->AEGP_GetBaseAddr8(worldH, &p), "AEGP_GetBaseAddr8");
+        base = p;
+      } else if (type == AEGP_WorldType_16) {
+        PF_Pixel16* p = nullptr;
+        ck(world->AEGP_GetBaseAddr16(worldH, &p), "AEGP_GetBaseAddr16");
+        base = p;
+      } else {
+        PF_PixelFloat* p = nullptr;
+        ck(world->AEGP_GetBaseAddr32(worldH, &p), "AEGP_GetBaseAddr32");
+        base = p;
+      }
+      if (!base) refuse(r.name + " frame " + std::to_string(frame) + " has no pixels from the host");
+      worldToPicture(type, base, static_cast<std::uint32_t>(rowbytes), static_cast<std::uint32_t>(wl), static_cast<std::uint32_t>(hl), out);
+      done_.fetch_add(1);
+      return true;
+    } catch (const Refusal& r) {
+      error = r.what();
+      return false;
+    }
+  }
+
+ private:
+  SPBasicSuite* basic_;
+  const RoleTime& target_;
+  const RoleTime& source_;
+  AEGP_EffectRefH effect_;
+  AnalyzeProgress& progress_;
+  std::atomic<bool>& cancelFlag_;
+  std::atomic<std::uint64_t>& done_;
+  std::uint64_t total_;
+};
+
+// The effect instance found again from the captured identity (project -> comp -> layer -> effect with this Detect cuts stream).
+struct Reacquired {
+  AEGP_LayerH layer = nullptr;
+  AEGP_CompH comp = nullptr;
+  AEGP_EffectRefH effect = nullptr;
+};
+
+Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
+  SuiteRef<AEGP_ProjSuite6> proj(basic, kAEGPProjSuite, kAEGPProjSuiteVersion6);
+  SuiteRef<AEGP_ItemSuite9> item(basic, kAEGPItemSuite, kAEGPItemSuiteVersion9);
+  SuiteRef<AEGP_CompSuite13> cmp(basic, kAEGPCompSuite, kAEGPCompSuiteVersion13);
+  SuiteRef<AEGP_LayerSuite9> lay(basic, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
+  SuiteRef<AEGP_EffectSuite5> effectS(basic, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
+  SuiteRef<AEGP_StreamSuite7> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  if (!proj || !item || !cmp || !lay || !effectS || !stream) refuse("the AEGP project suites are unavailable in this After Effects build");
+
+  A_long numProjects = 0;
+  ck(proj->AEGP_GetNumProjects(&numProjects), "AEGP_GetNumProjects");
+  Reacquired found;
+  int matches = 0;
+  for (A_long p = 0; p < numProjects; ++p) {
+    AEGP_ProjectH projH = nullptr;
+    ck(proj->AEGP_GetProjectByIndex(p, &projH), "AEGP_GetProjectByIndex");
+    AEGP_ItemH prev = nullptr, next = nullptr;
+    for (;;) {
+      ck(item->AEGP_GetNextProjItem(projH, prev, &next), "AEGP_GetNextProjItem");
+      if (!next) break;
+      prev = next;
+      AEGP_ItemType type = AEGP_ItemType_NONE;
+      ck(item->AEGP_GetItemType(next, &type), "AEGP_GetItemType");
+      A_long id = 0;
+      ck(item->AEGP_GetItemID(next, &id), "AEGP_GetItemID");
+      if (type != AEGP_ItemType_COMP || id != u.compItemId) continue;
+      AEGP_CompH c = nullptr;
+      ck(cmp->AEGP_GetCompFromItem(next, &c), "AEGP_GetCompFromItem");
+      A_long layers = 0;
+      ck(lay->AEGP_GetCompNumLayers(c, &layers), "AEGP_GetCompNumLayers");
+      for (A_long li = 0; li < layers; ++li) {
+        AEGP_LayerH lh = nullptr;
+        ck(lay->AEGP_GetCompLayerByIndex(c, li, &lh), "AEGP_GetCompLayerByIndex");
+        AEGP_LayerIDVal lid = 0;
+        ck(lay->AEGP_GetLayerID(lh, &lid), "AEGP_GetLayerID");
+        if (lid != u.layerId) continue;
+        A_long effects = 0;
+        ck(effectS->AEGP_GetLayerNumEffects(lh, &effects), "AEGP_GetLayerNumEffects");
+        for (A_long ei = 0; ei < effects; ++ei) {
+          AEGP_EffectRefH eh = nullptr;
+          ck(effectS->AEGP_GetLayerEffectByIndex(g_pluginId, lh, ei, &eh), "AEGP_GetLayerEffectByIndex");
+          AEGP_StreamRefH st = nullptr;
+          int32_t sid = 0;
+          const bool ok = eh && stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eh, ma2::kParamDetectCuts, &st) == A_Err_NONE && st &&
+                          stream->AEGP_GetUniqueStreamID(st, &sid) == A_Err_NONE;
+          if (st) stream->AEGP_DisposeStream(st);
+          if (ok && sid == u.detectCutsStreamId) {
+            ++matches;
+            found.layer = lh;
+            found.comp = c;
+            if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
+            found.effect = eh;
+          } else if (eh) {
+            effectS->AEGP_DisposeEffect(eh);
+          }
+        }
+      }
+    }
+  }
+  if (matches == 0) {
+    if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
+    refuse("the Motion Align 2 effect could not be found again; open the effect controls and press Analyse again");
+  }
+  if (matches > 1) {
+    if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
+    refuse("more than one Motion Align 2 effect matches this instance; Analyse refused as ambiguous");
+  }
+  return found;
+}
+
+// Layer-time checkout times share one exact scale (frozen makeCoTime, roles unchanged).
+struct CoTime {
+  A_long time = 0, step = 0;
+  A_u_long scale = 1;
+};
+CoTime makeCoTime(const Q& te, const Q& fd) {
+  const std::int64_t g = gcd64(te.d, fd.d);
+  std::int64_t L;
+  if (mulOv(te.d / g, fd.d, L) || L <= 0 || L > static_cast<std::int64_t>(std::numeric_limits<A_u_long>::max()))
+    refuse("a frame time is not representable at a common host time scale");
+  std::int64_t t, st;
+  if (mulOv(te.n, L / te.d, t) || mulOv(fd.n, L / fd.d, st) || t > std::numeric_limits<A_long>::max() || t < std::numeric_limits<A_long>::min() ||
+      st > std::numeric_limits<A_long>::max() || st <= 0)
+    refuse("a frame time does not fit the host time range at its exact scale");
+  CoTime c;
+  c.time = static_cast<A_long>(t);
+  c.step = static_cast<A_long>(st);
+  c.scale = static_cast<A_u_long>(L);
+  return c;
+}
+
+// The recipe is text: "start=<q>\nend=<q>\ntarget=<meta>\ndonor=<ordinal>;<layer time>;<frame duration>;<meta>\n..."
+std::string encodeMeta(const ma::FrameMeta& m) {
+  std::ostringstream s;
+  s << m.role << "," << m.frame << "," << m.rangeFirst << "," << m.rangeLast << "," << m.time.num << "/" << m.time.den << ","
+    << m.timeOrigin.num << "/" << m.timeOrigin.den << "," << m.fps.num << "/" << m.fps.den << "," << m.par.num << "/" << m.par.den << ","
+    << m.view << "," << m.proxy[0].num << "/" << m.proxy[0].den << "," << m.proxy[1].num << "/" << m.proxy[1].den << ","
+    << m.format[0] << "," << m.format[1] << "," << m.format[2] << "," << m.format[3] << "," << m.bbox[0] << "," << m.bbox[1] << ","
+    << m.bbox[2] << "," << m.bbox[3] << "," << m.channels;
+  return s.str();
+}
+std::vector<std::string> split(const std::string& s, char sep) {
+  std::vector<std::string> out;
+  std::string cur;
+  for (char c : s) {
+    if (c == sep) {
+      out.push_back(cur);
+      cur.clear();
+    } else {
+      cur.push_back(c);
+    }
+  }
+  out.push_back(cur);
+  return out;
+}
+ma::Rational parseRat(const std::string& s) {
+  const Q q = qParse(s);
+  return ma::Rational{q.n, q.d};
+}
+ma::FrameMeta decodeMeta(const std::string& line) {
+  const std::vector<std::string> f = split(line, ',');
+  if (f.size() != 20) refuse("the saved result has a damaged frame record");
+  ma::FrameMeta m;
+  m.role = f[0];
+  m.frame = std::stoll(f[1]);
+  m.rangeFirst = std::stoll(f[2]);
+  m.rangeLast = std::stoll(f[3]);
+  m.time = parseRat(f[4]);
+  m.timeOrigin = parseRat(f[5]);
+  m.fps = parseRat(f[6]);
+  m.par = parseRat(f[7]);
+  m.view = f[8];
+  m.proxy[0] = parseRat(f[9]);
+  m.proxy[1] = parseRat(f[10]);
+  for (int i = 0; i < 4; ++i) m.format[i] = std::stoll(f[11 + i]);
+  for (int i = 0; i < 4; ++i) m.bbox[i] = std::stoll(f[15 + i]);
+  m.channels = f[19];
+  return m;
+}
+
+struct AnalyseOutcome {
+  std::string message;
+  bool uncertain = false;
+};
+
+AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity& ui) {
+  const Options opt = readOptions(params);
+  if (in->downsample_x.num != in->downsample_x.den || in->downsample_y.num != in->downsample_y.den)
+    refuse("the composition is not at Full resolution; set Resolution to Full before Analyse (the analysis needs native pixels)");
+
+  const Reacquired re = reacquire(in->pica_basicP, ui);
+  struct EffGuard {
+    SPBasicSuite* basic;
+    AEGP_EffectRefH h;
+    ~EffGuard() {
+      if (h) {
+        SuiteRef<AEGP_EffectSuite5> es(basic, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
+        if (es) es->AEGP_DisposeEffect(h);
+      }
+    }
+  } effGuard{in->pica_basicP, re.effect};
+
+  SuiteRef<AEGP_StreamSuite7> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_LayerSuite9> lay(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
+  if (!stream || !lay) refuse("the AEGP stream or layer suite is unavailable in this After Effects build");
+
+  // Target picker: the layer's own stage. Read from this instance's picker stream (no PFInterfaceSuite1 here).
+  AEGP_StreamRefH targetStream = nullptr;
+  ck(stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, re.effect, ma2::kParamTarget, &targetStream), "AEGP_GetNewEffectStreamByIndex(Target)");
+  struct StreamGuard {
+    const AEGP_StreamSuite7* s;
+    AEGP_StreamRefH h;
+    ~StreamGuard() {
+      if (h) s->AEGP_DisposeStream(h);
+    }
+  } streamGuard{stream.get(), targetStream};
+  AEGP_StreamValue2 val;
+  std::memset(&val, 0, sizeof val);
+  AEGP_LayerParamStage stage = AEGP_LayerParamStage_SOURCE;
+  ck(stream->AEGP_GetStreamLayerParamAndStageValue(g_pluginId, targetStream, &val, &stage), "AEGP_GetStreamLayerParamAndStageValue(Target)");
+  const AEGP_LayerIDVal targetId = val.val.layer_id;
+  stream->AEGP_DisposeStreamValue(&val);
+  if (targetId == AEGP_LayerIDVal_NONE) refuse("no Target layer is chosen; pick the original Target layer in the Target parameter");
+  if (stage != AEGP_LayerParamStage_SOURCE) refuse("the Target layer's stage must be \"Source\" (masks and effects are not supported)");
+  AEGP_LayerIDVal sourceId = 0;
+  ck(lay->AEGP_GetLayerID(re.layer, &sourceId), "AEGP_GetLayerID(Source)");
+  if (targetId == sourceId) refuse("the Target layer is the layer that carries this effect; choose a different layer");
+  AEGP_LayerH targetLayer = nullptr;
+  if (lay->AEGP_GetLayerFromLayerID(re.comp, targetId, &targetLayer) != A_Err_NONE || !targetLayer)
+    refuse("the chosen Target layer is not in this composition");
+
+  AnalyzeProgress progress(in);
+  progress.pump(0, 1, true);
+  RoleTime tg = resolveRole(in->pica_basicP, targetLayer, "target");
+  RoleTime sg = resolveRole(in->pica_basicP, re.layer, "source");
+  if (tg.compItemId != sg.compItemId) refuse("the Target layer belongs to another composition");
+
+  // Engine timelines: one row per native frame of each role.
+  perf::Timeline targetT, sourceT;
+  targetT.start = tg.k0;
+  targetT.fps = perf::Rate{tg.rate.n, tg.rate.d};
+  targetT.formatWidth = static_cast<std::uint32_t>(tg.width);
+  targetT.formatHeight = static_cast<std::uint32_t>(tg.height);
+  for (std::int64_t i = 0; i < tg.n; ++i) {
+    perf::RowSample row;
+    row.kind = perf::SampleKind::Native;
+    row.ordinal = tg.k0 + i;
+    row.rate = perf::Rate{tg.rate.n, tg.rate.d};
+    row.sourceId = 1;
+    targetT.rows.push_back(row);
+  }
+  sourceT.start = sg.k0;
+  sourceT.fps = perf::Rate{sg.rate.n, sg.rate.d};
+  sourceT.formatWidth = static_cast<std::uint32_t>(sg.width);
+  sourceT.formatHeight = static_cast<std::uint32_t>(sg.height);
+  for (std::int64_t i = 0; i < sg.n; ++i) {
+    perf::RowSample row;
+    row.kind = perf::SampleKind::Native;
+    row.ordinal = sg.k0 + i;
+    row.rate = perf::Rate{sg.rate.n, sg.rate.d};
+    row.sourceId = 2;
+    sourceT.rows.push_back(row);
+  }
+
+  perf::Request request;
+  request.settings.followPerformance = opt.followPerformance;
+  request.settings.detectCuts = opt.detectCuts;
+  request.settings.wholeFrames = opt.keepWhole;
+  request.settings.matchMask = false;
+  request.settings.performance.priority = opt.priority == ma2::kPriorityLips ? perf::Priority::Lips : perf::Priority::Face;
+  for (const auto& p : opt.pairs) request.settings.performance.anchors.push_back(perf::Anchor{p.first, p.second});
+  if (opt.holdEnabled) request.settings.performance.holdAfter = opt.holdFrame;
+  request.settings.performance.sampling = opt.sampling == ma2::kSamplingRifeCuda   ? perf::Sampling::RifeCuda
+                                          : opt.sampling == ma2::kSamplingRifeCpu ? perf::Sampling::RifeCpu
+                                                                                  : perf::Sampling::Whole;
+  request.target = targetT;
+  request.source = sourceT;
+  request.expectedOpenCvDir = "";
+  request.face = perf::appFaceProvision(dataDirectory(), toolsDirectory(), tempDirectory());
+
+  // Progress: total work = every frame read of both roles (the engine reads each once) plus one publication unit.
+  const std::uint64_t total = static_cast<std::uint64_t>(tg.n + sg.n) + 1;
+  std::atomic<bool> cancelFlag{false};
+  std::atomic<std::uint64_t> done{0};
+  AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
+  AeIdentity identity(tg, sg);
+  MemorySlots slots;
+  perf::Hooks hooks;
+  hooks.reader = &reader;
+  hooks.identity = &identity;
+  hooks.slots = &slots;
+  if (opt.sampling != ma2::kSamplingWhole) hooks.rife = perf::makeRifeFactory(dataDirectory(), toolsDirectory() + "\\rife_worker.py");
+  // Solver threads only read this atomic. The UI thread pumps progress and Cancel from the frame reads.
+  hooks.cancelled = [&cancelFlag] { return cancelFlag.load(); };
+  hooks.progress = [](perf::Stage, float) {};
+
+  perf::Analysis analysis;
+  perf::Failure failure;
+  const perf::Status status = perf::analyse(request, hooks, analysis, failure);
+  if (cancelFlag.load() || status == perf::Status::Cancelled) throw Aborted();
+  if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the analysis failed") : failure.message);
+
+  // Publication. The store records, re-reads and re-verifies every input, settings and edit before the switch.
+  store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
+  const std::string text = perf::serializeAnalysis(analysis);
+  job.addPayload("analysis.txt", text.data(), text.size());
+  std::vector<std::string> files = {"analysis.txt"};
+  std::uint32_t expectSlot = 0;
+  for (const auto& kv : slots.slots_) {
+    // Render maps saved file i (after analysis.txt) back to slot i, so the slot keys must be 0..n-1.
+    if (kv.first != expectSlot++) refuse("internal: fractional sample slots are not contiguous");
+    const std::string name = "slot-" + std::to_string(kv.first) + ".rgba";
+    job.addPayload(name, kv.second.data(), kv.second.size());
+    files.push_back(name);
+  }
+
+  store::Snapshot snapshot;
+  snapshot.settings = settingsOf(opt);
+  snapshot.edits = editsOf(opt);
+  snapshot.maskConnected = false;
+  for (std::size_t i = 0; i < analysis.recipes.size(); ++i) {
+    const perf::Recipe& r = analysis.recipes[i];
+    store::OutputRecord rec;
+    rec.frame = r.targetFrame;
+    rec.view = "main";
+    rec.state = store::OutputState::Resolved;
+    rec.files = files;
+    store::InputKey tkey;
+    tkey.role = store::Role::Target;
+    tkey.frame = r.targetFrame;
+    tkey.view = "main";
+    rec.required.push_back(tkey);
+    // Recipe text: the comp-time interval [start, end) of this Target row, then the Target and donor metadata that
+    // the render verifies against. Times are exact "num/den" rationals (comp time).
+    const std::int64_t ti = r.targetFrame - tg.k0;
+    const A_Time cs = tg.compTime[static_cast<std::size_t>(ti)];
+    const Q endQ = qAdd(qFromTime(cs), tg.fd);
+    std::ostringstream recipe;
+    recipe << "start=" << cs.value << "/" << cs.scale << "\n";
+    recipe << "end=" << endQ.n << "/" << endQ.d << "\n";
+    recipe << "target=" << encodeMeta(frameMeta(tg, r.targetFrame)) << "\n";
+    const int donors = r.method == 2 ? 2 : 1;
+    for (int d = 0; d < donors; ++d) {
+      const std::int64_t ordinal = analysis.donorFrames[r.donorIndex[d]];
+      const std::int64_t si = frameIndex(sg, ordinal);
+      const Q lt = sg.te[static_cast<std::size_t>(si)];
+      recipe << "donor=" << ordinal << ";" << qStr(lt) << ";" << qStr(sg.fd) << ";" << encodeMeta(frameMeta(sg, ordinal)) << "\n";
+      store::InputKey skey;
+      skey.role = store::Role::Source;
+      skey.frame = ordinal;
+      skey.view = "main";
+      rec.required.push_back(skey);
+    }
+    const std::string rtext = recipe.str();
+    rec.recipe.assign(rtext.begin(), rtext.end());
+    snapshot.outputs.push_back(rec);
+  }
+
+  // One reader serves both the recording of every input (digests) and the re-verification at publish time.
+  store::InputReader inputReader = [&](const store::InputKey& key, store::FrameConsumer& c) {
+    const perf::Role role = key.role == store::Role::Target ? perf::Role::Target : perf::Role::Source;
+    perf::Picture pic;
+    std::string err;
+    AeFrameReader publishReader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
+    if (!publishReader.read(role, key.frame, pic, err)) refuse(err);
+    const RoleTime& rt = role == perf::Role::Target ? tg : sg;
+    c.image(frameMeta(rt, key.frame));
+    const std::vector<std::uint8_t> le = bottomUpBytes(pic);
+    c.pixels(le.data(), static_cast<std::size_t>(pic.width) * pic.height);
+  };
+  // Record the digest of every input the snapshot depends on (S-2/M-3). Without these the manifest has no inputs and
+  // render verification could never succeed.
+  for (const store::OutputRecord& rec : snapshot.outputs)
+    for (const store::InputKey& key : rec.required) job.recordInput(key, inputReader);
+
+  store::PublishCallbacks callbacks;
+  callbacks.reader = inputReader;
+  callbacks.settings = [&] { return settingsOf(readOptions(params)); };
+  callbacks.edits = [&] { return editsOf(readOptions(params)); };
+  callbacks.maskConnected = [] { return false; };
+  callbacks.cancelled = [&cancelFlag] { return cancelFlag.load(); };
+  callbacks.switchManifest = [&](const std::string& manifestText) {
+    // Reached only after a durable publication. The previous manifest is kept if this fails.
+    SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+    if (!hs) return false;
+    PF_Handle* slot = &params[ma2::kParamState]->u.arb_d.value;
+    if (!*slot) {
+      *slot = newHandleText(hs.get(), std::string());
+      if (!*slot) return false;
+    }
+    if (hs->host_resize_handle(static_cast<A_HandleSize>(manifestText.size()), slot) != PF_Err_NONE) return false;
+    void* dst = hs->host_lock_handle(*slot);
+    if (!dst) return false;
+    std::memcpy(dst, manifestText.data(), manifestText.size());
+    hs->host_unlock_handle(*slot);
+    params[ma2::kParamState]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+    return true;
+  };
+  job.publish(snapshot, callbacks);
+  progress.pump(total, total, true);
+  progress.finish();
+
+  AnalyseOutcome out;
+  out.message = "Analysed " + std::to_string(analysis.recipes.size()) + " Target frame(s)";
+  return out;
+}
+
+// ======================================================================================================================
+// E. SmartFX render
+// ======================================================================================================================
+// A checked-out result. Checked in on every exit (PF_CHECKIN_PARAM).
+struct ParamCheckout {
+  PF_InData* in;
+  PF_ParamDef def{};
+  bool held = false;
+  explicit ParamCheckout(PF_InData* i) : in(i) {}
+  ~ParamCheckout() {
+    if (held) PF_CHECKIN_PARAM(in, &def);
+  }
+  ParamCheckout(const ParamCheckout&) = delete;
+  ParamCheckout& operator=(const ParamCheckout&) = delete;
+  PF_Err get(int index, A_long time, A_long step, A_u_long scale) {
+    const PF_Err e = PF_CHECKOUT_PARAM(in, index, time, step, scale, &def);
+    held = (e == PF_Err_NONE);
+    return e;
+  }
+};
+
+// The render plan of one frame, immutable and owned by the pre-render data.
+struct DonorPlan {
+  std::int64_t ordinal = 0;
+  Q layerTime, frameDuration;
+  ma::FrameMeta meta;
+};
+struct RenderPlan {
+  store::Manifest active;                 // the parsed active snapshot (immutable)
+  store::OutputRecord row;                // the matched Target row
+  ma::FrameMeta targetMeta;               // saved Target metadata for the row
+  std::vector<DonorPlan> donors;          // solved donors of the row, in recipe order
+  bool passthrough = false;               // no analysed row at this time: the Source is shown unchanged
+};
+
+// Parses the recipe text of a row into its comp-time interval, Target metadata and donor records.
+void parseRecipe(const store::OutputRecord& rec, Q& start, Q& end, ma::FrameMeta& targetMeta, std::vector<DonorPlan>& donors) {
+  const std::string text(rec.recipe.begin(), rec.recipe.end());
+  for (const std::string& line : split(text, '\n')) {
+    if (line.empty()) continue;
+    if (line.rfind("start=", 0) == 0) start = qParse(line.substr(6));
+    else if (line.rfind("end=", 0) == 0) end = qParse(line.substr(4));
+    else if (line.rfind("target=", 0) == 0) targetMeta = decodeMeta(line.substr(7));
+    else if (line.rfind("donor=", 0) == 0) {
+      const std::vector<std::string> f = split(line.substr(6), ';');
+      if (f.size() != 4) refuse("the saved result has a damaged donor record");
+      DonorPlan d;
+      d.ordinal = std::stoll(f[0]);
+      d.layerTime = qParse(f[1]);
+      d.frameDuration = qParse(f[2]);
+      d.meta = decodeMeta(f[3]);
+      donors.push_back(d);
+    }
+  }
+}
+
+PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
+  (void)out;
+  auto plan = std::make_unique<RenderPlan>();
+  std::string manifestText;
+  {
+    ParamCheckout co(in);
+    const PF_Err e = co.get(ma2::kParamState, in->current_time, in->time_step, in->time_scale);
+    if (e != PF_Err_NONE) refuse("the Motion Align 2 result could not be checked out (host error " + std::to_string(static_cast<int>(e)) + ")");
+    SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+    if (!hs) refuse("the handle suite is unavailable");
+    manifestText = readHandleText(hs.get(), co.def.u.arb_d.value);
+  }
+  if (manifestText.empty()) refuse("Shiftloom Motion Align 2: no analysis yet; press Analyse");
+  try {
+    plan->active = store::parseManifest(manifestText);
+  } catch (const store::StoreError& err) {
+    refuse(store::renderFailureText(store::Kind::MotionAlign, in->current_time, err.reason()));
+  }
+  if (in->time_scale == 0) refuse("the host reported time scale 0");
+  const Q now = qMake(in->current_time, in->time_scale);
+
+  // The analysed row whose recorded comp-time interval holds the current time. Outside every row the Source passes through.
+  const store::OutputRecord* match = nullptr;
+  ma::FrameMeta targetMeta;
+  for (const store::OutputRecord& rec : plan->active.snapshot.outputs) {
+    Q s = Q{}, e = Q{};
+    ma::FrameMeta tm;
+    std::vector<DonorPlan> ds;
+    parseRecipe(rec, s, e, tm, ds);
+    if (!qLess(now, s) && qLess(now, e)) {
+      match = &rec;
+      targetMeta = tm;
+      plan->donors = ds;
+      break;
+    }
+  }
+
+  const PF_LRect rq = x->input->output_request.rect;
+  const PF_LRect full = {0, 0, in->width, in->height};
+  PF_LRect res;
+  res.left = std::max<A_long>(rq.left, full.left);
+  res.top = std::max<A_long>(rq.top, full.top);
+  res.right = std::min<A_long>(rq.right, full.right);
+  res.bottom = std::min<A_long>(rq.bottom, full.bottom);
+  if (res.right < res.left) res.right = res.left;
+  if (res.bottom < res.top) res.bottom = res.top;
+
+  if (!match) {
+    // Outside every analysed row: the Source passes through unchanged (perf render contract).
+    plan->passthrough = true;
+    PF_RenderRequest req = x->input->output_request;
+    req.rect = full;
+    PF_CheckoutResult cr;
+    std::memset(&cr, 0, sizeof cr);
+    const PF_Err e = x->cb->checkout_layer(in->effect_ref, ma2::kParamInput, 4, &req, in->current_time, in->time_step, in->time_scale, &cr);
+    if (e != PF_Err_NONE) refuse("the Source frame could not be requested (host error " + std::to_string(static_cast<int>(e)) + ")");
+  } else {
+    plan->row = *match;
+    plan->targetMeta = targetMeta;
+    // Current Target at the current time (checkout id 1), then every solved donor at its layer time (ids 2 and 3).
+    PF_RenderRequest treq = x->input->output_request;
+    treq.rect = full;
+    PF_CheckoutResult tr;
+    std::memset(&tr, 0, sizeof tr);
+    const PF_Err te = x->cb->checkout_layer(in->effect_ref, ma2::kParamTarget, 1, &treq, in->current_time, in->time_step, in->time_scale, &tr);
+    if (te != PF_Err_NONE) refuse("the Target layer could not be requested (host error " + std::to_string(static_cast<int>(te)) + ")");
+    for (std::size_t d = 0; d < plan->donors.size() && d < 2; ++d) {
+      const CoTime ct = makeCoTime(plan->donors[d].layerTime, plan->donors[d].frameDuration);
+      PF_RenderRequest dreq = x->input->output_request;
+      dreq.rect = full;  // the full native donor: reconstruction reads the whole frame
+      PF_CheckoutResult dr;
+      std::memset(&dr, 0, sizeof dr);
+      const PF_Err de = x->cb->checkout_layer(in->effect_ref, ma2::kParamInput, static_cast<A_long>(2 + d), &dreq, ct.time, ct.step, ct.scale, &dr);
+      if (de != PF_Err_NONE) refuse("a Source donor frame could not be requested (host error " + std::to_string(static_cast<int>(de)) + ")");
+    }
+  }
+  x->output->result_rect = res;
+  x->output->max_result_rect = full;
+  x->output->solid = FALSE;
+  x->output->flags = 0;
+  x->output->pre_render_data = plan.release();
+  x->output->delete_pre_render_data_func = [](void* p) { delete static_cast<RenderPlan*>(p); };
+  return PF_Err_NONE;
+}
+
+// A checked-out layer, checked back in on every exit.
+struct LayerPix {
+  PF_InData* in;
+  PF_SmartRenderCallbacks* cb;
+  A_long id;
+  PF_EffectWorld* w = nullptr;
+  bool held = false;
+  LayerPix(PF_InData* i, PF_SmartRenderCallbacks* c, A_long idv) : in(i), cb(c), id(idv) {}
+  ~LayerPix() {
+    if (held) cb->checkin_layer_pixels(in->effect_ref, id);
+  }
+  LayerPix(const LayerPix&) = delete;
+  LayerPix& operator=(const LayerPix&) = delete;
+  void get() {
+    const PF_Err e = cb->checkout_layer_pixels(in->effect_ref, id, &w);
+    held = (e == PF_Err_NONE);
+    if (e != PF_Err_NONE) refuse("checking out layer pixels failed (host error " + std::to_string(static_cast<int>(e)) + ")");
+  }
+};
+
+// The format of a checked-out world. Only ARGB 8/16/32-bpc is supported.
+AEGP_WorldType worldType(SPBasicSuite* basic, const PF_EffectWorld* w) {
+  SuiteRef<PF_WorldSuite2> ws(basic, kPFWorldSuite, kPFWorldSuiteVersion2);
+  if (!ws) refuse("the PF World Suite v2 is unavailable");
+  PF_PixelFormat pf = PF_PixelFormat_INVALID;
+  if (ws->PF_GetPixelFormat(const_cast<PF_EffectWorld*>(w), &pf) != PF_Err_NONE) refuse("could not read the pixel format of a checked-out world");
+  if (pf == PF_PixelFormat_ARGB32) return AEGP_WorldType_8;
+  if (pf == PF_PixelFormat_ARGB64) return AEGP_WorldType_16;
+  if (pf == PF_PixelFormat_ARGB128) return AEGP_WorldType_32;
+  refuse("the checked-out world has an unsupported pixel format (only ARGB 8/16/32-bpc is supported)");
+}
+
+// Reads a checked-out world as a top-down Picture.
+perf::Picture pictureOf(SPBasicSuite* basic, const PF_EffectWorld* w) {
+  if (!w || !w->data) refuse("the host returned no pixels");
+  perf::Picture p;
+  worldToPicture(worldType(basic, w), w->data, static_cast<std::uint32_t>(w->rowbytes), static_cast<std::uint32_t>(w->width),
+                 static_cast<std::uint32_t>(w->height), p);
+  return p;
+}
+
+// Engine reader for render: the checked-out inputs of this frame only. No host calls: the worlds are already checked out.
+class RenderFrameReader : public perf::FrameReader {
+ public:
+  RenderFrameReader(SPBasicSuite* basic, const PF_EffectWorld* target, const PF_EffectWorld* d0, const PF_EffectWorld* d1,
+                    const std::int64_t d0Ordinal, const std::int64_t d1Ordinal)
+      : basic_(basic), target_(target), d0_(d0), d1_(d1), d0Ord_(d0Ordinal), d1Ord_(d1Ordinal) {}
+  bool read(perf::Role role, std::int64_t frame, perf::Picture& out, std::string& error) override {
+    try {
+      if (role == perf::Role::Target) {
+        out = pictureOf(basic_, target_);
+        return true;
+      }
+      if (frame == d0Ord_ && d0_) {
+        out = pictureOf(basic_, d0_);
+        return true;
+      }
+      if (frame == d1Ord_ && d1_) {
+        out = pictureOf(basic_, d1_);
+        return true;
+      }
+      error = "a Source frame that the saved result does not record was requested";
+      return false;
+    } catch (const Refusal& r) {
+      error = r.what();
+      return false;
+    }
+  }
+
+ private:
+  SPBasicSuite* basic_;
+  const PF_EffectWorld* target_;
+  const PF_EffectWorld* d0_;
+  const PF_EffectWorld* d1_;
+  std::int64_t d0Ord_, d1Ord_;
+};
+
+// Verification reader for the store: the same checked-out pixels, identified by key.
+void writeOutput(SPBasicSuite* basic, PF_SmartRenderCallbacks* cb, PF_InData* in, const perf::Picture& pic) {
+  PF_EffectWorld* outW = nullptr;
+  const PF_Err e = cb->checkout_output(in->effect_ref, &outW);
+  if (e != PF_Err_NONE || !outW || !outW->data) refuse("the output buffer could not be checked out");
+  const AEGP_WorldType type = worldType(basic, outW);
+  const std::int64_t w = std::min<std::int64_t>(outW->width, pic.width), h = std::min<std::int64_t>(outW->height, pic.height);
+  for (std::int64_t y = 0; y < h; ++y) {
+    std::uint8_t* row = static_cast<std::uint8_t*>(static_cast<void*>(outW->data)) + y * static_cast<std::ptrdiff_t>(outW->rowbytes);
+    for (std::int64_t x = 0; x < w; ++x) {
+      const float* s = &pic.rgba[static_cast<std::size_t>(y * pic.width + x) * 4];
+      if (type == AEGP_WorldType_8) {
+        PF_Pixel8* o = reinterpret_cast<PF_Pixel8*>(row) + x;
+        o->alpha = static_cast<A_u_char>(std::clamp(s[3], 0.0f, 1.0f) * 255.0f + 0.5f);
+        o->red = static_cast<A_u_char>(std::clamp(s[0], 0.0f, 1.0f) * 255.0f + 0.5f);
+        o->green = static_cast<A_u_char>(std::clamp(s[1], 0.0f, 1.0f) * 255.0f + 0.5f);
+        o->blue = static_cast<A_u_char>(std::clamp(s[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+      } else if (type == AEGP_WorldType_16) {
+        PF_Pixel16* o = reinterpret_cast<PF_Pixel16*>(row) + x;
+        o->alpha = static_cast<A_u_short>(std::clamp(s[3], 0.0f, 1.0f) * 32768.0f + 0.5f);
+        o->red = static_cast<A_u_short>(std::clamp(s[0], 0.0f, 1.0f) * 32768.0f + 0.5f);
+        o->green = static_cast<A_u_short>(std::clamp(s[1], 0.0f, 1.0f) * 32768.0f + 0.5f);
+        o->blue = static_cast<A_u_short>(std::clamp(s[2], 0.0f, 1.0f) * 32768.0f + 0.5f);
+      } else {
+        PF_PixelFloat* o = reinterpret_cast<PF_PixelFloat*>(row) + x;
+        o->alpha = s[3];
+        o->red = s[0];
+        o->green = s[1];
+        o->blue = s[2];
+      }
+    }
+  }
+}
+
+PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
+  (void)out;
+  const RenderPlan* plan = static_cast<const RenderPlan*>(x->input->pre_render_data);
+  if (!plan) refuse("internal: SmartRender ran without PreRender data");
+  SuiteRef<PF_WorldSuite2> wsCheck(in->pica_basicP, kPFWorldSuite, kPFWorldSuiteVersion2);
+  if (!wsCheck) refuse("the PF World Suite v2 is unavailable");
+
+  if (plan->passthrough) {
+    LayerPix src(in, x->cb, 4);
+    src.get();
+    perf::Picture pic = pictureOf(in->pica_basicP, src.w);
+    writeOutput(in->pica_basicP, x->cb, in, pic);
+    return PF_Err_NONE;
+  }
+
+  LayerPix tgt(in, x->cb, 1), d0(in, x->cb, 2), d1(in, x->cb, 3);
+  tgt.get();
+  if (plan->donors.size() > 0) d0.get();
+  if (plan->donors.size() > 1) d1.get();
+  const std::int64_t d0Ord = plan->donors.size() > 0 ? plan->donors[0].ordinal : -1;
+  const std::int64_t d1Ord = plan->donors.size() > 1 ? plan->donors[1].ordinal : -1;
+
+  // Verify through the store (the saved files and every recorded input digest). Any mismatch is the named F-4 / M-5 text.
+  RenderFrameReader engineReader(in->pica_basicP, tgt.w, plan->donors.size() > 0 ? d0.w : nullptr, plan->donors.size() > 1 ? d1.w : nullptr,
+                                 d0Ord, d1Ord);
+  store::InputReader storeReader = [&](const store::InputKey& key, store::FrameConsumer& c) {
+    const PF_EffectWorld* w = nullptr;
+    ma::FrameMeta meta;
+    if (key.role == store::Role::Target) {
+      w = tgt.w;
+      meta = plan->targetMeta;
+    } else {
+      for (const DonorPlan& dp : plan->donors) {
+        if (dp.ordinal != key.frame) continue;
+        meta = dp.meta;
+        w = dp.ordinal == d0Ord ? d0.w : d1.w;
+      }
+    }
+    if (!w) refuse("a required input is not available for this frame");
+    const perf::Picture pic = pictureOf(in->pica_basicP, w);
+    c.image(meta);
+    const std::vector<std::uint8_t> le = bottomUpBytes(pic);
+    c.pixels(le.data(), static_cast<std::size_t>(pic.width) * pic.height);
+  };
+  store::RenderResult verified;
+  try {
+    verified = store::verifyForRender(plan->active, plan->row.frame, "main", false, storeReader);
+  } catch (const store::StoreError& err) {
+    refuse(err.what());
+  }
+  if (verified.files.empty()) refuse("the saved result has no analysis record");
+
+  perf::Analysis analysis;
+  std::string parseError;
+  const std::string analysisText(verified.files[0].begin(), verified.files[0].end());
+  if (!perf::parseAnalysis(analysisText, analysis, parseError)) refuse("the saved analysis is damaged: " + parseError);
+
+  MemorySlots slots;
+  for (std::size_t i = 1; i < verified.files.size(); ++i) {
+    std::string err;
+    if (!slots.put(static_cast<std::uint32_t>(i - 1), verified.files[i].data(), verified.files[i].size(), err))
+      refuse("a saved sample could not be loaded (" + err + ")");
+  }
+
+  // Reconstruction: the shared engine, with the verified frames only.
+  RoleTime dummyT, dummyS;  // identity holds only the saved digests (render mode)
+  AeIdentity identity(dummyT, dummyS);
+  for (const store::InputRecord& ir : plan->active.inputs) identity.expected[ir.key] = ir.digest;
+  for (const DonorPlan& dp : plan->donors) identity.metas[store::InputKey{store::Role::Source, dp.ordinal, "main"}] = dp.meta;
+  identity.metas[store::InputKey{store::Role::Target, plan->row.frame, "main"}] = plan->targetMeta;
+
+  perf::RenderSources sources;
+  sources.reader = &engineReader;
+  sources.identity = &identity;
+  sources.slots = &slots;
+  sources.expectedOpenCvDir = "";
+  perf::Picture result;
+  perf::Failure failure;
+  const perf::Status status = perf::render(analysis, plan->row.frame, sources, result, failure);
+  if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the reconstruction failed") : failure.message);
+  writeOutput(in->pica_basicP, x->cb, in, result);
+  return PF_Err_NONE;
+}
+
+}  // namespace
+
+// ======================================================================================================================
+// D2. Command dispatch and plug-in registration
+// ======================================================================================================================
+namespace {
+
+PF_Err globalSetup(PF_InData* in, PF_OutData* out) {
+  out->my_version = ma2::kEffectVersion;
+  out->out_flags = ma2::kOutFlags;
+  out->out_flags2 = ma2::kOutFlags2;
+  SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+  if (!util) {
+    setMessage(out, "Shiftloom Motion Align 2: the AEGP Utility Suite is unavailable in this After Effects build.");
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+  AEGP_PluginID id = 0;
+  if (util->AEGP_RegisterWithAEGP(nullptr, ma2::kEffectName, &id) != A_Err_NONE) {
+    setMessage(out, "Shiftloom Motion Align 2: could not register with the AEGP layer.");
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+  g_pluginId = id;
+  return PF_Err_NONE;
+}
+
+PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
+  const PF_UserChangedParamExtra* ux = static_cast<const PF_UserChangedParamExtra*>(extra);
+  if (!ux) return PF_Err_NONE;
+  if (ux->param_index == ma2::kParamAnalyze) {
+    SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+    if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+    const UiIdentity ui = readUi(hs.get(), static_cast<PF_Handle>(in->sequence_data));
+    if (!ui.valid) {
+      setStatus(params, ma2::kStRefused);
+      setMessage(out, "Shiftloom Motion Align 2: open the effect controls once, then press Analyse again.");
+      return PF_Err_NONE;
+    }
+    try {
+      const AnalyseOutcome r = analyseNow(in, params, ui);
+      setStatus(params, r.uncertain ? ma2::kStUncertain : ma2::kStAnalysed);
+      diag(r.message);
+    } catch (const Aborted&) {
+      setStatus(params, ma2::kStCancelled);
+    } catch (const Refusal& r) {
+      setStatus(params, ma2::kStRefused);
+      setMessage(out, std::string("Shiftloom Motion Align 2: ") + r.what());
+    } catch (const std::bad_alloc&) {
+      setStatus(params, ma2::kStRefused);
+      setMessage(out, "Shiftloom Motion Align 2: out of memory during Analyse.");
+    } catch (const std::exception& e) {
+      setStatus(params, ma2::kStRefused);
+      setMessage(out, std::string("Shiftloom Motion Align 2: ") + e.what());
+    }
+    return PF_Err_NONE;
+  }
+  // Any other edit: a pending line only when the settings or edits differ from the active snapshot (S-2a). Render unaffected.
+  const A_long sv = params[ma2::kParamStatus]->u.pd.value;
+  if (sv == ma2::kStAnalysed || sv == ma2::kStUncertain || sv == ma2::kStPending) {
+    SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+    if (hs) {
+      const std::string text = readHandleText(hs.get(), params[ma2::kParamState]->u.arb_d.value);
+      if (!text.empty()) {
+        try {
+          const store::Manifest active = store::parseManifest(text);
+          const Options o = readOptions(params);
+          const store::Pending p = store::pendingChanges(active, settingsOf(o), editsOf(o));
+          setStatus(params, (p.edits || p.settings) ? ma2::kStPending : sv);
+        } catch (const std::exception&) {
+          // A damaged or newer manifest is reported at render; Status keeps its value here.
+        }
+      }
+    }
+  }
+  return PF_Err_NONE;
+}
+
+PF_Err entryPoint(PF_Cmd cmd, PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], void* extra) {
+  switch (cmd) {
+    case PF_Cmd_GLOBAL_SETUP:
+      return globalSetup(in_data, out_data);
+    case PF_Cmd_PARAMS_SETUP:
+      return paramsSetup(in_data, out_data);
+    case PF_Cmd_SEQUENCE_SETUP:
+      return sequenceSetup(in_data, out_data);
+    case PF_Cmd_SEQUENCE_RESETUP:
+      return sequenceResetup(in_data, out_data);
+    case PF_Cmd_SEQUENCE_SETDOWN:
+      return sequenceSetdown(in_data);
+    case PF_Cmd_ARBITRARY_CALLBACK:
+      return arbCallback(in_data, out_data, extra);
+    case PF_Cmd_USER_CHANGED_PARAM:
+      return userChangedParam(in_data, out_data, params, extra);
+    case PF_Cmd_EVENT:
+      return handleEvent(in_data, out_data, extra);
+    case PF_Cmd_SMART_PRE_RENDER:
+      return smartPreRender(in_data, out_data, static_cast<PF_PreRenderExtra*>(extra));
+    case PF_Cmd_SMART_RENDER:
+      return smartRender(in_data, out_data, static_cast<PF_SmartRenderExtra*>(extra));
+    case PF_Cmd_RENDER:
+      setMessage(out_data, "Shiftloom Motion Align 2 requires SmartFX rendering (After Effects 26.5 or later).");
+      return PF_Err_BAD_CALLBACK_PARAM;
+    default:
+      return PF_Err_NONE;
+  }
+}
+
+}  // namespace
+
+SHIFTLOOM_MA2_AE_EXPORT PF_Err PluginDataEntryFunction2(PF_PluginDataPtr inPtr, PF_PluginDataCB2 inPluginDataCallBackPtr,
+                                                        SPBasicSuite* inSPBasicSuitePtr, const char* inHostName, const char* inHostVersion) {
+  (void)inSPBasicSuitePtr;
+  (void)inHostName;
+  (void)inHostVersion;
+  PF_Err result = PF_Err_INVALID_CALLBACK;
+  PF_REGISTER_EFFECT_EXT2(inPtr, inPluginDataCallBackPtr, ma2::kEffectName, ma2::kMatchName, ma2::kCategory, AE_RESERVED_INFO, "EffectMain",
+                          "https://shiftloom.invalid/motion-align-2");
+  return result;
+}
+
+SHIFTLOOM_MA2_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], PF_LayerDef* output,
+                                          void* extra) {
+  (void)output;
+  try {
+    return entryPoint(cmd, in_data, out_data, params, extra);
+  } catch (const Aborted&) {
+    return PF_Interrupt_CANCEL;
+  } catch (const Refusal& r) {
+    setMessage(out_data, std::string("Shiftloom Motion Align 2: ") + r.what());
+    return PF_Err_BAD_CALLBACK_PARAM;
+  } catch (const std::bad_alloc&) {
+    return PF_Err_OUT_OF_MEMORY;
+  } catch (const std::exception& e) {
+    setMessage(out_data, std::string("Shiftloom Motion Align 2: ") + e.what());
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  } catch (...) {
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+}
