@@ -704,11 +704,10 @@ void writeOutput(void* instance, double time, const OfxRectI& window, const fr::
                  const fr::Placement& domain) {
   OfxImageClipHandle out = nullptr;
   check(ofx::getClipHandle(g_common, instance, kOutputClip, &out), "Output clip handle");
-  OfxRectD rod{};
-  check(g_common.suites().imageEffect->clipGetRegionOfDefinition(out, time, &rod), "Output region");
-  OfxRectD region = rod;
+  // ponytail: nullptr region asks the host for its default tiled region (at least the effect's ROI,
+  // clipped to the Output RoD) per ofxImageEffect.h clipGetImage; no full-domain query needed.
   OfxPropertySetHandle imageHandle = nullptr;
-  check(g_common.suites().imageEffect->clipGetImage(out, time, &region, &imageHandle), "Output image");
+  check(g_common.suites().imageEffect->clipGetImage(out, time, nullptr, &imageHandle), "Output image");
   ImageGuard guard(g_common, imageHandle);
   const OfxPropertySetHandle props = guard.get();
 

@@ -48,7 +48,8 @@ inline void check(OfxStatus status, const char* what) {
 std::string workerScriptPath();
 
 // Writes `picture` (top-first, placed at `domain`) into the Output clip for the render window at `time`.
-// Pixels outside the window stay untouched. The Output domain must equal the Source domain.
+// Pixels outside the window stay untouched. Tiled renders are supported: the Output domain may cover
+// any subregion; the window must lie within both the Output bounds and the full picture.
 void writeOutput(void* instance, double time, const OfxRectI& window, const fr::Image& picture,
                  const fr::Placement& domain);
 
