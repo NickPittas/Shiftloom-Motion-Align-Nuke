@@ -129,10 +129,15 @@ RifeProfile parseProfile(const std::string& bytes, Backend backend) {
 
   RifeProfile p;
   p.backend = backend;
+  // Schema 2 declares grid and reserve as unsigned 64-bit. The shared JSON
+  // layer holds non-negative integers only (larger literals are refused at
+  // parse), so a non-negative integer is taken as-is without any signed
+  // narrowing; anything else is a malformed record.
   auto positive = [&](const char* key) {
-    const std::int64_t v = r.at(key).asInt();
-    if (v <= 0) throw std::runtime_error("max_padded_grid and reserve_bytes must be above zero");
-    return static_cast<std::uint64_t>(v);
+    const Json& v = r.at(key);
+    if (v.type() != Json::Type::Int || v.asInt() < 0)
+      throw std::runtime_error("max_padded_grid and reserve_bytes must be above zero");
+    return static_cast<std::uint64_t>(v.asInt());
   };
   p.maxPaddedGrid = positive("max_padded_grid");
   p.reserveBytes = positive("reserve_bytes");
@@ -144,11 +149,22 @@ RifeProfile parseProfile(const std::string& bytes, Backend backend) {
   digest("flownet_sha256", p.flownetSha256);
   digest("runtime_lock_sha256", p.runtimeLockSha256);
   digest("manifest_sha256", p.manifestSha256);
-  // Zero, negative, non-finite and unrepresentable deadlines are all refused.
-  const double room = std::chrono::duration<double>(Clock::time_point::max() - Clock::now()).count();
+  // The app refuses zero, negative, non-finite and unrepresentable deadlines
+  // (Duration::try_from_secs_f64, is_zero, Instant::checked_add). The baseline
+  // is now and the only ceiling is representability from there — no arbitrary
+  // fraction of the clock.
+  const Clock::duration room = Clock::time_point::max() - Clock::now();
+  const long double maxSecs = static_cast<long double>(Clock::duration::max().count()) *
+                              static_cast<long double>(Clock::duration::period::num) /
+                              static_cast<long double>(Clock::duration::period::den);
   auto deadline = [&](const char* key) {
     const double s = r.at(key).asNumber();
-    if (!std::isfinite(s) || s < 1e-9 || s >= room * 0.5)
+    if (!std::isfinite(s) || s <= 0.0)
+      throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
+    if (static_cast<long double>(s) > maxSecs)
+      throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
+    const Clock::duration d = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
+    if (d.count() <= 0 || d > room)
       throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
     return s;
   };
@@ -179,18 +195,24 @@ struct Message {
 class Worker {
 public:
   explicit Worker(std::unique_ptr<ChildProcess> child) : child_(std::move(child)) {
+    // The nonce comes from the random device and a string append, either of
+    // which can throw; drawing it before any thread exists keeps such a
+    // failure from leaving a joinable thread behind (which would terminate
+    // the host), and ~ChildProcess still reaps the child.
+    std::random_device random;
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 8; ++i) {
+      const unsigned v = random();
+      for (int k = 0; k < 8; ++k) nonce_ += hex[(v >> (4 * k)) & 15u];
+    }
+    // Guard the whole thread start, including a partial start: if the second
+    // start throws, reap() kills the child and joins whatever did start.
     try {
       stdoutThread_ = std::thread([this] { readMessages(); });
       stderrThread_ = std::thread([this] { drainLog(); });
     } catch (...) {
       reap();
       throw;
-    }
-    std::random_device random;
-    static const char hex[] = "0123456789abcdef";
-    for (int i = 0; i < 8; ++i) {
-      const unsigned v = random();
-      for (int k = 0; k < 8; ++k) nonce_ += hex[(v >> (4 * k)) & 15u];
     }
   }
   ~Worker() { reap(); }

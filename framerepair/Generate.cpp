@@ -64,7 +64,17 @@ bool widenDonors(Source& source, Job& job, const Group& g, const std::vector<std
       if (left ? k >= donors.a : k <= donors.b) continue;  // the original donor itself
       if (requested.count(k) != 0) continue;
       detail::checkCancelled(job);
-      Frame candidate = detail::readFrame(source, k);
+      Frame candidate;
+      try {
+        candidate = detail::readFrame(source, k);
+      } catch (const Error& e) {
+        // Cancellation, engine and sink failures stay job-fatal; an unreadable
+        // candidate is simply not an eligible donor and the search continues.
+        if (e.kind() != ErrorKind::Input) throw;
+        continue;
+      } catch (const std::exception&) {
+        continue;
+      }
       if (!sameShape(candidate, identical)) {
         open = false;
         continue;
@@ -184,12 +194,25 @@ Summary run(Source& source, const Requests& requests, const GenerateOptions& opt
     Donors donors;
     donors.a = g.first - 1;
     donors.b = g.last + 1;
-    donors.frameA = detail::readFrame(source, donors.a);
-    donors.frameB = detail::readFrame(source, donors.b);
-    std::string unresolved;
-    if (!sameShape(donors.frameA, donors.frameB))
+    // A donor that cannot be read leaves only this group unresolved (the app's
+    // job.rs read_anchors); successful groups, cancellation and engine/sink
+    // failures are unaffected.
+    auto readDonor = [&](std::size_t ordinal, Frame& out) -> std::string {
+      try {
+        out = detail::readFrame(source, ordinal);
+      } catch (const Error& e) {
+        if (e.kind() != ErrorKind::Input) throw;
+        return "the donor frame " + number(ordinal) + " could not be read: " + e.what();
+      } catch (const std::exception& e) {
+        return "the donor frame " + number(ordinal) + " could not be read: " + e.what();
+      }
+      return std::string();
+    };
+    std::string unresolved = readDonor(donors.a, donors.frameA);
+    if (unresolved.empty()) unresolved = readDonor(donors.b, donors.frameB);
+    if (unresolved.empty() && !sameShape(donors.frameA, donors.frameB))
       unresolved = "the donor frames differ in geometry or placement";
-    else if (samePixels(donors.frameA, donors.frameB) &&
+    else if (unresolved.empty() && samePixels(donors.frameA, donors.frameB) &&
              !widenDonors(source, job, g, summary.cuts, requested, donors))
       unresolved = "the donor frames are identical and the shot has no distinct donor";
     if (!unresolved.empty()) {
