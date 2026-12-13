@@ -1231,7 +1231,7 @@ void analyseTransaction(PF_InData* in) {
   added.reserve(add.size());           // every request can produce at most one confirmed addition
   std::vector<A_Time> left;            // confirmed additions the rollback could not remove; reserved before any mutation
   std::vector<A_Time> unproven;        // pending requests whose ownership could not be proved (at most one)
-  left.reserve(add.size());
+  left.reserve(add.size() + 1);  // one extra slot: the pending attempt's proven deletion can also fail here
   unproven.reserve(1);
   pending.snapshot.reserve(before.size() + add.size());  // no fallible growth per attempt
   bool rolledBack = false;             // the rollback runs at most once per transaction
@@ -1239,18 +1239,14 @@ void analyseTransaction(PF_InData* in) {
   auto rollbackAdded = [&]() {
     // Re-identify each confirmed addition by its exact start in the live stream and remove it; resolve the pending
     // attempt the same way. Only proven-own markers are ever deleted; pre-existing and uncertain markers are never
-    // touched. Individual failures are collected and cleanup continues. No bookkeeping vector grows here: both
+    // touched. Individual failures are collected and cleanup continues. No bookkeeping vector grows here: all
     // buffers were reserved before any mutation (T20 review finding 3).
     if (rolledBack) return;  // once-only
     rolledBack = true;
-    for (const A_Time& at : added) {
-      try {
-        if (!deleteMarkerAt(s, ms, at)) left.push_back(at);
-      } catch (...) {
-        left.push_back(at);
-      }
-    }
-    added.clear();
+    // Reconcile the pending attempt FIRST, while the live stream still matches the intact pre-attempt multiset:
+    // pending.snapshot was verified to equal `before` plus every confirmed addition in `added`, so deleting those
+    // additions first would invalidate the comparison and misjudge a proven insertion. A proven deletion that fails
+    // is reported as a remaining marker; uncertain ownership is never deleted.
     if (pending.active) {
       bool proved = pending.proved;
       if (!proved) {
@@ -1264,9 +1260,9 @@ void analyseTransaction(PF_InData* in) {
       }
       if (proved) {
         try {
-          if (!deleteMarkerAt(s, ms, pending.at)) unproven.push_back(pending.at);
+          if (!deleteMarkerAt(s, ms, pending.at)) left.push_back(pending.at);
         } catch (...) {
-          unproven.push_back(pending.at);
+          left.push_back(pending.at);
         }
       } else {
         unproven.push_back(pending.at);  // never delete an uncertain marker; report the requested time
@@ -1274,6 +1270,14 @@ void analyseTransaction(PF_InData* in) {
       pending.active = false;
       pending.proved = false;
     }
+    for (const A_Time& at : added) {
+      try {
+        if (!deleteMarkerAt(s, ms, at)) left.push_back(at);
+      } catch (...) {
+        left.push_back(at);
+      }
+    }
+    added.clear();
   };
   auto remainingText = [&]() {
     std::string list;
@@ -1324,7 +1328,6 @@ void analyseTransaction(PF_InData* in) {
       ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &numAfter), "AEGP_GetStreamNumKFs");
       A_Time got{};
       ck(s.keyframe->AEGP_GetKeyframeTime(ms, idx, AEGP_LTimeMode_LayerTime, &got), "AEGP_GetKeyframeTime");
-      pending.active = false;  // the attempt completed; its outcome is confirmed or reconciled below
       if (numAfter != numBefore + 1 || !sameTime(got, at)) {
         // T20 review finding 2: the confirmation did not certify a new key, and the insertion may or may not have
         // happened. Reconcile against the verified pre-insertion snapshot: only exactly one new occurrence of the
@@ -1337,7 +1340,9 @@ void analyseTransaction(PF_InData* in) {
           proved = false;
         }
         if (proved) {
-          pending.proved = true;  // proven own insertion: the once-only rollback removes it by its exact start
+          // Proven own insertion. The attempt STAYS ACTIVE until the once-only rollback accounts for it: clearing
+          // it here would leave the proven marker in the stream while the refusal claims every marker was removed.
+          pending.proved = true;
         } else {
           pending.active = false;
           pending.proved = false;
@@ -1349,6 +1354,10 @@ void analyseTransaction(PF_InData* in) {
                  remainingText() + ".");
         refuse("Frame Repair: Analyse could not confirm its marker insertions; the markers it added were removed.");
       }
+      // Confirmed addition: transfer the marker to `added` exactly once and resolve the pending attempt here, so
+      // ownership is never tracked in both places and the rollback cannot double-remove it.
+      pending.active = false;
+      pending.proved = false;
       added.push_back(at);
     }
   } catch (...) {
