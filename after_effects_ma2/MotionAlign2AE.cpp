@@ -768,6 +768,7 @@ std::string stateTextForDraw(PF_InData* in) {
 }
 
 // The current settings and edits for the pending comparison, read read-only from the contiguous parameters 5..35.
+// Also the fresh balanced read behind the publication's final settings/edits comparison.
 Options drawOptions(PF_InData* in) {
   constexpr int kCount = ma2::kParamHoldFrame - ma2::kParamDetectCuts + 1;
   PF_ParamDef defs[kCount];
@@ -776,7 +777,7 @@ Options drawOptions(PF_InData* in) {
   for (int i = 0; i < kCount; ++i) {
     const PF_Err e = PF_CHECKOUT_PARAM(in, ma2::kParamDetectCuts + i, in->current_time, in->time_step, in->time_scale, &defs[i]);
     if (e != PF_Err_NONE)
-      refuse("the current settings could not be read for the Status line (host error " + std::to_string(static_cast<int>(e)) + ")");
+      refuse("the current settings could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
     g.n = i + 1;
   }
   PF_ParamDef* ptrs[ma2::kParamCount] = {};
@@ -1216,7 +1217,19 @@ class AeIdentity : public perf::InputIdentity {
       key.frame = frame;
       key.view = "main";
       const RoleTime& r = role == perf::Role::Target ? target_ : source_;
-      recorded[key] = digestPicture(key, frameMeta(r, frame), picture);
+      const ma::Digest digest = digestPicture(key, frameMeta(r, frame), picture);
+      // The first digest of a key stands. A repeated read of the same key that evaluates different pixels refuses
+      // the analysis instead of silently replacing the recorded input, so the publication certifies the pixels the
+      // analysis actually used; an identical repeat changes nothing.
+      const auto it = recorded.find(key);
+      if (it != recorded.end()) {
+        if (it->second != digest) {
+          error = r.name + " frame " + std::to_string(frame) + " evaluated differently on a repeated read";
+          return false;
+        }
+        return true;
+      }
+      recorded.emplace(key, digest);
       return true;
     } catch (const std::exception& e) {
       error = e.what();
@@ -1567,7 +1580,21 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   const AEGP_LayerIDVal targetId = val.val.layer_id;
   stream->AEGP_DisposeStreamValue(&val);
   if (targetId == AEGP_LayerIDVal_NONE) refuse("no Target layer is chosen; pick the original Target layer in the Target parameter");
-  if (stage != AEGP_LayerParamStage_SOURCE) refuse("the Target layer's stage must be \"Source\" (masks and effects are not supported)");
+  // The engine captures the Target through AEGP_NewFromLayer, which renders the layer's masks and all effects (SDK
+  // Layer Render Options Suite: "EffectsToRender to all"). The supported picker stage is therefore
+  // AEGP_LayerParamStage_ALL_EFFECTS: the only stage whose pixels equal what the engine captures and what the
+  // SmartFX Target checkout reproduces. Any other stage is refused with its fix; the picker value is never silently
+  // rewritten. Stages are compared by equality only - the negative sentinels carry no ordering.
+  if (stage != AEGP_LayerParamStage_ALL_EFFECTS)
+    refuse("the Target layer picker's stage must be \"All Effects\" (the stage popup of the Target layer parameter): "
+           "the Target is analysed through the layer's masks and all effects");
+  // The cycle-safe limit of the same picker stream (SDK: re-query before each use). The host answers whether the
+  // Target's effect chain can introduce a render cycle; a host failure is a named refusal. The result is a named
+  // sentinel or a 1-based effect index with no defined ordering, so it is recorded as a diagnostic, never compared.
+  AEGP_LayerParamStage cycleSafeLimit = AEGP_LayerParamStage_SOURCE;
+  ck(stream->AEGP_GetStreamInputStageCycleSafeLimit(g_pluginId, targetStream, &cycleSafeLimit),
+     "AEGP_GetStreamInputStageCycleSafeLimit(Target)");
+  diag("Target picker cycle-safe stage limit: " + std::to_string(static_cast<long>(cycleSafeLimit)));
   AEGP_LayerIDVal sourceId = 0;
   ck(lay->AEGP_GetLayerID(re.layer, &sourceId), "AEGP_GetLayerID(Source)");
   if (targetId == sourceId) refuse("the Target layer is the layer that carries this effect; choose a different layer");
@@ -1777,15 +1804,43 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     const std::vector<std::uint8_t> le = bottomUpBytes(pic);
     c.pixels(le.data(), static_cast<std::size_t>(pic.width) * pic.height);
   };
-  // Record the digest of every input the snapshot depends on (S-2/M-3). Without these the manifest has no inputs and
-  // render verification could never succeed.
-  for (const store::OutputRecord& rec : snapshot.outputs)
-    for (const store::InputKey& key : rec.required) job.recordInput(key, inputReader);
+  // Publication identity: before any publication read, the Target picker must still select the same layer at the
+  // same supported stage. The published manifest describes the Target the analysis captured; a picker that moved
+  // would publish evidence the render no longer reproduces. The cycle-safe limit is re-queried here too (SDK:
+  // re-query before each use). Equality only - the negative sentinels carry no ordering.
+  {
+    AEGP_StreamValue2 val2;
+    std::memset(&val2, 0, sizeof val2);
+    AEGP_LayerParamStage stage2 = AEGP_LayerParamStage_SOURCE;
+    ck(stream->AEGP_GetStreamLayerParamAndStageValue(g_pluginId, targetStream, &val2, &stage2),
+       "AEGP_GetStreamLayerParamAndStageValue(Target, publication re-read)");
+    const AEGP_LayerIDVal targetId2 = val2.val.layer_id;
+    stream->AEGP_DisposeStreamValue(&val2);
+    AEGP_LayerParamStage cycleSafeLimit2 = AEGP_LayerParamStage_SOURCE;
+    ck(stream->AEGP_GetStreamInputStageCycleSafeLimit(g_pluginId, targetStream, &cycleSafeLimit2),
+       "AEGP_GetStreamInputStageCycleSafeLimit(Target, publication re-read)");
+    diag("Target picker cycle-safe stage limit at publication: " + std::to_string(static_cast<long>(cycleSafeLimit2)));
+    if (targetId2 != targetId || stage2 != AEGP_LayerParamStage_ALL_EFFECTS)
+      throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
+  }
+
+  // Record every input the engine evaluated, each under its analysis-time digest (S-2/M-3). job.recordInput
+  // re-reads the input now and compares it with the recorded digest: a read that no longer matches refuses the
+  // publication with the named S-3 text instead of publishing stale evidence. The row-local required keys stay
+  // the render's verification contract; job.publish re-reads every recorded input once more at its final check.
+  for (const auto& kv : identity.recorded) {
+    const ma::Digest fresh = job.recordInput(kv.first, inputReader);
+    if (fresh != kv.second)
+      throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
+  }
 
   store::PublishCallbacks callbacks;
   callbacks.reader = inputReader;
-  callbacks.settings = [&] { return settingsOf(readOptions(params)); };
-  callbacks.edits = [&] { return editsOf(readOptions(params)); };
+  // Fresh balanced reads for the final settings and edits comparison (the drawOptions precedent: balanced
+  // read-only checkout of the contiguous parameters, checked in on every exit), not the parameter array values
+  // captured when Analyse was pressed.
+  callbacks.settings = [&] { return settingsOf(drawOptions(in)); };
+  callbacks.edits = [&] { return editsOf(drawOptions(in)); };
   callbacks.maskConnected = [] { return false; };
   // Every store cancellation check - before and during re-verification, and the final check before the
   // durable rename and the manifest switch - refreshes the dialog on this thread: PF_Interrupt_CANCEL
@@ -2225,6 +2280,15 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
     } catch (const std::bad_alloc&) {
       setStatus(params, ma2::kStRefused);
       setMessage(out, "Shiftloom Motion Align 2: out of memory during Analyse.");
+    } catch (const store::StoreError& e) {
+      // The store's cancelled contract: a cancellation check observed the user's Cancel, so this is a
+      // cancellation, never a generic refusal. Every other named store failure refuses with its own text.
+      if (e.code() == store::Code::Cancelled) {
+        setStatus(params, ma2::kStCancelled);
+      } else {
+        setStatus(params, ma2::kStRefused);
+        setMessage(out, std::string("Shiftloom Motion Align 2: ") + e.what());
+      }
     } catch (const std::exception& e) {
       setStatus(params, ma2::kStRefused);
       setMessage(out, std::string("Shiftloom Motion Align 2: ") + e.what());
