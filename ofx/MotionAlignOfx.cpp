@@ -911,7 +911,8 @@ std::vector<store::OutputRecord> outputsFor(const perf::Analysis& an, bool mask)
 void setStatus(const ofx::OfxCommon& c, void* instance, const std::string& text) {
   OfxParamHandle p = nullptr;
   if (paramHandle(c, instance, "status", &p) == kOfxStatOK && p != nullptr) {
-    ofx::setParamString(c, p, text.c_str());
+    if (ofx::setParamString(c, p, text.c_str()) != kOfxStatOK)
+      std::fprintf(stderr, "ShiftloomMotionAlign: %s\n", text.c_str());
   }
 }
 
@@ -1066,7 +1067,9 @@ std::string retainedStatus(const ofx::OfxCommon& c, void* instance, const std::s
 void updateVisibility(const ofx::OfxCommon& c, void* instance, bool follow) {
   const char* conditional[] = {"priority", "sampling", "pairs", "holdEnabled", "holdFrame"};
   for (const char* name : conditional) {
-    ofx::setParamSecret(c, requireParam(c, instance, name), !follow);
+    OfxPropertySetHandle props = nullptr;
+    if (c.suites().parameter->paramGetPropertySet(requireParam(c, instance, name), &props) == kOfxStatOK)
+      ofx::setPropInt(c, props, kOfxParamPropEnabled, follow ? 1 : 0);
   }
 }
 
@@ -1117,6 +1120,7 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
       return;
     }
 
+    setStatus(c, instance, "Analysing Motion Align…");
     const SnapshotInputs in = snapshotInputs(ctl);
     const bool maskConnected = h.mask.connected;
     const bool fractional = ctl.followPerformance && ctl.sampling != 0;
@@ -1210,6 +1214,7 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     callbacks.switchManifest = [&c, instance, &switchResult](const std::string& manifest) {
       return switchManifest(c, instance, manifest, switchResult);
     };
+    setStatus(c, instance, "Verifying analysed frames…");
     job.publish(snapshot, callbacks);
     if (switchResult.hostError.empty() && switchResult.rollbackError.empty()) {
       setStatus(c, instance, "Result ready.");
@@ -1617,69 +1622,6 @@ OfxStatus describeEffect(const ofx::OfxCommon& c, void* effect) {
   // The plug-in reads donor frames at other times, so the host must call GetFramesNeeded for each render.
   if (ofx::setPropInt(c, props, kOfxImageEffectPropTemporalClipAccess, 1) != kOfxStatOK) return kOfxStatFailed;
 
-  OfxParamSetHandle params = nullptr;
-  if (ofx::effectParamSet(c, effect, &params) != kOfxStatOK || params == nullptr) return kOfxStatFailed;
-
-  auto defineNamed = [&](const char* type, const char* name, const char* label) {
-    OfxPropertySetHandle p = nullptr;
-    if (ofx::defineParam(c, params, type, name, &p) != kOfxStatOK || p == nullptr) fail(std::string("param define: ") + name);
-    ofx::setPropString(c, p, kOfxPropLabel, label);
-    return p;
-  };
-  auto boolDefault = [&](OfxPropertySetHandle p) { ofx::setPropInt(c, p, kOfxParamPropDefault, 0); };
-
-  // Analyse: user push button. Status: display-only label. Detect cuts and Keep whole Source frames: default off.
-  defineNamed(kOfxParamTypePushButton, "analyse", "Analyse");
-  OfxPropertySetHandle status = defineNamed(kOfxParamTypeString, "status", "Status");
-  ofx::setPropString(c, status, kOfxParamPropDefault, kNoResult);
-  ofx::setParamLabelModeOnSet(c, status, true);
-  ofx::setParamPersistantOnSet(c, status, true);
-
-  boolDefault(defineNamed(kOfxParamTypeBoolean, "detectCuts", "Detect cuts"));
-  boolDefault(defineNamed(kOfxParamTypeBoolean, "wholeFrames", "Keep whole Source frames"));
-  boolDefault(defineNamed(kOfxParamTypeBoolean, "followPerformance", "Follow Performance"));
-
-  OfxPropertySetHandle priority = defineNamed(kOfxParamTypeChoice, "priority", "Priority");
-  ofx::setPropInt(c, priority, kOfxParamPropDefault, 0);
-  if (c.suites().property->propSetString(priority, kOfxParamPropChoiceOption, 0, "Face") != kOfxStatOK ||
-      c.suites().property->propSetString(priority, kOfxParamPropChoiceOption, 1, "Lips") != kOfxStatOK) {
-    return kOfxStatFailed;
-  }
-  ofx::setParamSecretOnSet(c, priority, true);
-
-  OfxPropertySetHandle sampling = defineNamed(kOfxParamTypeChoice, "sampling", "Sampling");
-  ofx::setPropInt(c, sampling, kOfxParamPropDefault, 0);
-  if (c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 0, "Whole Frames") != kOfxStatOK ||
-      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 1, "RIFE CPU") != kOfxStatOK ||
-      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 2, "RIFE CUDA") != kOfxStatOK) {
-    return kOfxStatFailed;
-  }
-  ofx::setParamSecretOnSet(c, sampling, true);
-
-  OfxPropertySetHandle pairs = defineNamed(kOfxParamTypeString, "pairs", "Pairs (target:source)");
-  ofx::setPropString(c, pairs, kOfxParamPropDefault, "");
-  ofx::setParamMultilineOnSet(c, pairs, true);
-  ofx::setParamSecretOnSet(c, pairs, true);
-
-  OfxPropertySetHandle holdEnabled = defineNamed(kOfxParamTypeBoolean, "holdEnabled", "Hold after frame");
-  boolDefault(holdEnabled);
-  ofx::setParamSecretOnSet(c, holdEnabled, true);
-  OfxPropertySetHandle holdFrame = defineNamed(kOfxParamTypeInteger, "holdFrame", "Hold frame (inclusive)");
-  ofx::setPropInt(c, holdFrame, kOfxParamPropDefault, 0);
-  ofx::setParamSecretOnSet(c, holdFrame, true);
-
-  OfxPropertySetHandle results = defineNamed(kOfxParamTypeString, "resultsFolder", "Results folder");
-  ofx::setPropString(c, results, kOfxParamPropDefault, "");
-
-  // Hidden persistent manifest: the active snapshot (S-2a). Written only by Analyse, through a grouped param edit.
-  OfxPropertySetHandle manifest = defineNamed(kOfxParamTypeString, "manifest", "Manifest");
-  ofx::setPropString(c, manifest, kOfxParamPropDefault, "");
-  ofx::setParamSecretOnSet(c, manifest, true);
-  ofx::setParamPersistantOnSet(c, manifest, true);
-  ofx::setParamCanUndoOnSet(c, manifest, true);
-  // The manifest is explicitly non-animating saved state (T20 F4): disabling Animates on the descriptor is what
-  // makes the time-free read in GetTimeDomain legal. Checked, so the property is actually disabled.
-  if (ofx::setParamAnimatesOnSet(c, manifest, false) != kOfxStatOK) return kOfxStatFailed;
   return kOfxStatOK;
 }
 
@@ -1709,11 +1651,85 @@ OfxStatus describeInContext(const ofx::OfxCommon& c, void* effect, const char* c
   OfxPropertySetHandle output = nullptr;
   if (ofx::defineClip(c, effect, kOutputClip, &output) != kOfxStatOK || output == nullptr) return kOfxStatFailed;
   ofx::setPropString(c, output, kOfxImageEffectPropSupportedComponents, kOfxImageComponentRGBA);
+  // Nuke constructs the instance controls from its context descriptor.
+  OfxParamSetHandle params = nullptr;
+  if (ofx::effectParamSet(c, effect, &params) != kOfxStatOK || params == nullptr) return kOfxStatFailed;
+
+  auto defineNamed = [&](const char* type, const char* name, const char* label) {
+    OfxPropertySetHandle p = nullptr;
+    if (ofx::defineParam(c, params, type, name, &p) != kOfxStatOK || p == nullptr) fail(std::string("param define: ") + name);
+    ofx::setPropString(c, p, kOfxPropLabel, label);
+    return p;
+  };
+  auto boolDefault = [&](OfxPropertySetHandle p) { ofx::setPropInt(c, p, kOfxParamPropDefault, 0); };
+
+  // Analyse: user push button. Status: display-only label. Detect cuts and Keep whole Source frames: default off.
+  defineNamed(kOfxParamTypePushButton, "analyse", "Analyse");
+  OfxPropertySetHandle status = defineNamed(kOfxParamTypeString, "status", "Status");
+  ofx::setPropString(c, status, kOfxParamPropDefault, kNoResult);
+  ofx::setParamMultilineOnSet(c, status, true);
+  ofx::setPropInt(c, status, kOfxParamPropEnabled, 0);
+  ofx::setPropInt(c, status, kOfxParamPropEvaluateOnChange, 0);
+  ofx::setParamPersistantOnSet(c, status, false);
+
+  boolDefault(defineNamed(kOfxParamTypeBoolean, "detectCuts", "Detect cuts"));
+  boolDefault(defineNamed(kOfxParamTypeBoolean, "wholeFrames", "Keep whole Source frames"));
+  boolDefault(defineNamed(kOfxParamTypeBoolean, "followPerformance", "Follow Performance"));
+
+  OfxPropertySetHandle priority = defineNamed(kOfxParamTypeChoice, "priority", "Priority");
+  ofx::setPropInt(c, priority, kOfxParamPropDefault, 0);
+  if (c.suites().property->propSetString(priority, kOfxParamPropChoiceOption, 0, "Face") != kOfxStatOK ||
+      c.suites().property->propSetString(priority, kOfxParamPropChoiceOption, 1, "Lips") != kOfxStatOK) {
+    return kOfxStatFailed;
+  }
+  ofx::setPropInt(c, priority, kOfxParamPropEnabled, 0);
+
+  OfxPropertySetHandle sampling = defineNamed(kOfxParamTypeChoice, "sampling", "Sampling");
+  ofx::setPropInt(c, sampling, kOfxParamPropDefault, 0);
+  if (c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 0, "Whole Frames") != kOfxStatOK ||
+      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 1, "RIFE CPU") != kOfxStatOK ||
+      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 2, "RIFE CUDA") != kOfxStatOK) {
+    return kOfxStatFailed;
+  }
+  ofx::setPropInt(c, sampling, kOfxParamPropEnabled, 0);
+
+  OfxPropertySetHandle pairs = defineNamed(kOfxParamTypeString, "pairs", "Pairs (target:source)");
+  ofx::setPropString(c, pairs, kOfxParamPropDefault, "");
+  ofx::setParamMultilineOnSet(c, pairs, true);
+  ofx::setPropInt(c, pairs, kOfxParamPropEnabled, 0);
+
+  OfxPropertySetHandle holdEnabled = defineNamed(kOfxParamTypeBoolean, "holdEnabled", "Hold after frame");
+  boolDefault(holdEnabled);
+  ofx::setPropInt(c, holdEnabled, kOfxParamPropEnabled, 0);
+  OfxPropertySetHandle holdFrame = defineNamed(kOfxParamTypeInteger, "holdFrame", "Hold frame (inclusive)");
+  ofx::setPropInt(c, holdFrame, kOfxParamPropDefault, 0);
+  ofx::setPropInt(c, holdFrame, kOfxParamPropEnabled, 0);
+
+  OfxPropertySetHandle results = defineNamed(kOfxParamTypeString, "resultsFolder", "Results folder");
+  ofx::setPropString(c, results, kOfxParamPropDefault, "");
+
+  // Hidden persistent manifest: the active snapshot (S-2a). Written only by Analyse, through a grouped param edit.
+  OfxPropertySetHandle manifest = defineNamed(kOfxParamTypeString, "manifest", "Manifest");
+  ofx::setPropString(c, manifest, kOfxParamPropDefault, "");
+  ofx::setParamSecretOnSet(c, manifest, true);
+  ofx::setParamPersistantOnSet(c, manifest, true);
+  ofx::setParamCanUndoOnSet(c, manifest, true);
+  // The manifest is explicitly non-animating saved state (T20 F4): disabling Animates on the descriptor is what
+  // makes the time-free read in GetTimeDomain legal. Checked, so the property is actually disabled.
+  if (ofx::setParamAnimatesOnSet(c, manifest, false) != kOfxStatOK) return kOfxStatFailed;
+
+  OfxPropertySetHandle page = defineNamed(kOfxParamTypePage, "motionAlignPage", "Motion Align");
+  int index = 0;
+  for (const char* name : {"analyse", "status", "detectCuts", "wholeFrames", "followPerformance",
+                           "priority", "sampling", "pairs", "holdEnabled", "holdFrame", "resultsFolder"}) {
+    if (c.suites().property->propSetString(page, kOfxParamPropPageChild, index++, name) != kOfxStatOK)
+      return kOfxStatFailed;
+  }
   return kOfxStatOK;
 }
 
 OfxStatus createInstance(const ofx::OfxCommon&, void*, OfxPropertySetHandle, OfxPropertySetHandle) {
-  // Parameter reads are not legal here; the defaults already hide the Follow-only controls and show the status.
+  // Parameter reads are not legal here; the defaults disable the Follow-only controls and show the status.
   return kOfxStatOK;
 }
 

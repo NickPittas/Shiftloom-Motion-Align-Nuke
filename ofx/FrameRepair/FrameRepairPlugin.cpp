@@ -375,21 +375,21 @@ OfxStatus runAnalyse(void* instance) {
   } catch (const fr::Error& e) {
     progress.end();
     if (e.kind() == fr::ErrorKind::Cancelled) {
-      reportFailure(instance, "Analyse cancelled; nothing was added to Frames.");
+      setStatus(p, "Analyse cancelled; nothing was added to Frames.");
       return kOfxStatOK;
     }
     throw;
   }
   progress.end();
   if (job.cancelled()) {
-    reportFailure(instance, "Analyse cancelled; nothing was added to Frames.");
+    setStatus(p, "Analyse cancelled; nothing was added to Frames.");
     return kOfxStatOK;
   }
 
   // List and timing recheck: nothing is inserted if either changed during Analyse.
   const SourceClip recheck(g_common, instance);
   if (!recheck.sameTimeline(clip) || readText(p.frames) != framesBefore) {
-    reportFailure(instance, "Frames or timing changed during Analyse; nothing was added. Press Analyse again.");
+    setStatus(p, "Frames or timing changed during Analyse; nothing was added. Press Analyse again.");
     return kOfxStatOK;
   }
 
@@ -403,7 +403,7 @@ OfxStatus runAnalyse(void* instance) {
     if (std::find(additions.begin(), additions.end(), number) == additions.end()) additions.push_back(number);
   }
   if (additions.empty()) {
-    reportFailure(instance, "Analyse found no new repeated frames to add.");
+    setStatus(p, "Analyse found no new repeated frames to add.");
     return kOfxStatOK;
   }
 
@@ -623,10 +623,6 @@ OfxStatus runRender(void* instance, OfxPropertySetHandle inArgs) {
     reportFailure(instance, store::renderFailureText(store::Kind::FrameRepair, frame, store::Reason::DamagedRecord));
     return kOfxStatFailed;
   }
-  if (own.alpha == fr::AlphaState::Premultiplied) {
-    reportFailure(instance, "premultiplied Source is unsupported for Frame Repair (use an unpremultiplied Source).");
-    return kOfxStatFailed;
-  }
   fr::Image solved(width, height);
   std::memcpy(solved.data.data(), bytes.data(), bytes.size());
   const fr::Image restored = fr::restoreAlpha(own, solved, blend);
@@ -655,6 +651,7 @@ OfxStatus runFramesNeeded(void* instance, OfxPropertySetHandle inArgs, OfxProper
       return kOfxStatReplyDefault;
     }
   }
+  std::sort(needed.begin(), needed.end());
   const std::string property = std::string("OfxImageClipPropFrameRange_") + kSourceClip;
   for (std::size_t i = 0; i < needed.size(); ++i) {
     const double value = static_cast<double>(needed[i]);
@@ -675,7 +672,8 @@ OfxStatus describe(const OfxCommon& common, void* effect) {
                            kOfxImageEffectContextFilter),
         "contexts");
   check(setStringAt(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthFloat), "pixel depths");
-  check(ofx::setPropInt(g_common, props, kOfxImageEffectPropSupportsTiles, 1), "tiles");
+  // A saved repair verifies every pixel of each dependency, even for an RGB-only Viewer request.
+  check(ofx::setPropInt(g_common, props, kOfxImageEffectPropSupportsTiles, 0), "tiles");
   check(ofx::setPropInt(g_common, props, kOfxImageEffectPropSupportsMultiResolution, 0), "multi-resolution");
   // Effect temporal access: the host asks GetFramesNeeded only when this is true on the effect.
   check(ofx::setPropInt(g_common, props, kOfxImageEffectPropTemporalClipAccess, 1), "temporal access");
@@ -693,14 +691,12 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
   OfxPropertySetHandle source = nullptr;
   check(ofx::defineClip(g_common, effect, kSourceClip, &source), "Source clip definition");
   check(setStringAt(source, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA), "Source components");
-  check(setStringAt(source, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB), "Source components");
   // Source temporal access: the host reads the frames GetFramesNeeded declares for this clip.
   check(ofx::setPropInt(g_common, source, kOfxImageEffectPropTemporalClipAccess, 1), "Source temporal access");
 
   OfxPropertySetHandle output = nullptr;
   check(ofx::defineClip(g_common, effect, kOutputClip, &output), "Output clip definition");
   check(setStringAt(output, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA), "Output components");
-  check(setStringAt(output, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB), "Output components");
 
   OfxPropertySetHandle props = nullptr;
   check(ofx::defineParam(g_common, params, kOfxParamTypePushButton, kParamAnalyse, &props), "Analyse");
@@ -725,7 +721,9 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
 
   check(ofx::defineParam(g_common, params, kOfxParamTypeString, kParamStatus, &props), "Status");
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Status"), "Status label");
-  check(ofx::setParamLabelModeOnSet(g_common, props, true), "Status label mode");
+  check(ofx::setParamMultilineOnSet(g_common, props, true), "Status multiline");
+  check(ofx::setPropInt(g_common, props, kOfxParamPropEnabled, 0), "Status read only");
+  check(ofx::setPropInt(g_common, props, kOfxParamPropEvaluateOnChange, 0), "Status display");
   check(ofx::setPropString(g_common, props, kOfxParamPropDefault, "Not analysed yet"), "Status default");
   check(ofx::setParamPersistantOnSet(g_common, props, false), "Status persistence");
 
@@ -742,6 +740,12 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
   check(ofx::setParamPersistantOnSet(g_common, props, true), "manifest persistence");
   check(ofx::setParamCanUndoOnSet(g_common, props, true), "manifest undo");
   check(ofx::setPropString(g_common, props, kOfxParamPropDefault, ""), "manifest default");
+
+  check(ofx::defineParam(g_common, params, kOfxParamTypePage, "frameRepairPage", &props), "Frame Repair page");
+  check(ofx::setPropString(g_common, props, kOfxPropLabel, "Frame Repair"), "Frame Repair page label");
+  int index = 0;
+  for (const char* name : {kParamAnalyse, kParamFrames, kParamEngine, kParamGenerate, kParamStatus, kParamResultsFolder})
+    check(setStringAt(props, kOfxParamPropPageChild, index++, name), "Frame Repair page control");
   return kOfxStatOK;
 }
 
@@ -767,8 +771,16 @@ OfxStatus instanceChanged(const OfxCommon& common, void* instance, OfxPropertySe
   (void)outArgs;
   std::string name;
   check(ofx::getPropString(g_common, inArgs, kOfxPropName, name), "changed parameter name");
-  if (name == kParamAnalyse) return runAnalyse(instance);
-  if (name == kParamGenerate) return runGenerate(instance);
+  if (name == kParamAnalyse || name == kParamGenerate) {
+    const Params p = fetchParams(instance);
+    try {
+      setStatus(p, name == kParamAnalyse ? "Analysing repeated frames…" : "Generating repairs…");
+      return name == kParamAnalyse ? runAnalyse(instance) : runGenerate(instance);
+    } catch (const std::exception& e) {
+      setStatus(p, e.what());
+      return kOfxStatFailed;
+    }
+  }
   if (name == kParamFrames || name == kParamEngine) {
     refreshPendingLine(instance);
     return kOfxStatOK;

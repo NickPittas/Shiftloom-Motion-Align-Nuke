@@ -122,9 +122,8 @@ fr::Frame SourceClip::read(std::int64_t frameNumber) const {
                     "frame " + std::to_string(frameNumber) + " has no usable whole region of definition");
   }
 
-  OfxRectD region = rod;
   OfxPropertySetHandle imageHandle = nullptr;
-  check(common_.suites().imageEffect->clipGetImage(clip_, time, &region, &imageHandle), "Source image");
+  check(common_.suites().imageEffect->clipGetImage(clip_, time, nullptr, &imageHandle), "Source image");
   ImageGuard guard(common_, imageHandle);
   const OfxPropertySetHandle props = guard.get();
 
@@ -250,12 +249,7 @@ store::InputReader makeInputReader(const SourceClip& clip) {
 std::size_t SourceAdapter::count() { return clip_.count(); }
 
 fr::Frame SourceAdapter::read(std::size_t ordinal) {
-  const fr::Frame frame = clip_.read(clip_.first() + static_cast<std::int64_t>(ordinal));
-  if (frame.alpha == fr::AlphaState::Premultiplied) {
-    throw fr::Error(fr::ErrorKind::Input,
-                    "premultiplied Source is unsupported for Frame Repair (use an unpremultiplied Source)");
-  }
-  return frame;
+  return clip_.read(clip_.first() + static_cast<std::int64_t>(ordinal));
 }
 
 fr::Digest SourceAdapter::digest(std::size_t ordinal, const fr::Frame& frame) {
