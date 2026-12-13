@@ -1,8 +1,11 @@
 #include "engine/perf/Dispatch.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <exception>
 #include <new>
+#include <thread>
 
 #include "engine/FastSolve.h"
 #include "engine/Proxy.h"
@@ -49,12 +52,69 @@ void sameFormat(const Picture& p, const Timeline& t, const char* what) {
     refuse(std::string(what) + ": the format changes inside the analysed range");
 }
 
-void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress) {
+// Invocation-local checkpoint dispatcher. The host's callerCheckpoint runs synchronously only on the thread that
+// entered analyse(); solver lanes never invoke it. Exceptions never pass through a solver callback: the first one
+// is retained here, `stop` signals every lane to stop, and `rethrow()` surfaces the retained failure at the
+// synchronous boundary before any result is interpreted — even when the stage itself already failed.
+struct Checkpoints {
+  Hooks& hooks;
+  std::thread::id caller;  // captured on the thread that enters analyse().
+  std::atomic<bool> stop{false};
+  std::exception_ptr first;  // written and read only on the caller thread (tick() gates invocation).
+
+  explicit Checkpoints(Hooks& h) : hooks(h), caller(std::this_thread::get_id()) {}
+
+  void tick() {
+    if (!hooks.callerCheckpoint || stop.load(std::memory_order_acquire)) return;
+    if (std::this_thread::get_id() != caller) return;  // never invoke on a solver lane.
+    try {
+      hooks.callerCheckpoint();
+    } catch (...) {
+      if (!first) first = std::current_exception();
+      stop.store(true, std::memory_order_release);  // cross-lane stop signal.
+    }
+  }
+
+  // Cancellation wrapper: polls the host `cancelled` and reports true once a checkpoint failed. Never throws.
+  CancelFn cancel() {
+    return [this]() {
+      if (stop.load(std::memory_order_acquire)) return true;
+      tick();
+      return isCancelled(hooks.cancelled);
+    };
+  }
+
+  bool failed() const { return static_cast<bool>(first); }
+
+  Failure failure() const {
+    std::string message;
+    try {
+      std::rethrow_exception(first);
+    } catch (const std::exception& e) {
+      message = e.what();
+    } catch (...) {
+      message = "the host checkpoint threw a non-standard exception";
+    }
+    return {Status::Failed, "the host checkpoint failed: " + message};
+  }
+
+  // Surface a retained checkpoint failure; no-op when healthy. Call before interpreting a stage result.
+  void rethrow() const {
+    if (!first) return;
+    const Failure f = failure();
+    throw Error(f.status, f.message);
+  }
+};
+
+void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress,
+               Checkpoints& cp) {
   const Timeline &target = request.target, &source = request.source;
   const bool mask = request.settings.matchMask;
   const std::vector<std::int64_t> donors = legacyDonors(source).frames;
   const std::size_t nT = target.rows.size(), nS = donors.size();
   if (nT == 0) refuse("the Target range has no active rows");
+  const CancelFn cancel = cp.cancel();
+  cp.tick();
 
   FastPolicyRequest policy;
   policy.expectedLibraryDir = request.expectedOpenCvDir;
@@ -67,7 +127,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   std::vector<std::uint8_t> sourceQ(nS * kQ), targetQ(nT * kQ), targetMask(mask ? nT * kQ : 0);
   FastRoleInput ti, si;
   for (std::size_t i = 0; i < nS; ++i) {
-    checkCancel(hooks.cancelled);
+    checkCancel(cancel);
     const Picture p = readFrame(*hooks.reader, Role::Source, donors[i]);
     sameFormat(p, source, "Source");
     record(hooks, Role::Source, donors[i], p);
@@ -78,7 +138,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
     progress(Stage::Reading, 0.4f * static_cast<float>(++done) / total);
   }
   for (std::size_t i = 0; i < nT; ++i) {
-    checkCancel(hooks.cancelled);
+    checkCancel(cancel);
     const std::int64_t frame = target.start + static_cast<std::int64_t>(i);
     const Picture p = readFrame(*hooks.reader, Role::Target, frame);
     sameFormat(p, target, "Target");
@@ -109,13 +169,16 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   options.wholeSourceFrames = request.settings.wholeFrames;
   options.bestEffortTiming = true;
   options.targetMask = mask ? targetMask.data() : nullptr;
-  options.cancelRequested = hooks.cancelled;
+  options.cancelRequested = cancel;
   const std::uint64_t units =
       std::max<std::uint64_t>(1, fastSolveWorkUnits(nT, nS, fastTimingStageActive(options, nT)));
   options.progress = [units, &progress](const char*, std::uint64_t d, std::uint64_t) {
     progress(Stage::Solving, 0.4f + 0.6f * static_cast<float>(std::min(d, units)) / static_cast<float>(units));
   };
+  cp.tick();
   const FastSolveResult result = fastSolve(ti, si, options);
+  cp.tick();
+  cp.rethrow();  // surface a host checkpoint failure before interpreting the result, even on failure.
   switch (result.status) {
     case FastSolveResult::Status::Ok: break;
     case FastSolveResult::Status::Cancelled: cancelledError();
@@ -158,21 +221,32 @@ std::uint8_t tierOf(const Decision& d, bool interpolated) {
   }
 }
 
-void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress) {
+void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress,
+                      Checkpoints& cp) {
   const PerformanceOptions& options = request.settings.performance;
   const bool fractional = options.sampling != Sampling::Whole;
   if (fractional && !hooks.slots) refuse("fractional sampling needs sample storage");
+  const CancelFn cancel = cp.cancel();
   const float read = fractional ? 0.40f : 0.60f, solve = fractional ? 0.60f : 0.95f;
+  cp.tick();
   Inputs inputs = collectShots(request.target, request.source, request.settings.matchMask, request.settings.detectCuts, fractional,
-                               request.face, *hooks.reader, *hooks.identity, hooks.cancelled,
+                               request.face, *hooks.reader, *hooks.identity, cancel,
                                [&](float f) { progress(Stage::Reading, read * f); });
-  const std::vector<Decision> decisions = solveTiming(inputs, options, hooks.cancelled,
+  cp.tick();
+  cp.rethrow();
+  const std::vector<Decision> decisions = solveTiming(inputs, options, cancel,
                                                       [&](float f) { progress(Stage::Solving, read + (solve - read) * f); });
+  cp.tick();
+  cp.rethrow();
   if (fractional) {
-    const std::vector<ResolvedSample> resolved = resolveSamples(inputs, decisions, options, hooks.cancelled);
+    const std::vector<ResolvedSample> resolved = resolveSamples(inputs, decisions, options, cancel);
+    cp.tick();
+    cp.rethrow();
     out.samples = stageSamples(inputs, resolved, options.sampling == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu,
-                               hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots, hooks.cancelled,
+                               hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots, cancel,
                                [&](float f) { progress(Stage::Solving, solve + (0.99f - solve) * f); });
+    cp.tick();
+    cp.rethrow();
     out.sampled = true;
   }
   out.sourceRate = inputs.coverage.rate;
@@ -204,6 +278,12 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
 
 Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& failure) {
   failure = Failure();
+  Checkpoints cp{hooks};
+  // A retained host checkpoint failure surfaces first, even when this catch was raised by an internal
+  // cancellation after the stop signal.
+  const auto surface = [&failure, &cp](Status status, const std::string& message) {
+    failure = cp.failed() ? cp.failure() : Failure{status, message};
+  };
   try {
     if (!hooks.reader || !hooks.identity) refuse("the host supplied no inputs");
     const Timeline &target = request.target, &source = request.source;
@@ -212,7 +292,9 @@ Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& fai
     const auto progress = [&hooks](Stage stage, float f) {
       if (hooks.progress) hooks.progress(stage, f);
     };
+    cp.tick();
     progress(Stage::Opening, 0.0f);
+    cp.rethrow();
     checkCancel(hooks.cancelled);
     Analysis next;
     next.settings = request.settings;
@@ -226,19 +308,21 @@ Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& fai
     next.originX = target.originX;
     next.originY = target.originY;
     if (request.settings.followPerformance)
-      solvePerformance(request, hooks, next, progress);
+      solvePerformance(request, hooks, next, progress, cp);
     else
-      solveFast(request, hooks, next, progress);
+      solveFast(request, hooks, next, progress, cp);
+    cp.tick();
+    cp.rethrow();
     checkCancel(hooks.cancelled);
     out = std::move(next);
     progress(Stage::Solving, 1.0f);
     return Status::Ok;
   } catch (const Error& e) {
-    failure = {isCancelled(hooks.cancelled) ? Status::Cancelled : e.status, e.what()};
+    surface(isCancelled(hooks.cancelled) ? Status::Cancelled : e.status, e.what());
   } catch (const std::bad_alloc&) {
-    failure = {Status::Failed, "Motion Align ran out of memory"};
+    surface(Status::Failed, "Motion Align ran out of memory");
   } catch (const std::exception& e) {
-    failure = {Status::Failed, e.what()};
+    surface(Status::Failed, e.what());
   }
   return failure.status;
 }

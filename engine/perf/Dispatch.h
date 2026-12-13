@@ -1,9 +1,11 @@
 // The one analysis entry point shared by the OFX and AEX adapters and their worker clients. Host-independent: the host
 // supplies evaluated full frames, timeline metadata, immutable identity/sample storage, progress and cancellation.
 // `progress` and `cancelled` may be called from solver threads: they must be thread-safe and must not call the host.
+// `callerCheckpoint` is the opposite: it is invoked synchronously only on the thread that entered analyse().
 // Rendering always uses a saved Analysis (and its own Settings), so pending setting edits keep the active result.
 #pragma once
 
+#include <functional>
 #include <string>
 
 #include "engine/perf/Analysis.h"
@@ -24,9 +26,15 @@ struct Hooks {
   RifeFactory rife;            // fractional sampling only
   CancelFn cancelled;
   ProgressFn progress;
+  // Optional host checkpoint. Invoked synchronously only on the thread that entered analyse(); solver lanes never
+  // invoke it and it stays synchronous and short. If it throws, the first exception is retained,
+  // stop is signalled across solver lanes, and the failure surfaces as Status::Failed before any result is
+  // interpreted — even when the stage itself already failed; `out` stays untouched. Empty (default): no checkpoints.
+  std::function<void()> callerCheckpoint;
 };
 
 // On Ok `out` is the complete new result; otherwise it is untouched and `failure` names the refusal. Never throws.
+// A host `callerCheckpoint` exception surfaces as Status::Failed ("the host checkpoint failed: ..."), not Cancelled.
 Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& failure);
 
 }  // namespace shiftloom::ma::perf
