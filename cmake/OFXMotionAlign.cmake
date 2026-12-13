@@ -55,3 +55,7 @@ shiftloom_ma_apply_policy(shiftloom_ofx_motion_align)
 # (engine/perf/Face.cpp appFaceProvision reads them from the tools directory).
 shiftloom_ofx_stage_tools(shiftloom_ofx_motion_align "${_shiftloom_ofx_bundle_dir}"
   rife_worker.py motion_align_face.py motion-align-face-lock.txt)
+
+# Portable Linux bundle: stage the OpenCV 4.12.0 shared libraries beside the .ofx under their exact
+# .so.412 names and bake a literal $ORIGIN RUNPATH (Linux-only; Windows/static untouched).
+shiftloom_ofx_stage_opencv_runtime(shiftloom_ofx_motion_align "${_shiftloom_ofx_bundle_dir}")

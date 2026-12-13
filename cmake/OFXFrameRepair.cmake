@@ -53,3 +53,7 @@ shiftloom_ma_apply_policy(shiftloom_ofx_frame_repair)
 
 # Runtime script read by FrameRepairPlugin workerScriptPath(): <bundle>/Contents/Resources/tools/rife_worker.py.
 shiftloom_ofx_stage_tools(shiftloom_ofx_frame_repair "${_shiftloom_ofx_bundle_dir}" rife_worker.py)
+
+# Portable Linux bundle: stage the OpenCV 4.12.0 shared libraries beside the .ofx under their exact
+# .so.412 names and bake a literal $ORIGIN RUNPATH (Linux-only; Windows/static untouched).
+shiftloom_ofx_stage_opencv_runtime(shiftloom_ofx_frame_repair "${_shiftloom_ofx_bundle_dir}")

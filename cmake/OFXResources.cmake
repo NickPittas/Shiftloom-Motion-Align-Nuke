@@ -63,3 +63,81 @@ function(shiftloom_ofx_stage_tools target bundle_dir)
     add_dependencies(${target} ${target}_resources)
   endif()
 endfunction()
+
+# shiftloom_ofx_stage_opencv_runtime(<target> <bundle_dir>)
+# Linux-only portable OFX packaging (prerelease 4429407 fix). The EL8-built OpenCV 4.12.0 shared
+# libraries the bundles link are absent on a target host, and the baked link-path RUNPATH
+# (/opt/ma-opencv/lib64) does not exist there either. For Linux shared-OpenCV builds this function
+#   1. bakes a literal $ORIGIN RUNPATH into the module (BUILD_WITH_INSTALL_RPATH applies it to the
+#      build-tree module as well) and drops the absolute link-path RUNPATH, and
+#   2. copies the three OpenCV libraries (opencv_core, opencv_imgproc, opencv_video) as real bytes
+#      under their exact SONAME file names (libopencv_*.so.412) into <bundle_dir> (Contents/<arch>,
+#      beside the .ofx), tracked as build outputs via copy_if_different; no symlinks.
+# The SONAME names come from the imported targets' IMPORTED_SONAME properties. Generator expressions
+# are used for the source bytes ($<TARGET_FILE:...>); the OUTPUT list is a configure-time path
+# because CMake does not evaluate generator expressions in add_custom_command OUTPUT.
+# Windows, macOS and static OpenCV builds are untouched. The OpenCV LICENSE and third-party
+# notices are a packaging handoff reported at configure time, not vendored into the bundle.
+function(shiftloom_ofx_stage_opencv_runtime target bundle_dir)
+  if(WIN32 OR APPLE)
+    return()
+  endif()
+
+  set(_outputs)
+  set(_locations)
+  foreach(_opencv IN ITEMS opencv_core opencv_imgproc opencv_video)
+    if(NOT TARGET ${_opencv})
+      message(FATAL_ERROR
+        "${target}: Linux OFX runtime staging requires the imported OpenCV target ${_opencv} "
+        "(the 4.12.0 config package located by cmake/Dependencies.cmake).")
+    endif()
+    get_target_property(_loc ${_opencv} IMPORTED_LOCATION)
+    if(NOT _loc)
+      get_target_property(_loc ${_opencv} IMPORTED_LOCATION_RELEASE)
+    endif()
+    if(NOT _loc OR NOT EXISTS "${_loc}")
+      message(FATAL_ERROR
+        "${target}: imported OpenCV target ${_opencv} has no usable IMPORTED_LOCATION.")
+    endif()
+    # Static OpenCV builds are left untouched: nothing to stage beside the module and no OpenCV
+    # RUNPATH to redirect.
+    if(NOT _loc MATCHES "\\.so(\\.[0-9.]+)?$")
+      message(STATUS "${target}: ${_opencv} is not a shared library (${_loc}); no OpenCV runtime staging.")
+      return()
+    endif()
+    get_target_property(_soname ${_opencv} IMPORTED_SONAME)
+    if(NOT _soname)
+      get_target_property(_soname ${_opencv} IMPORTED_SONAME_RELEASE)
+    endif()
+    if(NOT _soname)
+      message(FATAL_ERROR
+        "${target}: imported OpenCV target ${_opencv} has no SONAME property; cannot stage it beside the module.")
+    endif()
+    set(_dst "${bundle_dir}/${_soname}")
+    add_custom_command(
+      OUTPUT "${_dst}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${bundle_dir}"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${_opencv}>" "${_dst}"
+      DEPENDS "${_loc}"
+      VERBATIM)
+    list(APPEND _outputs "${_dst}")
+    list(APPEND _locations "${_loc}")
+  endforeach()
+
+  # Literal $ORIGIN (no shell expansion), applied at link time to the build-tree module too.
+  set_target_properties(${target} PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
+    INSTALL_RPATH "$ORIGIN"
+    INSTALL_RPATH_USE_LINK_PATH FALSE)
+
+  add_custom_target(${target}_opencv_runtime ALL DEPENDS ${_outputs})
+  add_dependencies(${target} ${target}_opencv_runtime)
+
+  # Packaging handoff, not vendoring: the distributed bundle must carry the OpenCV 4.12.0 LICENSE
+  # (Apache 2.0) and the third-party notices shipped with the OpenCV install
+  # (<prefix>/share/licenses/opencv4). Staging deliberately does not copy them into the bundle.
+  list(GET _locations 0 _first_loc)
+  get_filename_component(_opencv_prefix "${_first_loc}/../.." ABSOLUTE)
+  message(STATUS "${target}: staged OpenCV runtime beside the module: ${_outputs}; "
+    "packaging must include the OpenCV LICENSE and notices from ${_opencv_prefix}.")
+endfunction()
