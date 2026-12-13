@@ -3,7 +3,9 @@
 // Standard OpenFX 1.5.1 single-view Filter effect. Analyse and Generate run from user-edited push
 // buttons; Render only reads saved results. The effect never runs an engine during render and never
 // writes a parameter from render.
+#ifndef _WIN32
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -22,6 +24,9 @@
 #include "FrameRepairOfx.h"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -751,25 +756,47 @@ void writeOutput(void* instance, double time, const OfxRectI& window, const fr::
 
 // Resolves the packaged worker script next to this bundle. Report assumption: the packaged layout is
 // <bundle>/Contents/Resources/tools/rife_worker.py. Empty when the bundle cannot be located.
+#ifdef _WIN32
+// UTF-8 text of a wide string, so a Unicode path reaches the worker unchanged. Empty on conversion failure.
+std::string utf8FromWide(const std::wstring& wide) {
+  if (wide.empty()) return "";
+  const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr,
+                                       nullptr);
+  if (size <= 0) return "";
+  std::string out(static_cast<std::size_t>(size), '\0');
+  if (WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), size, nullptr,
+                          nullptr) <= 0) {
+    return "";
+  }
+  return out;
+}
+#endif
+
 std::string workerScriptPath() {
-  std::string module;
+  std::filesystem::path binary;
 #ifdef _WIN32
   HMODULE handle = nullptr;
   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                          reinterpret_cast<LPCWSTR>(&OfxGetPlugin), &handle) != 0) {
-    wchar_t buffer[32768];
-    const DWORD length = GetModuleFileNameW(handle, buffer, 32768);
-    if (length > 0) module = std::filesystem::path(std::wstring(buffer, length)).string();
+    constexpr DWORD kCapacity = 32768;
+    std::wstring buffer(kCapacity, L'\0');
+    const DWORD length = GetModuleFileNameW(handle, buffer.data(), kCapacity);
+    // A length at capacity means the module path was truncated: treat the bundle as not located.
+    if (length > 0 && length < kCapacity) binary = std::filesystem::path(std::wstring(buffer.data(), length));
   }
 #else
   Dl_info info{};
   if (dladdr(reinterpret_cast<void*>(&OfxGetPlugin), &info) != 0 && info.dli_fname != nullptr) {
-    module = info.dli_fname;
+    binary = std::filesystem::path(info.dli_fname);
   }
 #endif
-  if (module.empty()) return "";
-  const std::filesystem::path binary(module);
-  return (binary.parent_path().parent_path() / "Resources" / "tools" / "rife_worker.py").string();
+  if (binary.empty()) return "";
+  const std::filesystem::path script = binary.parent_path().parent_path() / "Resources" / "tools" / "rife_worker.py";
+#ifdef _WIN32
+  return utf8FromWide(script.wstring());
+#else
+  return script.string();
+#endif
 }
 
 }  // namespace shiftloom::ofxfr
