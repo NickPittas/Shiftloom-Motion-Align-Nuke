@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <map>
@@ -967,18 +968,26 @@ class ResultSink final : public fr::Sink {
   std::vector<Staged> staged_;
 };
 
-// UNVERIFIED packaging assumption: the app's pinned RIFE worker ships beside this .aex as rife_worker.py. The path is derived
-// from this module's own location; no environment variable or search is used.
-std::string rifeWorkerPath() {
+// UNVERIFIED packaging assumption: the app's pinned RIFE worker ships beside this .aex as rife_worker.py (FR stages flat).
+// The path is derived from this module's own location through the wide module API (MotionAlign2AE.cpp toolsDirectory
+// precedent), so Unicode install paths are neither truncated at MAX_PATH nor narrowed to ANSI; no environment variable,
+// working directory, host probe or bare-name fallback is used. Any failure yields an empty path, which the core refuses
+// as a missing worker (framerepair/Rife.cpp RifeSession::open).
+std::filesystem::path rifeWorkerPath() {
   HMODULE mod = nullptr;
-  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                          reinterpret_cast<LPCSTR>(&rifeWorkerPath), &mod))
-    return std::string();
-  char path[MAX_PATH] = {0};
-  if (GetModuleFileNameA(mod, path, MAX_PATH) == 0) return std::string();
-  std::string p(path);
-  const std::size_t slash = p.find_last_of("\\/");
-  return (slash == std::string::npos ? std::string() : p.substr(0, slash + 1)) + "rife_worker.py";
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&rifeWorkerPath), &mod))
+    return {};
+  constexpr DWORD kCapacity = 32768;
+  std::wstring buffer(kCapacity, L'\0');
+  const DWORD length = GetModuleFileNameW(mod, buffer.data(), kCapacity);
+  // A length of 0 or at capacity means the module path was not located or was truncated: treat the worker as absent.
+  if (length == 0 || length >= kCapacity) return {};
+  const std::filesystem::path modulePath(std::wstring(buffer.data(), length));
+  if (!modulePath.is_absolute()) return {};
+  const std::filesystem::path parent = modulePath.parent_path();
+  if (parent.empty()) return {};
+  return parent / L"rife_worker.py";
 }
 
 fr::Engine engineFromPopup(int value) {
