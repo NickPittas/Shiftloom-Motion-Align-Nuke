@@ -1,13 +1,28 @@
-# Motion Align performance port (plan R3.1 T9 stub; body owned by T13).
-#
-# Included from CMakeLists.txt only when SHIFTLOOM_BUILD_ENGINE_PERF=ON (default OFF).
-# T13 replaces this placeholder with the real target `shiftloom_ma_perf` (port of the
-# Follow Performance engine files into engine/perf/; engine/*.{h,cpp} outside engine/perf/
-# stay frozen). No sources, targets, artifacts or host discovery live here.
-
+# Motion Align performance, reconstruction and worker clients shared by the OFX and AEX adapters (plan R3.1 T13).
+# Included by the top CMakeLists after the frozen shiftloom_ma_engine target.
 if(NOT SHIFTLOOM_BUILD_ENGINE_PERF)
-  message(WARNING "cmake/EngineFollowPerformance.cmake was included while SHIFTLOOM_BUILD_ENGINE_PERF is OFF")
   return()
 endif()
 
-message(STATUS "Motion Align perf port: T9 placeholder; T13 defines shiftloom_ma_perf in this file")
+find_package(Threads REQUIRED)
+
+add_library(shiftloom_ma_perf STATIC
+  engine/perf/Analysis.cpp
+  engine/perf/Coverage.cpp
+  engine/perf/Dispatch.cpp
+  engine/perf/Face.cpp
+  engine/perf/Features.cpp
+  engine/perf/Images.cpp
+  engine/perf/Json.cpp
+  engine/perf/Process.cpp
+  engine/perf/Reconstruction.cpp
+  engine/perf/Sampling.cpp
+  engine/perf/Shots.cpp
+  engine/perf/Timing.cpp)
+set_target_properties(shiftloom_ma_perf PROPERTIES
+  POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON)
+target_include_directories(shiftloom_ma_perf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(shiftloom_ma_perf PUBLIC shiftloom_ma_engine Threads::Threads)
+shiftloom_ma_apply_policy(shiftloom_ma_perf)

@@ -1,0 +1,246 @@
+#include "engine/perf/Dispatch.h"
+
+#include <algorithm>
+#include <cmath>
+#include <new>
+
+#include "engine/FastSolve.h"
+#include "engine/Proxy.h"
+#include "engine/perf/Images.h"
+
+namespace shiftloom::ma::perf {
+namespace {
+
+constexpr std::size_t kQ = static_cast<std::size_t>(kProxyWidth) * kProxyHeight;
+
+// The app's FrameMeta for the FastSolve path (plugins/motion_alignment/cli/CompAlign.cpp): ordinals, not host time.
+FrameMeta makeMeta(const char* role, std::int64_t i, std::int64_t count, std::uint32_t w, std::uint32_t h) {
+  FrameMeta m;
+  m.role = role;
+  m.frame = i;
+  m.rangeFirst = 0;
+  m.rangeLast = count - 1;
+  m.time = Rational{i, 1};
+  m.timeOrigin = Rational{0, 1};
+  m.fps = Rational{1, 1};
+  m.par = Rational{1, 1};
+  m.view = "main";
+  m.proxy[0] = Rational{1, 1};
+  m.proxy[1] = Rational{1, 1};
+  m.format[0] = 0;
+  m.format[1] = 0;
+  m.format[2] = w;
+  m.format[3] = h;
+  m.bbox[0] = 0;
+  m.bbox[1] = 0;
+  m.bbox[2] = w;
+  m.bbox[3] = h;
+  m.channels = "RGBA";
+  return m;
+}
+
+void record(Hooks& hooks, Role role, std::int64_t frame, const Picture& picture) {
+  std::string error;
+  if (!hooks.identity->record(role, frame, picture, error)) broke("the analysed input cannot be identified: " + error);
+}
+
+void sameFormat(const Picture& p, const Timeline& t, const char* what) {
+  if (p.formatWidth != t.formatWidth || p.formatHeight != t.formatHeight)
+    refuse(std::string(what) + ": the format changes inside the analysed range");
+}
+
+void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress) {
+  const Timeline &target = request.target, &source = request.source;
+  const bool mask = request.settings.matchMask;
+  const std::vector<std::int64_t> donors = legacyDonors(source).frames;
+  const std::size_t nT = target.rows.size(), nS = donors.size();
+  if (nT == 0) refuse("the Target range has no active rows");
+
+  FastPolicyRequest policy;
+  policy.expectedLibraryDir = request.expectedOpenCvDir;
+  FastPolicyIdentity identity;
+  std::string error;
+  if (!initializeFastPolicy(policy, identity, error)) broke("OpenCV binding refused: " + error);
+
+  const float total = static_cast<float>(nT + nS);
+  std::size_t done = 0;
+  std::vector<std::uint8_t> sourceQ(nS * kQ), targetQ(nT * kQ), targetMask(mask ? nT * kQ : 0);
+  FastRoleInput ti, si;
+  for (std::size_t i = 0; i < nS; ++i) {
+    checkCancel(hooks.cancelled);
+    const Picture p = readFrame(*hooks.reader, Role::Source, donors[i]);
+    sameFormat(p, source, "Source");
+    record(hooks, Role::Source, donors[i], p);
+    const std::vector<std::uint8_t> q = analysisQ(p, "Source frame " + std::to_string(donors[i]));
+    std::copy(q.begin(), q.end(), sourceQ.begin() + static_cast<std::ptrdiff_t>(i * kQ));
+    si.frames.push_back(makeMeta("source", static_cast<std::int64_t>(i), static_cast<std::int64_t>(nS), source.formatWidth,
+                                 source.formatHeight));
+    progress(Stage::Reading, 0.4f * static_cast<float>(++done) / total);
+  }
+  for (std::size_t i = 0; i < nT; ++i) {
+    checkCancel(hooks.cancelled);
+    const std::int64_t frame = target.start + static_cast<std::int64_t>(i);
+    const Picture p = readFrame(*hooks.reader, Role::Target, frame);
+    sameFormat(p, target, "Target");
+    record(hooks, Role::Target, frame, p);
+    const std::vector<std::uint8_t> q = analysisQ(p, "Target frame " + std::to_string(frame));
+    std::copy(q.begin(), q.end(), targetQ.begin() + static_cast<std::ptrdiff_t>(i * kQ));
+    ti.frames.push_back(makeMeta("target", static_cast<std::int64_t>(i), static_cast<std::int64_t>(nT), target.formatWidth,
+                                 target.formatHeight));
+    if (mask) {
+      const Picture m = readFrame(*hooks.reader, Role::Mask, frame);
+      if (m.formatWidth != target.formatWidth || m.formatHeight != target.formatHeight)
+        refuse("The Match mask must have the Target's size and frames");
+      record(hooks, Role::Mask, frame, m);
+      const std::vector<float> plane = maskPlane(m);
+      bool nonFinite = false;
+      buildMaskPlane8(plane.data(), static_cast<int>(m.formatWidth), static_cast<int>(m.formatHeight), false,
+                      targetMask.data() + i * kQ, nonFinite);
+    }
+    progress(Stage::Reading, 0.4f * static_cast<float>(++done) / total);
+  }
+
+  ti.q = targetQ.data();
+  si.q = sourceQ.data();
+  ti.analysisIdentity = "linear-rec709";
+  si.analysisIdentity = "linear-rec709";
+  FastSolveOptions options;
+  options.detectCuts = request.settings.detectCuts;
+  options.wholeSourceFrames = request.settings.wholeFrames;
+  options.bestEffortTiming = true;
+  options.targetMask = mask ? targetMask.data() : nullptr;
+  options.cancelRequested = hooks.cancelled;
+  const std::uint64_t units =
+      std::max<std::uint64_t>(1, fastSolveWorkUnits(nT, nS, fastTimingStageActive(options, nT)));
+  options.progress = [units, &progress](const char*, std::uint64_t d, std::uint64_t) {
+    progress(Stage::Solving, 0.4f + 0.6f * static_cast<float>(std::min(d, units)) / static_cast<float>(units));
+  };
+  const FastSolveResult result = fastSolve(ti, si, options);
+  switch (result.status) {
+    case FastSolveResult::Status::Ok: break;
+    case FastSolveResult::Status::Cancelled: cancelledError();
+    case FastSolveResult::Status::Refused: refuse("refused: " + result.message);
+    case FastSolveResult::Status::InvalidInput: refuse(result.message);
+    default: broke(result.message.empty() ? std::string("the solver failed") : result.message);
+  }
+  if (result.recipes.size() != nT) broke("the solver returned an incomplete recipe");
+  const bool tiers = result.timing.size() == nT;
+
+  out.donorFrames = donors;
+  for (std::size_t i = 0; i < nT; ++i) {
+    const FastRecipe& r = result.recipes[i];
+    Recipe o;
+    o.targetFrame = target.start + static_cast<std::int64_t>(i);
+    o.method = static_cast<std::uint8_t>(r.method);
+    for (int k = 0; k < 2; ++k) {
+      o.donorIndex[k] = r.donorIndex[k];
+      o.fieldDigest[k] = r.fieldDigest[k];
+    }
+    o.weight = r.blendWeight;
+    o.flagged = r.flagged;
+    if (tiers) {
+      o.tier = static_cast<std::uint8_t>(result.timing[i].tier);
+      o.guided = result.timing[i].guided;
+      o.held = result.timing[i].held;
+    }
+    out.recipes.push_back(o);
+  }
+}
+
+// timing.rs tier numbering shared with the FastSolve status display.
+std::uint8_t tierOf(const Decision& d, bool interpolated) {
+  if (d.hold || d.anchor) return 6;
+  switch (d.status) {
+    case RowStatus::Strict: return 1;
+    case RowStatus::Approximate: return 3;
+    case RowStatus::Unresolved: return interpolated ? 4 : 5;
+    default: return 6;
+  }
+}
+
+void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress) {
+  const PerformanceOptions& options = request.settings.performance;
+  const bool fractional = options.sampling != Sampling::Whole;
+  if (fractional && !hooks.slots) refuse("fractional sampling needs sample storage");
+  const float read = fractional ? 0.40f : 0.60f, solve = fractional ? 0.60f : 0.95f;
+  Inputs inputs = collectShots(request.target, request.source, request.settings.matchMask, request.settings.detectCuts, fractional,
+                               request.face, *hooks.reader, *hooks.identity, hooks.cancelled,
+                               [&](float f) { progress(Stage::Reading, read * f); });
+  const std::vector<Decision> decisions = solveTiming(inputs, options, hooks.cancelled,
+                                                      [&](float f) { progress(Stage::Solving, read + (solve - read) * f); });
+  if (fractional) {
+    const std::vector<ResolvedSample> resolved = resolveSamples(inputs, decisions, options, hooks.cancelled);
+    out.samples = stageSamples(inputs, resolved, options.sampling == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu,
+                               hooks.rife, *hooks.reader, *hooks.slots, hooks.cancelled,
+                               [&](float f) { progress(Stage::Solving, solve + (0.99f - solve) * f); });
+    out.sampled = true;
+  }
+  out.sourceRate = inputs.coverage.rate;
+  out.donorFrames = inputs.coverage.frames;
+  out.donorNative = inputs.coverage.native;
+  out.shots = inputs.shots;
+  out.decisions = decisions;
+  for (std::size_t i = 0; i < decisions.size(); ++i) {
+    const Decision& d = decisions[i];
+    // Interpolated: retained rows on both sides inside the shot.
+    bool before = false, after = false;
+    for (std::size_t r = 0; r < decisions.size(); ++r) {
+      if (decisions[r].shot != d.shot || decisions[r].status == RowStatus::Unresolved) continue;
+      before = before || r < i;
+      after = after || r > i;
+    }
+    Recipe o;
+    o.targetFrame = d.graph;
+    o.donorIndex[0] = o.donorIndex[1] = d.donor;
+    o.flagged = d.status == RowStatus::Approximate || d.status == RowStatus::Unresolved || d.conflict || d.clamped;
+    o.guided = request.settings.matchMask;
+    o.held = d.hold;
+    o.tier = tierOf(d, before && after);
+    out.recipes.push_back(o);
+  }
+}
+
+}  // namespace
+
+Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& failure) {
+  failure = Failure();
+  try {
+    if (!hooks.reader || !hooks.identity) refuse("the host supplied no inputs");
+    const Timeline &target = request.target, &source = request.source;
+    if (!target.formatWidth || !target.formatHeight || !source.formatWidth || !source.formatHeight)
+      refuse("an input has no format");
+    const auto progress = [&hooks](Stage stage, float f) {
+      if (hooks.progress) hooks.progress(stage, f);
+    };
+    progress(Stage::Opening, 0.0f);
+    checkCancel(hooks.cancelled);
+    Analysis next;
+    next.settings = request.settings;
+    next.targetStart = target.start;
+    next.targetFps = target.fps;
+    next.sourceRate = source.fps;
+    next.targetWidth = target.formatWidth;
+    next.targetHeight = target.formatHeight;
+    next.sourceWidth = source.formatWidth;
+    next.sourceHeight = source.formatHeight;
+    next.originX = target.originX;
+    next.originY = target.originY;
+    if (request.settings.followPerformance)
+      solvePerformance(request, hooks, next, progress);
+    else
+      solveFast(request, hooks, next, progress);
+    checkCancel(hooks.cancelled);
+    out = std::move(next);
+    progress(Stage::Solving, 1.0f);
+    return Status::Ok;
+  } catch (const Error& e) {
+    failure = {isCancelled(hooks.cancelled) ? Status::Cancelled : e.status, e.what()};
+  } catch (const std::bad_alloc&) {
+    failure = {Status::Failed, "Motion Align ran out of memory"};
+  } catch (const std::exception& e) {
+    failure = {Status::Failed, e.what()};
+  }
+  return failure.status;
+}
+
+}  // namespace shiftloom::ma::perf
