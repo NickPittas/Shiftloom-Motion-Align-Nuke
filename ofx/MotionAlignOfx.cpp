@@ -1510,6 +1510,11 @@ OfxStatus regionOfDefinitionAction(const void* handle, OfxPropertySetHandle inAr
       if (m.kind != store::Kind::MotionAlign) {
         fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
       }
+      // A frame with no saved row is refused at render by the store (ResultStore verifyForRender); declare the
+      // same refusal here instead of claiming the Target RoD for a frame that cannot be produced.
+      if (m.find(frame, kViewName) == nullptr) {
+        fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::TargetChanged));
+      }
       clipName = kTargetClip;
     }
 
@@ -1535,33 +1540,47 @@ OfxStatus regionOfDefinitionAction(const void* handle, OfxPropertySetHandle inAr
   }
 }
 
-// GetTimeDomain carries no time, so the manifest cannot be read here and neither publication state can be assumed.
-// The effect can produce a picture over the union of the connected mandatory input ranges: the Source passthrough
-// and the saved-Target renders both live inside it.
+// GetTimeDomain carries no host time, but the manifest is explicitly non-animating (Animates disabled on the
+// descriptor), so the saved value reads legally at any time. The domain follows the publication state instead of
+// the old union: an empty manifest is the Source passthrough and the domain is the Source range; a valid active
+// Motion Align manifest is the saved Target renders and the domain is the Target range. Unreadable, malformed or
+// wrong-kind manifests and a disconnected selected input are refused, exactly as render refuses them.
 OfxStatus timeDomainAction(const void* handle, OfxPropertySetHandle outArgs) {
   const ofx::OfxCommon& c = gCommon;
   void* instance = const_cast<void*>(handle);
   const ofx::Suites& s = c.suites();
   if (s.imageEffect == nullptr || s.property == nullptr || s.parameter == nullptr) return kOfxStatFailed;
   try {
-    const ClipSpan source = clipSpan(c, instance, kSourceClip);
-    const ClipSpan target = clipSpan(c, instance, kTargetClip);
-    double first = 0.0, last = 0.0;
-    if (source.connected && target.connected) {
-      first = std::min(static_cast<double>(source.first), static_cast<double>(target.first));
-      last = std::max(static_cast<double>(source.last), static_cast<double>(target.last));
-    } else if (source.connected) {
-      first = static_cast<double>(source.first);
-      last = static_cast<double>(source.last);
-    } else if (target.connected) {
-      first = static_cast<double>(target.first);
-      last = static_cast<double>(target.last);
+    OfxParamHandle manifestParam = requireParam(c, instance, "manifest");
+    std::string text;
+    if (ofx::getParamStringAtTime(c, manifestParam, 0.0, text) != kOfxStatOK) {
+      fail("saved result unreadable");
+    }
+    const char* clipName;
+    if (text.empty()) {
+      clipName = kSourceClip;
     } else {
-      fail("connect Source and Target: the time domain needs at least one mandatory input clip");
+      store::Manifest m;
+      try {
+        m = store::parseManifest(text);
+      } catch (const store::StoreError& e) {
+        // No frame exists in this action, so the frame-numbered renderFailureText is not used; the reason is kept.
+        fail(e.code() == store::Code::NewerVersion
+                 ? "saved result was made by a newer plug-in; press Analyse again"
+                 : "saved result is damaged; press Analyse again");
+      }
+      if (m.kind != store::Kind::MotionAlign) {
+        fail("saved result is not a Motion Align record; press Analyse again");
+      }
+      clipName = kTargetClip;
+    }
+    const ClipSpan span = clipSpan(c, instance, clipName);
+    if (!span.connected) {
+      fail(std::string("connect ") + clipName + ": the time domain needs its selected input clip connected");
     }
     const OfxPropertySuiteV1* props = s.property;
-    if (props->propSetDouble(outArgs, kOfxImageEffectPropFrameRange, 0, first) != kOfxStatOK ||
-        props->propSetDouble(outArgs, kOfxImageEffectPropFrameRange, 1, last) != kOfxStatOK) {
+    if (props->propSetDouble(outArgs, kOfxImageEffectPropFrameRange, 0, static_cast<double>(span.first)) != kOfxStatOK ||
+        props->propSetDouble(outArgs, kOfxImageEffectPropFrameRange, 1, static_cast<double>(span.last)) != kOfxStatOK) {
       fail("time domain could not be written");
     }
     return kOfxStatOK;
@@ -1649,6 +1668,9 @@ OfxStatus describeEffect(const ofx::OfxCommon& c, void* effect) {
   ofx::setParamSecretOnSet(c, manifest, true);
   ofx::setParamPersistantOnSet(c, manifest, true);
   ofx::setParamCanUndoOnSet(c, manifest, true);
+  // The manifest is explicitly non-animating saved state (T20 F4): disabling Animates on the descriptor is what
+  // makes the time-free read in GetTimeDomain legal. Checked, so the property is actually disabled.
+  if (ofx::setParamAnimatesOnSet(c, manifest, false) != kOfxStatOK) return kOfxStatFailed;
   return kOfxStatOK;
 }
 
