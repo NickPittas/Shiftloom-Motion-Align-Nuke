@@ -1,0 +1,1409 @@
+// Shiftloom Frame Repair - After Effects 26.5 adapter (plan R3.1 T16). See FrameRepairAE.h.
+//
+// IMPLEMENTATION STATUS (source only; not compiled, not run in the worker that wrote it):
+//   Connected: GLOBAL/PARAMS setup, the engine popup, the supervised Analyse and Generate transactions (UI thread, progress
+//   with cancel, undo group, exact marker-start revalidation, rollback of own insertions), the Generate publication through
+//   store::PublishJob (fresh input re-read, durable publish, undoable CHANGED_VALUE manifest switch), the transient sequence
+//   data lifecycle (invalid on setup, resetup, duplication and flatten), and SmartFX pre-render/render through
+//   store::verifyForRender with restoreAlpha.
+//   NOT connected (BLOCKED, named in the report): the Status and Results-folder custom UI surface and its PF_Event_DRAW that
+//   captures the instance identity. Until that capture exists the transient identity stays invalid and Analyse/Generate refuse
+//   with the message in reacquireInstance(). No Status text is drawn and no Results-folder path is shown.
+//
+// UNVERIFIED SDK assumptions: every call marked "UNVERIFIED" uses a name or argument order taken from the T4 evidence
+// (build/r31-evidence) or from memory and must be confirmed against the SDK 27 headers on the Windows build host.
+// Frame times are derived from the parent comp frame duration and the layer in-point; interpreted footage rates, display
+// origins and proxies are refused or unverified as listed in the report.
+
+#include "AEConfig.h"
+#include "AE_EffectVers.h"
+#include "AE_PluginData.h"
+#include "entry.h"
+#include "AE_Effect.h"
+#include "AE_EffectCB.h"
+#include "AE_Macros.h"
+#include "AE_EffectCBSuites.h"
+#include "AE_GeneralPlug.h"
+#include "AE_EffectSuites.h"
+
+#include "after_effects_fr/FrameRepairAE.h"
+#include "framerepair/FrameRepair.h"
+#include "store/ResultStore.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace fr = shiftloom::fr;
+namespace st = shiftloom::store;
+namespace ma = shiftloom::ma;
+namespace ae = shiftloom::fr::ae;
+
+static_assert(ae::kEffectVersion == 525825, "PiPL version");
+static_assert(ae::kOutFlags == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_NON_PARAM_VARY | PF_OutFlag_WIDE_TIME_INPUT), "out flags");
+
+namespace {
+
+// A user-facing refusal: the operation cannot be done as supported. Never a silent fallback.
+struct Refusal : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+[[noreturn]] void refuse(const std::string& why) { throw Refusal(why); }
+
+// ======================================================================================================================
+// A. Host SDK helpers (same shape as the frozen Motion Align adapter)
+// ======================================================================================================================
+template <class S>
+class SuiteRef {
+ public:
+  SuiteRef(SPBasicSuite* b, const char* name, int version) : b_(b), name_(name), version_(version) {
+    const void* p = nullptr;
+    if (b_ && b_->AcquireSuite(name_, version_, &p) == 0) s_ = static_cast<const S*>(p);
+  }
+  ~SuiteRef() {
+    if (s_) b_->ReleaseSuite(name_, version_);
+  }
+  SuiteRef(const SuiteRef&) = delete;
+  SuiteRef& operator=(const SuiteRef&) = delete;
+  const S* get() const { return s_; }
+  const S* operator->() const { return s_; }
+  explicit operator bool() const { return s_ != nullptr; }
+
+ private:
+  SPBasicSuite* b_;
+  const char* name_;
+  int version_;
+  const S* s_ = nullptr;
+};
+
+struct Defer {
+  std::function<void()> f;
+  explicit Defer(std::function<void()> fn) : f(std::move(fn)) {}
+  ~Defer() {
+    if (f) f();
+  }
+  Defer(const Defer&) = delete;
+  Defer& operator=(const Defer&) = delete;
+};
+
+void ck(A_Err err, const char* what) {
+  if (err != A_Err_NONE) refuse(std::string("After Effects reported an error (") + std::to_string(static_cast<int>(err)) + ") during: " + what);
+}
+
+AEGP_PluginID g_pluginId = 0;  // set once in GLOBAL_SETUP (single-threaded); read-only afterwards
+
+void setMessage(PF_OutData* out, const std::string& msg) {
+  std::snprintf(out->return_msg, sizeof(out->return_msg), "%s", msg.c_str());
+  out->out_flags |= PF_OutFlag_DISPLAY_ERROR_MESSAGE;
+}
+
+struct Suites {
+  SuiteRef<AEGP_PFInterfaceSuite1> pfi;
+  SuiteRef<AEGP_ProjSuite6> proj;
+  SuiteRef<AEGP_ItemSuite9> item;
+  SuiteRef<AEGP_CompSuite13> comp;
+  SuiteRef<AEGP_LayerSuite9> layer;
+  SuiteRef<AEGP_EffectSuite5> effect;
+  SuiteRef<AEGP_StreamSuite7> stream;
+  SuiteRef<AEGP_KeyframeSuite5> keyframe;  // UNVERIFIED: marker streams are read and written through the keyframe suite
+  SuiteRef<AEGP_UtilitySuite6> util;
+  SuiteRef<AEGP_LayerRenderOptionsSuite1> lro;  // UNVERIFIED suite name/version (T4 names it AEGP_LayerRenderOptionsSuite1)
+  SuiteRef<AEGP_RenderSuite4> render;           // UNVERIFIED suite name/version (T4 names it AEGP_RenderSuite4)
+  SuiteRef<PF_WorldSuite2> world;
+  SuiteRef<PF_HandleSuite1> handle;
+  SuiteRef<PF_AppSuite6> app;  // UNVERIFIED: PF app suite version for the progress dialog (T4: kPFAppSuiteVersion6)
+
+  explicit Suites(SPBasicSuite* b)
+      : pfi(b, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1),
+        proj(b, kAEGPProjSuite, kAEGPProjSuiteVersion6),
+        item(b, kAEGPItemSuite, kAEGPItemSuiteVersion9),
+        comp(b, kAEGPCompSuite, kAEGPCompSuiteVersion13),
+        layer(b, kAEGPLayerSuite, kAEGPLayerSuiteVersion9),
+        effect(b, kAEGPEffectSuite, kAEGPEffectSuiteVersion5),
+        stream(b, kAEGPStreamSuite, kAEGPStreamSuiteVersion7),
+        keyframe(b, kAEGPKeyframeSuite, kAEGPKeyframeSuiteVersion5),
+        util(b, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6),
+        lro(b, kAEGPLayerRenderOptionsSuite, kAEGPLayerRenderOptionsSuiteVersion1),
+        render(b, kAEGPRenderSuite, kAEGPRenderSuiteVersion4),
+        world(b, kPFWorldSuite, kPFWorldSuiteVersion2),
+        handle(b, kPFHandleSuite, kPFHandleSuiteVersion1),
+        app(b, kPFAppSuite, kPFAppSuiteVersion6) {}
+};
+
+// ======================================================================================================================
+// B. Exact rationals (reduced int64, positive denominator). Every overflow refuses; nothing is rounded.
+// ======================================================================================================================
+struct Q {
+  std::int64_t n = 0, d = 1;
+};
+
+bool mulOv(std::int64_t a, std::int64_t b, std::int64_t& r) {
+  long long hi = 0;
+  const long long lo = _mul128(a, b, &hi);
+  r = lo;
+  return hi != (lo >> 63);
+}
+bool addOv(std::int64_t a, std::int64_t b, std::int64_t& r) {
+  const std::uint64_t ua = static_cast<std::uint64_t>(a), ub = static_cast<std::uint64_t>(b);
+  r = static_cast<std::int64_t>(ua + ub);
+  return ((a ^ r) & (b ^ r)) < 0;
+}
+std::int64_t gcd64(std::int64_t a, std::int64_t b) {
+  a = a < 0 ? -a : a;
+  b = b < 0 ? -b : b;
+  while (b != 0) {
+    const std::int64_t t = a % b;
+    a = b;
+    b = t;
+  }
+  return a;
+}
+Q qMake(std::int64_t n, std::int64_t d) {
+  if (d == 0 || n == std::numeric_limits<std::int64_t>::min() || d == std::numeric_limits<std::int64_t>::min())
+    refuse("internal: invalid time rational");
+  if (d < 0) {
+    n = -n;
+    d = -d;
+  }
+  const std::int64_t g = gcd64(n, d);
+  if (g > 1) {
+    n /= g;
+    d /= g;
+  }
+  return Q{n, d};
+}
+const char* kTimeOverflow = "time arithmetic overflowed (times are not exactly representable)";
+Q qAdd(const Q& a, const Q& b) {
+  const std::int64_t g = gcd64(a.d, b.d), ad = a.d / g, bd = b.d / g;
+  std::int64_t t1, t2, num, den;
+  if (mulOv(a.n, bd, t1) || mulOv(b.n, ad, t2) || addOv(t1, t2, num) || mulOv(a.d, bd, den)) refuse(kTimeOverflow);
+  return qMake(num, den);
+}
+Q qNeg(const Q& a) { return Q{-a.n, a.d}; }
+Q qSub(const Q& a, const Q& b) { return qAdd(a, qNeg(b)); }
+Q qMul(const Q& a, const Q& b) {
+  std::int64_t n, d;
+  if (mulOv(a.n, b.n, n) || mulOv(a.d, b.d, d)) refuse(kTimeOverflow);
+  return qMake(n, d);
+}
+Q qDiv(const Q& a, const Q& b) {
+  if (b.n == 0) refuse("internal: division by a zero time");
+  std::int64_t n, d;
+  if (mulOv(a.n, b.d, n) || mulOv(a.d, b.n, d)) refuse(kTimeOverflow);
+  return qMake(n, d);
+}
+int qCmp(const Q& a, const Q& b) {
+  std::int64_t l, r;
+  if (mulOv(a.n, b.d, l) || mulOv(b.n, a.d, r)) refuse(kTimeOverflow);
+  return l < r ? -1 : (l > r ? 1 : 0);
+}
+std::int64_t qFloor(const Q& a) {
+  std::int64_t q = a.n / a.d;
+  if ((a.n % a.d != 0) && (a.n < 0)) --q;
+  return q;
+}
+Q qFromTime(const A_Time& t) {
+  if (t.scale == 0) refuse("internal: a time has a zero scale");
+  return qMake(static_cast<std::int64_t>(t.value), static_cast<std::int64_t>(t.scale));
+}
+A_Time toATime(const Q& q) {
+  if (q.n > std::numeric_limits<A_long>::max() || q.n < std::numeric_limits<A_long>::min() ||
+      q.d > static_cast<std::int64_t>(std::numeric_limits<A_u_long>::max()))
+    refuse("a frame time is not representable by the host (time out of range)");
+  A_Time t;
+  t.value = static_cast<A_long>(q.n);
+  t.scale = static_cast<A_u_long>(q.d);
+  return t;
+}
+
+// ======================================================================================================================
+// C. Manifest parameter (kParamState) and handle text
+// ======================================================================================================================
+PF_Handle newHandleText(const PF_HandleSuite1* hs, const std::string& text) {
+  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(text.size()));
+  if (!h) return nullptr;
+  void* p = hs->host_lock_handle(h);
+  if (!p) {
+    hs->host_dispose_handle(h);
+    return nullptr;
+  }
+  if (!text.empty()) std::memcpy(p, text.data(), text.size());
+  hs->host_unlock_handle(h);
+  return h;
+}
+
+std::string readHandleText(const PF_HandleSuite1* hs, PF_Handle h) {
+  if (!h) return std::string();
+  const std::size_t n = static_cast<std::size_t>(hs->host_get_handle_size(h));
+  if (n == 0) return std::string();
+  const void* p = hs->host_lock_handle(h);
+  if (!p) refuse("the Frame Repair state parameter could not be locked");
+  std::string s(static_cast<const char*>(p), n);
+  hs->host_unlock_handle(h);
+  return s;
+}
+
+// Arbitrary-data callbacks: the parameter holds the manifest text verbatim. Non-time-varying, so interpolation keeps the left value.
+PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
+  (void)out;
+  PF_ArbParamsExtra* x = static_cast<PF_ArbParamsExtra*>(extra);
+  if (!x) return PF_Err_BAD_CALLBACK_PARAM;
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  try {
+    switch (x->which_function) {
+      case PF_Arbitrary_NEW_FUNC: {
+        PF_Handle h = newHandleText(hs.get(), std::string());
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.new_func_params.arbPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_DISPOSE_FUNC:
+        if (x->u.dispose_func_params.arbH) hs->host_dispose_handle(x->u.dispose_func_params.arbH);
+        return PF_Err_NONE;
+      case PF_Arbitrary_COPY_FUNC: {
+        PF_Handle h = newHandleText(hs.get(), readHandleText(hs.get(), x->u.copy_func_params.src_arbH));
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.copy_func_params.dst_arbPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_FLAT_SIZE_FUNC:
+        *x->u.flat_size_func_params.flat_data_sizePLu = static_cast<A_u_long>(hs->host_get_handle_size(x->u.flat_size_func_params.arbH));
+        return PF_Err_NONE;
+      case PF_Arbitrary_FLATTEN_FUNC: {
+        const std::string t = readHandleText(hs.get(), x->u.flatten_func_params.arbH);
+        if (x->u.flatten_func_params.buf_sizeLu < t.size()) return PF_Err_BAD_CALLBACK_PARAM;
+        if (!t.empty()) std::memcpy(x->u.flatten_func_params.flat_dataPV, t.data(), t.size());
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_UNFLATTEN_FUNC: {
+        const std::string t = x->u.unflatten_func_params.buf_sizeLu == 0
+                                  ? std::string()
+                                  : std::string(static_cast<const char*>(x->u.unflatten_func_params.flat_dataPV), x->u.unflatten_func_params.buf_sizeLu);
+        PF_Handle h = newHandleText(hs.get(), t);
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.unflatten_func_params.arbPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_INTERP_FUNC: {
+        PF_Handle h = newHandleText(hs.get(), readHandleText(hs.get(), x->u.interp_func_params.left_arbH));
+        if (!h) return PF_Err_OUT_OF_MEMORY;
+        *x->u.interp_func_params.interpPH = h;
+        return PF_Err_NONE;
+      }
+      case PF_Arbitrary_COMPARE_FUNC:
+        *x->u.compare_func_params.compareP =
+            readHandleText(hs.get(), x->u.compare_func_params.a_arbH) == readHandleText(hs.get(), x->u.compare_func_params.b_arbH)
+                ? PF_ArbCompare_EQUAL
+                : PF_ArbCompare_NOT_EQUAL;
+        return PF_Err_NONE;
+      case PF_Arbitrary_PRINT_SIZE_FUNC:
+        *x->u.print_size_func_params.print_sizePLu = 0;
+        return PF_Err_NONE;
+      case PF_Arbitrary_PRINT_FUNC:
+        x->u.print_func_params.print_bufPC[0] = '\0';
+        return PF_Err_NONE;
+      case PF_Arbitrary_SCAN_FUNC:
+        return PF_Err_NONE;
+      default:
+        return PF_Err_NONE;
+    }
+  } catch (const std::bad_alloc&) {
+    return PF_Err_OUT_OF_MEMORY;
+  } catch (...) {
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+}
+
+// ======================================================================================================================
+// D. Transient instance identity (sequence data). Never flattened, never a usable association after setup, resetup or
+//    duplication. Captured only from a permitted Status DRAW (not connected in this build; see the status note above).
+// ======================================================================================================================
+constexpr std::uint32_t kTransientMagic = 0x46524149u;  // "FRAI"
+struct Transient {
+  std::uint32_t magic = 0;
+  std::int32_t valid = 0;
+  A_long compItemId = 0;
+  A_long layerId = 0;
+  std::int32_t streamId = 0;  // AEGP_GetUniqueStreamID of the Engine parameter stream (session-unique)
+};
+
+// Returns a handle holding an invalid transient record. Used for setup, resetup and flatten.
+PF_Handle newTransientHandle(const PF_HandleSuite1* hs) {
+  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(sizeof(Transient)));
+  if (!h) return nullptr;
+  void* p = hs->host_lock_handle(h);
+  if (!p) {
+    hs->host_dispose_handle(h);
+    return nullptr;
+  }
+  Transient t;
+  std::memcpy(p, &t, sizeof t);
+  hs->host_unlock_handle(h);
+  return h;
+}
+
+// Invalidates a live transient record in place (resetup, after duplication). Records of another size are replaced.
+PF_Handle resetupTransient(const PF_HandleSuite1* hs, PF_Handle existing) {
+  if (!existing || hs->host_get_handle_size(existing) != sizeof(Transient)) {
+    if (existing) hs->host_dispose_handle(existing);
+    return newTransientHandle(hs);
+  }
+  void* p = hs->host_lock_handle(existing);
+  if (!p) return newTransientHandle(hs);
+  Transient t;
+  std::memcpy(p, &t, sizeof t);
+  hs->host_unlock_handle(existing);
+  return existing;
+}
+
+// A flattened copy holds no identity: an empty handle, which unflattens to an invalid record through resetup.
+PF_Handle newEmptyFlatHandle(const PF_HandleSuite1* hs) { return hs->host_new_handle(0); }
+
+// Reads the captured identity for an operation. Refuses when none is valid.
+Transient readTransient(const PF_HandleSuite1* hs, PF_Handle h) {
+  if (!h || hs->host_get_handle_size(h) != sizeof(Transient)) refuse("Frame Repair: this instance has no captured identity.");
+  const void* p = hs->host_lock_handle(h);
+  if (!p) refuse("Frame Repair: the instance identity could not be read.");
+  Transient t;
+  std::memcpy(&t, p, sizeof t);
+  hs->host_unlock_handle(h);
+  if (t.magic != kTransientMagic || t.valid == 0) {
+    refuse(
+        "Frame Repair: the instance identity has not been captured. The Status surface that captures it is not part of this "
+        "build, so Analyse and Generate stay refused.");
+  }
+  return t;
+}
+
+// ======================================================================================================================
+// E. Instance reacquisition by comp item ID, layer ID and unique stream ID. Ambiguity is refused, never guessed.
+// ======================================================================================================================
+struct Instance {
+  AEGP_CompH comp = nullptr;
+  AEGP_LayerH layer = nullptr;
+  AEGP_EffectRefH effect = nullptr;  // caller disposes
+};
+
+// Session-unique ID of this effect's Engine parameter stream (AEGP_GetUniqueStreamID; UNVERIFIED beyond the T4 evidence).
+std::int32_t engineStreamId(Suites& s, AEGP_EffectRefH eff) {
+  AEGP_StreamRefH st = nullptr;
+  ck(s.stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, ae::kParamEngine, &st), "AEGP_GetNewEffectStreamByIndex");
+  Defer dSt([&] { s.stream->AEGP_DisposeStream(st); });
+  std::int32_t sid = 0;
+  ck(s.stream->AEGP_GetUniqueStreamID(st, &sid), "AEGP_GetUniqueStreamID");
+  return sid;
+}
+
+Instance reacquireInstance(Suites& s, const Transient& t) {
+  Instance inst;
+  int compMatches = 0;
+  A_long numProjects = 0;
+  ck(s.proj->AEGP_GetNumProjects(&numProjects), "AEGP_GetNumProjects");
+  for (A_long p = 0; p < numProjects; ++p) {
+    AEGP_ProjectH proj = nullptr;
+    ck(s.proj->AEGP_GetProjectByIndex(p, &proj), "AEGP_GetProjectByIndex");
+    AEGP_ItemH item = nullptr;
+    ck(s.item->AEGP_GetFirstProjItem(proj, &item), "AEGP_GetFirstProjItem");
+    while (item) {
+      AEGP_ItemType type = AEGP_ItemType_NONE;
+      ck(s.item->AEGP_GetItemType(item, &type), "AEGP_GetItemType");
+      A_long id = 0;
+      ck(s.item->AEGP_GetItemID(item, &id), "AEGP_GetItemID");
+      if (type == AEGP_ItemType_COMP && id == t.compItemId) {
+        AEGP_CompH c = nullptr;
+        ck(s.comp->AEGP_GetCompFromItem(item, &c), "AEGP_GetCompFromItem");
+        inst.comp = c;
+        ++compMatches;
+      }
+      AEGP_ItemH next = nullptr;
+      ck(s.item->AEGP_GetNextProjItem(proj, item, &next), "AEGP_GetNextProjItem");
+      item = next;
+    }
+  }
+  if (compMatches != 1) refuse("Frame Repair: the composition of this instance is missing or ambiguous; the instance was not used.");
+
+  ck(s.layer->AEGP_GetLayerFromLayerID(inst.comp, t.layerId, &inst.layer), "AEGP_GetLayerFromLayerID");
+  if (!inst.layer) refuse("Frame Repair: the layer of this instance is missing; the instance was not used.");
+
+  A_long numEffects = 0;
+  ck(s.effect->AEGP_GetLayerNumEffects(inst.layer, &numEffects), "AEGP_GetLayerNumEffects");  // UNVERIFIED call shape
+  int matches = 0;
+  for (A_long i = 0; i < numEffects; ++i) {
+    AEGP_EffectRefH eff = nullptr;
+    ck(s.effect->AEGP_GetLayerEffectByIndex(g_pluginId, inst.layer, i, &eff), "AEGP_GetLayerEffectByIndex");  // UNVERIFIED
+    const std::int32_t sid = engineStreamId(s, eff);
+    if (sid == t.streamId) {
+      ++matches;
+      if (matches == 1) {
+        inst.effect = eff;  // kept for the caller, who disposes it
+      } else {
+        s.effect->AEGP_DisposeEffect(eff);
+      }
+    } else {
+      s.effect->AEGP_DisposeEffect(eff);
+    }
+  }
+  if (matches != 1) {
+    if (inst.effect) {
+      s.effect->AEGP_DisposeEffect(inst.effect);
+      inst.effect = nullptr;
+    }
+    refuse("Frame Repair: the instance is missing or ambiguous on its layer; the instance was not used.");
+  }
+  return inst;
+}
+
+// ======================================================================================================================
+// F. Timing: frame ordinal <-> layer time, exactly, from the parent comp frame duration and the layer in-point.
+// ======================================================================================================================
+struct Timing {
+  Q inPoint;     // layer time of ordinal 0
+  Q frameDur;    // one native frame
+  std::int64_t count = 0;
+  A_Time fdur{};  // the comp frame duration as the host reports it
+};
+
+Timing readTiming(Suites& s, AEGP_LayerH layer) {
+  AEGP_LayerFlags flags = 0;
+  ck(s.layer->AEGP_GetLayerFlags(layer, &flags), "AEGP_GetLayerFlags");
+  if (flags & AEGP_LayerFlag_TIME_REMAPPING) refuse("the layer uses time remapping; its native frames are not unambiguous (unsupported)");
+  if (flags & (AEGP_LayerFlag_FRAME_BLENDING | AEGP_LayerFlag_ADVANCED_FRAME_BLENDING))
+    refuse("the layer uses frame blending; blended frames are not native frames (unsupported)");
+  if (flags & AEGP_LayerFlag_COLLAPSE) refuse("the layer is collapsed / continuously rasterized; its native pixels are not defined (unsupported)");
+  if (flags & (AEGP_LayerFlag_ADJUSTMENT_LAYER | AEGP_LayerFlag_NULL_LAYER)) refuse("the layer is an adjustment or null layer and has no source frames");
+
+  AEGP_CompH comp = nullptr;
+  ck(s.layer->AEGP_GetLayerParentComp(layer, &comp), "AEGP_GetLayerParentComp");
+  Timing tm;
+  ck(s.comp->AEGP_GetCompFrameDuration(comp, &tm.fdur), "AEGP_GetCompFrameDuration");
+  tm.frameDur = qFromTime(tm.fdur);
+  if (tm.frameDur.n <= 0) refuse("the composition has a non-positive frame duration");
+
+  A_Time in{}, dur{};
+  ck(s.layer->AEGP_GetLayerInPoint(layer, AEGP_LTimeMode_LayerTime, &in), "AEGP_GetLayerInPoint");
+  ck(s.layer->AEGP_GetLayerDuration(layer, AEGP_LTimeMode_LayerTime, &dur), "AEGP_GetLayerDuration");
+  tm.inPoint = qFromTime(in);
+  const Q span = qFromTime(dur);
+  if (span.n <= 0) refuse("the layer has no duration");
+  const Q frames = qDiv(span, tm.frameDur);
+  tm.count = qFloor(frames) + (frames.n % frames.d != 0 ? 1 : 0);  // a partial last frame is still one native frame
+  if (tm.count <= 0) refuse("the layer has no native frames");
+  return tm;
+}
+
+// The native ordinal whose interval contains layer time t (exact, subframe times included).
+std::int64_t ordinalOf(const Timing& tm, const A_Time& t) { return qFloor(qDiv(qSub(qFromTime(t), tm.inPoint), tm.frameDur)); }
+A_Time timeOf(const Timing& tm, std::int64_t ordinal) { return toATime(qAdd(tm.inPoint, qMul(Q{ordinal, 1}, tm.frameDur))); }
+
+// ======================================================================================================================
+// G. Pixels: host worlds <-> fr::Image (top-down straight RGBA float), and the store's input feed (bottom-up LE RGBA32F).
+// ======================================================================================================================
+struct WorldFmt {
+  int depth = 0;  // 8 | 16 | 32
+};
+
+WorldFmt worldFormat(const PF_WorldSuite2* ws, const PF_EffectWorld* w) {
+  PF_PixelFormat pf = PF_PixelFormat_INVALID;
+  if (!ws || ws->PF_GetPixelFormat(w, &pf) != PF_Err_NONE) refuse("could not read the pixel format of a checked-out world");
+  WorldFmt f;
+  switch (pf) {
+    case PF_PixelFormat_ARGB32: f.depth = 8; break;
+    case PF_PixelFormat_ARGB64: f.depth = 16; break;
+    case PF_PixelFormat_ARGB128: f.depth = 32; break;
+    default: refuse("the world has an unsupported pixel format (only ARGB 8/16/32-bpc is supported)");
+  }
+  return f;
+}
+
+// Top-down rows. 8-bit /255, 16-bit /32768, float as is. Premultiplied alpha is kept as the host supplies it.
+fr::Image worldToImage(const PF_EffectWorld& w, const WorldFmt& f) {
+  const std::uint32_t W = static_cast<std::uint32_t>(w.width), H = static_cast<std::uint32_t>(w.height);
+  fr::Image img(W, H);
+  for (std::uint32_t y = 0; y < H; ++y) {
+    const char* base = static_cast<const char*>(static_cast<const void*>(w.data));
+    const char* row = base + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(w.rowbytes);
+    std::array<float, 4>* o = img.data.data() + static_cast<std::size_t>(y) * W;
+    if (f.depth == 8) {
+      const PF_Pixel8* p = reinterpret_cast<const PF_Pixel8*>(row);
+      for (std::uint32_t x = 0; x < W; ++x)
+        o[x] = {p[x].red / 255.0f, p[x].green / 255.0f, p[x].blue / 255.0f, p[x].alpha / 255.0f};
+    } else if (f.depth == 16) {
+      const PF_Pixel16* p = reinterpret_cast<const PF_Pixel16*>(row);
+      for (std::uint32_t x = 0; x < W; ++x)
+        o[x] = {p[x].red / 32768.0f, p[x].green / 32768.0f, p[x].blue / 32768.0f, p[x].alpha / 32768.0f};
+    } else {
+      const PF_PixelFloat* p = reinterpret_cast<const PF_PixelFloat*>(row);
+      for (std::uint32_t x = 0; x < W; ++x) o[x] = {p[x].red, p[x].green, p[x].blue, p[x].alpha};
+    }
+  }
+  return img;
+}
+
+// Feeds one frame to the store consumer: metadata first, then every pixel bottom-to-top, little-endian RGBA32F.
+void feedFrame(const fr::Frame& f, std::int64_t ordinal, std::int64_t count, const Timing& tm, st::FrameConsumer& c) {
+  const std::uint32_t W = f.image.width, H = f.image.height;
+  st::FrameMeta meta;
+  meta.role = "source";
+  meta.frame = ordinal;
+  meta.rangeFirst = 0;
+  meta.rangeLast = count - 1;
+  const Q t = qAdd(tm.inPoint, qMul(Q{ordinal, 1}, tm.frameDur));
+  meta.time = ma::Rational{t.n, t.d};
+  meta.timeOrigin = ma::Rational{0, 1};
+  meta.fps = ma::Rational{static_cast<std::int64_t>(tm.fdur.scale), static_cast<std::int64_t>(tm.fdur.value)};
+  meta.par = ma::Rational{1, 1};  // UNVERIFIED: pixel aspect is not read in this build
+  meta.view = std::string();      // UNVERIFIED: no authoritative AE view identifier (T4 section 3, view identity BLOCKED)
+  meta.proxy[0] = ma::Rational{1, 1};
+  meta.proxy[1] = ma::Rational{1, 1};
+  meta.format[0] = 0;
+  meta.format[1] = 0;
+  meta.format[2] = static_cast<std::int64_t>(W);
+  meta.format[3] = static_cast<std::int64_t>(H);
+  meta.bbox[0] = 0;
+  meta.bbox[1] = 0;
+  meta.bbox[2] = static_cast<std::int64_t>(W);
+  meta.bbox[3] = static_cast<std::int64_t>(H);
+  c.image(meta);
+
+  std::vector<std::uint8_t> row(static_cast<std::size_t>(W) * 16);
+  for (std::uint32_t yy = 0; yy < H; ++yy) {
+    const std::uint32_t y = H - 1 - yy;  // bottom-to-top
+    for (std::uint32_t x = 0; x < W; ++x) {
+      const std::array<float, 4>& px = f.image.data[static_cast<std::size_t>(y) * W + x];
+      std::memcpy(row.data() + static_cast<std::size_t>(x) * 16, px.data(), 16);  // host little-endian
+    }
+    c.pixels(row.data(), W);
+  }
+}
+
+// ======================================================================================================================
+// H. Source access: the full evaluated upstream of this effect (native frame ordinal -> full-scale RGBA float).
+//    UNVERIFIED route: AEGP_NewFromUpstreamOfEffect + AEGP_RenderAndCheckoutLayerFrame (T4 evidence, not confirmed for SDK 27).
+// ======================================================================================================================
+class UpstreamSource final : public fr::Source {
+ public:
+  UpstreamSource(Suites& s, AEGP_EffectRefH effect, const Timing& tm) : s_(s), effect_(effect), tm_(tm) {}
+
+  std::size_t count() override { return static_cast<std::size_t>(tm_.count); }
+
+  fr::Frame read(std::size_t ordinal) override {
+    AEGP_LayerRenderOptionsH opts = nullptr;
+    ck(s_.lro->AEGP_NewFromUpstreamOfEffect(g_pluginId, effect_, &opts), "AEGP_NewFromUpstreamOfEffect");  // UNVERIFIED
+    Defer dOpts([&] { s_.lro->AEGP_DisposeLayerRenderOptions(opts); });  // UNVERIFIED name
+    ck(s_.lro->AEGP_SetTime(opts, timeOf(tm_, static_cast<std::int64_t>(ordinal))), "AEGP_SetTime");  // UNVERIFIED
+    ck(s_.lro->AEGP_SetDownsampleFactor(opts, 1, 1), "AEGP_SetDownsampleFactor");  // UNVERIFIED: full scale only
+    ck(s_.lro->AEGP_SetWorldType(opts, AEGP_WorldType_32), "AEGP_SetWorldType(32)");  // UNVERIFIED: 32-bpc capture
+
+    AEGP_FrameReceiptH receipt = nullptr;
+    ck(s_.render->AEGP_RenderAndCheckoutLayerFrame(opts, FALSE, nullptr, nullptr, &receipt), "AEGP_RenderAndCheckoutLayerFrame");  // UNVERIFIED args
+    Defer dReceipt([&] { s_.render->AEGP_CheckinFrame(receipt); });  // UNVERIFIED name
+    AEGP_WorldH world = nullptr;
+    ck(s_.render->AEGP_GetReceiptWorld(receipt, &world), "AEGP_GetReceiptWorld");  // UNVERIFIED
+    return frameFromReceipt(world);
+  }
+
+  fr::Digest digest(std::size_t ordinal, const fr::Frame& frame) override {
+    // The store's shipped digest over exactly the frame just read; no second evaluation.
+    const st::InputKey key{st::Role::Source, static_cast<std::int64_t>(ordinal), std::string()};
+    return st::digestInput(key, [&](const st::InputKey&, st::FrameConsumer& c) {
+      feedFrame(frame, static_cast<std::int64_t>(ordinal), tm_.count, tm_, c);
+    });
+  }
+
+ private:
+  // BLOCKED (see the report): turning the AEGP receipt world into pixels needs AEGP_WorldSuite3 accessors that are not verified
+  // against SDK 27 in this build. Until they are, every Source read refuses with this named message. Nothing is substituted.
+  fr::Frame frameFromReceipt(AEGP_WorldH /*world*/) {
+    refuse("Frame Repair: the upstream Source pixels cannot be read in this build (receipt world accessors not verified; BLOCKED)");
+  }
+
+  Suites& s_;
+  AEGP_EffectRefH effect_;
+  const Timing& tm_;
+};
+
+// ======================================================================================================================
+// I. Timing metadata carried with each output (OutputRecord::recipe). The store digests include time, fps and range, and
+//    SmartFX render has no AEGP access to recompute them, so Generate records them and render reads them back.
+// ======================================================================================================================
+std::vector<std::uint8_t> metaRecipe(const Timing& tm) {
+  char buf[256];
+  std::snprintf(buf, sizeof buf, "shiftloom-fr-meta v1 count=%lld inpoint=%lld/%lld fdur=%ld/%lu", static_cast<long long>(tm.count),
+                static_cast<long long>(tm.inPoint.n), static_cast<long long>(tm.inPoint.d), static_cast<long>(tm.fdur.value),
+                static_cast<unsigned long>(tm.fdur.scale));
+  return std::vector<std::uint8_t>(buf, buf + std::strlen(buf));
+}
+
+Timing parseMetaRecipe(const std::vector<std::uint8_t>& bytes) {
+  const std::string text(bytes.begin(), bytes.end());
+  long long count = 0, inN = 0, inD = 0;
+  long fv = 0;
+  unsigned long fs = 0;
+  if (std::sscanf(text.c_str(), "shiftloom-fr-meta v1 count=%lld inpoint=%lld/%lld fdur=%ld/%lu", &count, &inN, &inD, &fv, &fs) != 5 || inD <= 0 || fs == 0)
+    refuse("Frame Repair: the saved frame timing is damaged or from an unknown format; Generate again.");
+  Timing tm;
+  tm.count = count;
+  tm.inPoint = qMake(inN, inD);
+  tm.fdur.value = static_cast<A_long>(fv);
+  tm.fdur.scale = static_cast<A_u_long>(fs);
+  tm.frameDur = qFromTime(tm.fdur);
+  return tm;
+}
+
+// Start times of every marker on the layer (the native marker stream). Only start times are read; comments, durations and flags
+// are never read or changed. UNVERIFIED: marker keyframes are read through the keyframe suite on AEGP_LayerStream_MARKER.
+std::vector<A_Time> readMarkerStarts(Suites& s, AEGP_LayerH layer) {
+  AEGP_StreamRefH ms = nullptr;
+  ck(s.stream->AEGP_GetNewLayerStream(g_pluginId, layer, AEGP_LayerStream_MARKER, &ms), "AEGP_GetNewLayerStream(MARKER)");
+  Defer dMs([&] { s.stream->AEGP_DisposeStream(ms); });
+  A_long n = 0;
+  ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &n), "AEGP_GetStreamNumKFs");
+  std::vector<A_Time> out;
+  for (A_long i = 0; i < n; ++i) {
+    A_Time t{};
+    ck(s.keyframe->AEGP_GetKeyframeTime(ms, i, AEGP_LTimeMode_LayerTime, &t), "AEGP_GetKeyframeTime");
+    out.push_back(t);
+  }
+  return out;
+}
+
+// ======================================================================================================================
+// J. Progress dialog with cancel (PFAppSuite6). UNVERIFIED: the dialog declarations and the UTF-16 title type (T4 section 3).
+// ======================================================================================================================
+class ProgressJob final : public fr::Job {
+ public:
+  explicit ProgressJob(Suites& s) : s_(s) {
+    if (!s_.app) return;  // the dialog is optional; cancel then cannot be requested through it
+    static const A_UTF16Char kTitle[] = {'S', 'h', 'i', 'f', 't', 'l', 'o', 'o', 'm', ' ', 'F', 'r', 'a', 'm', 'e', ' ', 'R', 'e', 'p', 'a', 'i', 'r', 0};
+    (void)s_.app->PF_CreateNewAppProgressDialog(kTitle, nullptr, FALSE, &dlg_);
+  }
+  ~ProgressJob() override {
+    if (dlg_) s_.app->PF_DisposeAppProgressDialog(dlg_);
+  }
+  ProgressJob(const ProgressJob&) = delete;
+  ProgressJob& operator=(const ProgressJob&) = delete;
+
+  bool cancelled() override { return cancelled_; }
+  void progress(const char* /*stage*/, std::size_t done, std::size_t total) override {
+    if (!dlg_) return;
+    const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, static_cast<A_long>(done), static_cast<A_long>(total));
+    if (e == PF_Interrupt_CANCEL) cancelled_ = true;
+  }
+
+ private:
+  Suites& s_;
+  PF_AppProgressDialogP dlg_ = nullptr;
+  bool cancelled_ = false;
+};
+
+// ======================================================================================================================
+// K. Analyse (UI thread, supervised). Adds markers only at detected frames that have none, after the core analysis, a
+//    revalidation of the marker starts and the timing, inside one undo group. Own insertions are rolled back on failure.
+// ======================================================================================================================
+bool sameTime(const A_Time& a, const A_Time& b) { return qCmp(qFromTime(a), qFromTime(b)) == 0; }
+
+bool sameStarts(const std::vector<A_Time>& a, const std::vector<A_Time>& b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i)
+    if (!sameTime(a[i], b[i])) return false;
+  return true;
+}
+
+bool sameTiming(const Timing& a, const Timing& b) {
+  return a.count == b.count && qCmp(a.inPoint, b.inPoint) == 0 && qCmp(a.frameDur, b.frameDur) == 0;
+}
+
+// Removes the marker whose start is exactly `at` (the first match). False when none is found.
+bool deleteMarkerAt(Suites& s, AEGP_StreamRefH ms, const A_Time& at) {
+  A_long n = 0;
+  ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &n), "AEGP_GetStreamNumKFs");
+  for (A_long i = 0; i < n; ++i) {
+    A_Time t{};
+    ck(s.keyframe->AEGP_GetKeyframeTime(ms, i, AEGP_LTimeMode_LayerTime, &t), "AEGP_GetKeyframeTime");
+    if (sameTime(t, at)) {
+      ck(s.keyframe->AEGP_DeleteKeyframe(ms, i), "AEGP_DeleteKeyframe(marker)");
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string describeTime(const A_Time& t) { return std::to_string(t.value) + "/" + std::to_string(t.scale) + " s"; }
+
+void analyseTransaction(PF_InData* in) {
+  Suites s(in->pica_basicP);
+  if (!s.handle) refuse("the PF Handle Suite is unavailable");
+  const Transient t = readTransient(s.handle.get(), in->sequence_data);
+  Instance inst = reacquireInstance(s, t);
+  Defer dEff([&] {
+    if (inst.effect) s.effect->AEGP_DisposeEffect(inst.effect);
+  });
+
+  const Timing tm = readTiming(s, inst.layer);
+  const std::vector<A_Time> before = readMarkerStarts(s, inst.layer);
+
+  UpstreamSource source(s, inst.effect, tm);
+  ProgressJob job(s);
+  fr::AnalyseOptions opts;
+  opts.analysisWidth = 480;
+  fr::Analysis result;
+  try {
+    result = fr::analyse(source, job, opts);
+  } catch (const fr::Error& e) {
+    if (e.kind() == fr::ErrorKind::Cancelled) refuse("Analyse cancelled; no markers were added.");
+    throw;
+  }
+
+  // Revalidate: nothing is inserted if the markers or the layer timing changed while the analysis ran.
+  const std::vector<A_Time> now = readMarkerStarts(s, inst.layer);
+  const Timing tmNow = readTiming(s, inst.layer);
+  if (!sameStarts(before, now) || !sameTiming(tm, tmNow))
+    refuse("Frame Repair: markers or layer timing changed during Analyse; nothing was added. Press Analyse again.");
+
+  // Candidates: detections with no marker on their frame yet. Pre-existing markers are never touched.
+  std::vector<std::int64_t> have;
+  for (const A_Time& at : before) have.push_back(ordinalOf(tm, at));
+  std::vector<std::int64_t> add;
+  for (std::size_t ord : result.duplicates) {
+    const std::int64_t o = static_cast<std::int64_t>(ord);
+    if (std::find(have.begin(), have.end(), o) == have.end() && std::find(add.begin(), add.end(), o) == add.end()) add.push_back(o);
+  }
+  if (add.empty()) return;
+
+  ck(s.util->AEGP_StartUndoGroup("Shiftloom Frame Repair: Analyse"), "AEGP_StartUndoGroup");  // UNVERIFIED: UtilitySuite6 name
+  Defer dUndo([&] { s.util->AEGP_EndUndoGroup(); });
+
+  AEGP_StreamRefH ms = nullptr;
+  ck(s.stream->AEGP_GetNewLayerStream(g_pluginId, inst.layer, AEGP_LayerStream_MARKER, &ms), "AEGP_GetNewLayerStream(MARKER)");
+  Defer dMs([&] { s.stream->AEGP_DisposeStream(ms); });
+
+  std::vector<A_Time> added;
+  try {
+    for (std::int64_t o : add) {
+      A_Time at = timeOf(tm, o);
+      AEGP_KeyframeIndex idx = 0;
+      ck(s.keyframe->AEGP_InsertKeyframe(ms, AEGP_LTimeMode_LayerTime, &at, &idx), "AEGP_InsertKeyframe(marker)");  // UNVERIFIED on marker streams
+      added.push_back(at);
+    }
+  } catch (...) {
+    // Roll back only this Analyse's insertions, located by their exact start times. Survivors are named in the message.
+    std::vector<A_Time> left;
+    for (const A_Time& at : added) {
+      try {
+        if (!deleteMarkerAt(s, ms, at)) left.push_back(at);
+      } catch (...) {
+        left.push_back(at);
+      }
+    }
+    if (!left.empty()) {
+      std::string list;
+      for (const A_Time& at : left) list += (list.empty() ? "" : ", ") + describeTime(at);
+      refuse("Frame Repair: Analyse could not finish and could not remove the markers it added. Remaining added markers at: " + list + ".");
+    }
+    throw;  // rolled back cleanly: report the original insertion failure
+  }
+}
+
+// ======================================================================================================================
+// L. Generate (UI thread, supervised). Reads every Source-layer marker start once, repairs one frame per start through the
+//    core, publishes an immutable result through store::PublishJob and switches the manifest after durable publication.
+// ======================================================================================================================
+class ResultSink final : public fr::Sink {
+ public:
+  struct Staged {
+    std::int64_t ordinal = 0;
+    std::int64_t donorA = 0;
+    std::int64_t donorB = 0;
+    std::string name;
+  };
+
+  explicit ResultSink(st::PublishJob& job) : job_(job) {}
+
+  // Payload: u32 width, u32 height, f32 blend (little-endian), then width*height RGBA float32 rows top to bottom.
+  void stage(const fr::SolvedFrame& f, fr::Job& /*job*/) override {
+    const std::uint32_t W = f.image.width, H = f.image.height;
+    std::vector<std::uint8_t> bytes(12 + static_cast<std::size_t>(W) * H * 16);
+    std::memcpy(bytes.data(), &W, 4);
+    std::memcpy(bytes.data() + 4, &H, 4);
+    std::memcpy(bytes.data() + 8, &f.blend, 4);
+    if (!f.image.data.empty()) std::memcpy(bytes.data() + 12, f.image.data.data(), f.image.data.size() * 16);
+    const std::string name = "repair-" + std::to_string(f.ordinal) + ".bin";
+    job_.addPayload(name, bytes.data(), bytes.size());
+    staged_.push_back(Staged{static_cast<std::int64_t>(f.ordinal), static_cast<std::int64_t>(f.donorA), static_cast<std::int64_t>(f.donorB), name});
+  }
+  void discard() noexcept override { staged_.clear(); }
+  const std::vector<Staged>& staged() const { return staged_; }
+
+ private:
+  st::PublishJob& job_;
+  std::vector<Staged> staged_;
+};
+
+// UNVERIFIED packaging assumption: the app's pinned RIFE worker ships beside this .aex as rife_worker.py. The path is derived
+// from this module's own location; no environment variable or search is used.
+std::string rifeWorkerPath() {
+  HMODULE mod = nullptr;
+  if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCSTR>(&rifeWorkerPath), &mod))
+    return std::string();
+  char path[MAX_PATH] = {0};
+  if (GetModuleFileNameA(mod, path, MAX_PATH) == 0) return std::string();
+  std::string p(path);
+  const std::size_t slash = p.find_last_of("\\/");
+  return (slash == std::string::npos ? std::string() : p.substr(0, slash + 1)) + "rife_worker.py";
+}
+
+fr::Engine engineFromPopup(int value) {
+  switch (value) {
+    case ae::kEngineRifeCpu: return fr::Engine::RifeCpu;
+    case ae::kEngineRifeCuda: return fr::Engine::RifeCuda;
+    default: return fr::Engine::Ffmpeg;
+  }
+}
+
+// Writes the manifest text into the hidden state parameter (undoable CHANGED_VALUE). Called only after durable publication.
+// UNVERIFIED: ownership of the previous ARB handle is left to the host ARB lifecycle (no dispose is issued here).
+void switchManifest(PF_InData* in, PF_ParamDef* params[], const std::string& text) {
+  Suites s(in->pica_basicP);
+  if (!s.handle) refuse("the PF Handle Suite is unavailable");
+  PF_Handle nh = newHandleText(s.handle.get(), text);
+  if (!nh) refuse("out of memory while switching the Frame Repair result");
+  params[ae::kParamState]->u.arb_d.value = nh;
+  params[ae::kParamState]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+}
+
+void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
+  Suites s(in->pica_basicP);
+  if (!s.handle) refuse("the PF Handle Suite is unavailable");
+  const Transient t = readTransient(s.handle.get(), in->sequence_data);
+  Instance inst = reacquireInstance(s, t);
+  Defer dEff([&] {
+    if (inst.effect) s.effect->AEGP_DisposeEffect(inst.effect);
+  });
+
+  const Timing tm = readTiming(s, inst.layer);
+  const std::vector<A_Time> starts = readMarkerStarts(s, inst.layer);
+  std::vector<std::int64_t> ordinals;
+  for (const A_Time& at : starts) ordinals.push_back(ordinalOf(tm, at));
+  const fr::Requests requests = fr::normaliseRequests(ordinals, 0, static_cast<std::size_t>(tm.count));
+  if (requests.ordinals.empty() && requests.outOfRange.empty())
+    refuse("Frame Repair: this layer has no markers to repair. Add or Analyse markers first; the previous result stays active.");
+
+  fr::GenerateOptions go;
+  go.engine = engineFromPopup(params[ae::kParamEngine]->u.pd.value);
+  go.firstNumber = 0;
+  go.analysisWidth = 480;
+  go.rife.workerScript = rifeWorkerPath();
+
+  UpstreamSource source(s, inst.effect, tm);
+  ProgressJob job(s);
+  st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
+  ResultSink sink(pub);
+  const fr::Summary sum = fr::generate(source, requests, go, sink, job);
+  if (!sum.publish) refuse(sum.status.empty() ? std::string("Frame Repair: nothing was generated; the previous result stays active.") : sum.status);
+
+  // Snapshot: every requested frame is an output (Resolved with its saved picture, or Unresolved as passthrough).
+  const std::vector<std::uint8_t> recipe = metaRecipe(tm);
+  st::Snapshot snap;
+  snap.settings = {{"engine", fr::engineLabel(go.engine)}, {"analysis width", "480"}};
+  for (const A_Time& at : starts) snap.edits.markerStarts.push_back(ma::Rational{at.value, static_cast<std::int64_t>(at.scale)});
+  snap.maskConnected = false;
+  for (const ResultSink::Staged& sg : sink.staged()) {
+    st::OutputRecord r;
+    r.frame = sg.ordinal;
+    r.view = std::string();
+    r.state = st::OutputState::Resolved;
+    r.required = {st::InputKey{st::Role::Source, sg.ordinal, std::string()}, st::InputKey{st::Role::Source, sg.donorA, std::string()},
+                  st::InputKey{st::Role::Source, sg.donorB, std::string()}};
+    r.files = {sg.name};
+    r.recipe = recipe;
+    snap.outputs.push_back(r);
+  }
+  for (const fr::NotRepairable& nr : sum.blocked) {
+    for (std::size_t o = nr.first; o <= nr.last; ++o) {
+      st::OutputRecord r;
+      r.frame = static_cast<std::int64_t>(o);
+      r.view = std::string();
+      r.state = st::OutputState::Unresolved;
+      snap.outputs.push_back(r);
+    }
+  }
+  // Fresh evaluation of every recorded input through the same source path.
+  const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
+    if (k.role != st::Role::Source) refuse("Frame Repair: an unexpected input role was requested");
+    const fr::Frame f = source.read(static_cast<std::size_t>(k.frame));
+    feedFrame(f, k.frame, tm.count, tm, c);
+  };
+  std::vector<std::int64_t> recorded;
+  for (const st::OutputRecord& o : snap.outputs)
+    for (const st::InputKey& k : o.required) {
+      if (std::find(recorded.begin(), recorded.end(), k.frame) != recorded.end()) continue;
+      recorded.push_back(k.frame);
+      pub.recordInput(k, reader);
+    }
+
+  st::PublishCallbacks cb;
+  cb.reader = reader;
+  cb.settings = [&]() -> st::Settings {
+    return {{"engine", fr::engineLabel(engineFromPopup(params[ae::kParamEngine]->u.pd.value))}, {"analysis width", "480"}};
+  };
+  cb.edits = [&]() -> st::Edits {
+    st::Edits e;
+    for (const A_Time& at : readMarkerStarts(s, inst.layer)) e.markerStarts.push_back(ma::Rational{at.value, static_cast<std::int64_t>(at.scale)});
+    return e;
+  };
+  cb.maskConnected = [] { return false; };
+  cb.cancelled = [&] { return job.cancelled(); };
+  cb.switchManifest = [&](const std::string& text) -> bool {
+    switchManifest(in, params, text);
+    return true;
+  };
+  (void)pub.publish(snap, cb);
+}
+
+// ======================================================================================================================
+// M. SmartFX render. Pre-render declares the own frame and the two donors (distinct checkout IDs); render verifies every
+//    input against the active snapshot, restores the original alpha and writes the saved picture. Render never writes a
+//    parameter and never runs an engine.
+// ======================================================================================================================
+constexpr A_long kIdOwn = 1;
+constexpr A_long kIdDonorA = 2;
+constexpr A_long kIdDonorB = 3;
+
+struct RenderPlan {
+  st::Manifest manifest;
+  bool requested = false;
+  std::int64_t frame = 0;
+  Timing tm;
+  std::int64_t donorA = 0;
+  std::int64_t donorB = 0;
+};
+
+void deletePlan(void* p) { delete static_cast<RenderPlan*>(p); }
+
+std::string readStateText(PF_InData* in) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) refuse("the PF Handle Suite is unavailable");
+  PF_ParamDef def;
+  std::memset(&def, 0, sizeof def);
+  const PF_Err e = PF_CHECKOUT_PARAM(in, ae::kParamState, in->current_time, in->time_step, in->time_scale, &def);
+  if (e != PF_Err_NONE) refuse("the Frame Repair state could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
+  const std::string text = readHandleText(hs.get(), def.u.arb_d.value);
+  PF_CHECKIN_PARAM(in, &def);
+  return text;
+}
+
+PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) {
+  auto plan = std::make_unique<RenderPlan>();
+  const std::string text = readStateText(in);
+  // Native frame ordinal of the current time (UNVERIFIED: assumes the layer starts at comp time zero; see the report).
+  plan->frame = in->time_step > 0 ? static_cast<std::int64_t>(in->current_time / in->time_step) : 0;
+  if (!text.empty()) plan->manifest = st::parseManifest(text);  // throws on newer or damaged text; reported by the guard
+
+  PF_RenderRequest req = x->input->output_request;
+  PF_CheckoutResult own;
+  std::memset(&own, 0, sizeof own);
+  PF_Err e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, kIdOwn, &req, in->current_time, in->time_step, in->time_scale, &own);
+  if (e != PF_Err_NONE) return e;
+
+  const st::OutputRecord* rec = text.empty() ? nullptr : plan->manifest.find(plan->frame, std::string());
+  if (rec && rec->state == st::OutputState::Resolved) {
+    if (rec->required.size() != 3 || rec->required[0].frame != plan->frame)
+      throw std::runtime_error(st::renderFailureText(st::Kind::FrameRepair, plan->frame, st::Reason::DamagedRecord));
+    plan->requested = true;
+    plan->tm = parseMetaRecipe(rec->recipe);
+    plan->donorA = rec->required[1].frame;
+    plan->donorB = rec->required[2].frame;
+    const A_long ids[2] = {kIdDonorA, kIdDonorB};
+    const std::int64_t frames[2] = {plan->donorA, plan->donorB};
+    for (int d = 0; d < 2; ++d) {
+      PF_RenderRequest dreq = x->input->output_request;
+      dreq.rect = own.max_result_rect;  // full donor: the core verifies full frames
+      PF_CheckoutResult dr;
+      std::memset(&dr, 0, sizeof dr);
+      const A_long what = static_cast<A_long>(frames[d] * in->time_step);
+      e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, ids[d], &dreq, what, in->time_step, in->time_scale, &dr);
+      if (e != PF_Err_NONE) return e;
+    }
+  }
+
+  x->output->result_rect = own.result_rect;
+  x->output->max_result_rect = own.max_result_rect;
+  x->output->solid = FALSE;
+  x->output->flags = 0;
+  x->output->pre_render_data = plan.release();
+  x->output->delete_pre_render_data_func = deletePlan;
+  return PF_Err_NONE;
+}
+
+// Checked-out layer, checked back in on every exit.
+struct LayerPix {
+  PF_InData* in;
+  PF_SmartRenderCallbacks* cb;
+  A_long id;
+  PF_EffectWorld* w = nullptr;
+  bool held = false;
+  LayerPix(PF_InData* i, PF_SmartRenderCallbacks* c, A_long idv) : in(i), cb(c), id(idv) {}
+  ~LayerPix() {
+    if (held) cb->checkin_layer_pixels(in->effect_ref, id);
+  }
+  LayerPix(const LayerPix&) = delete;
+  LayerPix& operator=(const LayerPix&) = delete;
+  void get() {
+    const PF_Err e = cb->checkout_layer_pixels(in->effect_ref, id, &w);
+    held = (e == PF_Err_NONE);
+    if (e != PF_Err_NONE) refuse("checking out layer pixels failed (host error " + std::to_string(static_cast<int>(e)) + ")");
+  }
+};
+
+// Writes the restored picture into the output world in its own format. Only the common overlap is written.
+void writeImage(const PF_EffectWorld* out, const WorldFmt& f, const fr::Image& img) {
+  const std::uint32_t W = std::min<std::uint32_t>(img.width, static_cast<std::uint32_t>(out->width));
+  const std::uint32_t H = std::min<std::uint32_t>(img.height, static_cast<std::uint32_t>(out->height));
+  for (std::uint32_t y = 0; y < H; ++y) {
+    char* row = static_cast<char*>(static_cast<void*>(out->data)) + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(out->rowbytes);
+    for (std::uint32_t x = 0; x < W; ++x) {
+      const std::array<float, 4>& p = img.data[static_cast<std::size_t>(y) * img.width + x];
+      auto clampv = [](float v, float hi) { return v < 0.f ? 0.f : (v > hi ? hi : v); };
+      if (f.depth == 8) {
+        PF_Pixel8* o = reinterpret_cast<PF_Pixel8*>(row) + x;
+        o->red = static_cast<A_u_char>(std::lround(clampv(p[0], 1.f) * 255.f));
+        o->green = static_cast<A_u_char>(std::lround(clampv(p[1], 1.f) * 255.f));
+        o->blue = static_cast<A_u_char>(std::lround(clampv(p[2], 1.f) * 255.f));
+        o->alpha = static_cast<A_u_char>(std::lround(clampv(p[3], 1.f) * 255.f));
+      } else if (f.depth == 16) {
+        PF_Pixel16* o = reinterpret_cast<PF_Pixel16*>(row) + x;
+        o->red = static_cast<A_u_short>(std::lround(clampv(p[0], 1.f) * 32768.f));
+        o->green = static_cast<A_u_short>(std::lround(clampv(p[1], 1.f) * 32768.f));
+        o->blue = static_cast<A_u_short>(std::lround(clampv(p[2], 1.f) * 32768.f));
+        o->alpha = static_cast<A_u_short>(std::lround(clampv(p[3], 1.f) * 32768.f));
+      } else {
+        PF_PixelFloat* o = reinterpret_cast<PF_PixelFloat*>(row) + x;
+        o->red = p[0];
+        o->green = p[1];
+        o->blue = p[2];
+        o->alpha = p[3];
+      }
+    }
+  }
+}
+
+// Decodes a payload written by ResultSink::stage.
+fr::Image decodePayload(const std::vector<std::uint8_t>& bytes, float& blend) {
+  if (bytes.size() < 12) throw std::runtime_error(st::renderFailureText(st::Kind::FrameRepair, 0, st::Reason::DamagedFile));
+  std::uint32_t W = 0, H = 0;
+  std::memcpy(&W, bytes.data(), 4);
+  std::memcpy(&H, bytes.data() + 4, 4);
+  std::memcpy(&blend, bytes.data() + 8, 4);
+  if (bytes.size() != 12 + static_cast<std::size_t>(W) * H * 16) throw std::runtime_error(st::renderFailureText(st::Kind::FrameRepair, 0, st::Reason::DamagedFile));
+  fr::Image img(W, H);
+  if (!img.data.empty()) std::memcpy(img.data.data(), bytes.data() + 12, img.data.size() * 16);
+  return img;
+}
+
+PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
+  const RenderPlan* plan = static_cast<const RenderPlan*>(x->input->pre_render_data);
+  if (!plan) refuse("internal: no render plan");
+  SuiteRef<PF_WorldSuite2> ws(in->pica_basicP, kPFWorldSuite, kPFWorldSuiteVersion2);
+  if (!ws) refuse("the PF World Suite is unavailable");
+
+  LayerPix own(in, x->cb, kIdOwn);
+  own.get();
+  PF_EffectWorld* outW = nullptr;
+  const PF_Err oe = x->cb->checkout_output(in->effect_ref, &outW);
+  if (oe != PF_Err_NONE || !outW) refuse("the output could not be checked out");
+  const WorldFmt fmt = worldFormat(ws.get(), own.w);
+
+  // Passthrough: the Source is copied unchanged (same format, common overlap).
+  auto copyPassthrough = [&]() {
+    const std::uint32_t W = std::min<std::uint32_t>(static_cast<std::uint32_t>(own.w->width), static_cast<std::uint32_t>(outW->width));
+    const std::uint32_t H = std::min<std::uint32_t>(static_cast<std::uint32_t>(own.w->height), static_cast<std::uint32_t>(outW->height));
+    const std::size_t bytes = static_cast<std::size_t>(W) * static_cast<std::size_t>(fmt.depth == 8 ? 4 : fmt.depth == 16 ? 8 : 16);
+    for (std::uint32_t y = 0; y < H; ++y) {
+      const char* src = static_cast<const char*>(static_cast<const void*>(own.w->data)) + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(own.w->rowbytes);
+      char* dst = static_cast<char*>(static_cast<void*>(outW->data)) + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(outW->rowbytes);
+      std::memcpy(dst, src, bytes);
+    }
+  };
+  if (!plan->requested) {
+    copyPassthrough();
+    return PF_Err_NONE;
+  }
+
+  LayerPix dA(in, x->cb, kIdDonorA);
+  LayerPix dB(in, x->cb, kIdDonorB);
+  dA.get();
+  dB.get();
+  const WorldFmt fa = worldFormat(ws.get(), dA.w);
+  const WorldFmt fb = worldFormat(ws.get(), dB.w);
+  const fr::Frame ownFrame = [&] {
+    fr::Frame f;
+    f.image = worldToImage(*own.w, fmt);
+    f.alpha = fr::AlphaState::Premultiplied;  // UNVERIFIED: host world alpha state for the pre-render request
+    f.placement.formatWidth = f.image.width;
+    f.placement.formatHeight = f.image.height;
+    return f;
+  }();
+
+  // Feeds the verifier the pixels the checkouts delivered, keyed by native frame.
+  const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
+    fr::Frame f;
+    if (k.frame == plan->frame) {
+      f = ownFrame;
+    } else if (k.frame == plan->donorA) {
+      f.image = worldToImage(*dA.w, fa);
+      f.alpha = fr::AlphaState::Premultiplied;
+    } else if (k.frame == plan->donorB) {
+      f.image = worldToImage(*dB.w, fb);
+      f.alpha = fr::AlphaState::Premultiplied;
+    } else {
+      throw std::runtime_error(st::renderFailureText(st::Kind::FrameRepair, k.frame, st::Reason::SourceChanged));
+    }
+    f.placement.formatWidth = f.image.width;
+    f.placement.formatHeight = f.image.height;
+    feedFrame(f, k.frame, plan->tm.count, plan->tm, c);
+  };
+
+  const st::RenderResult rr = st::verifyForRender(plan->manifest, plan->frame, std::string(), false, reader);
+  if (rr.passthrough || !rr.record || rr.files.empty()) {
+    // Not repairable: the Source is unchanged. Verification already passed for the frames it needed.
+    copyPassthrough();
+    return PF_Err_NONE;
+  }
+  float blend = 1.0f;
+  const fr::Image solved = decodePayload(rr.files.front(), blend);
+  const fr::Image restored = fr::restoreAlpha(ownFrame, solved, blend);
+  writeImage(outW, fmt, restored);
+  return PF_Err_NONE;
+}
+
+// ======================================================================================================================
+// N. Setup, sequence lifecycle, dispatch
+// ======================================================================================================================
+PF_Err globalSetup(PF_InData* in, PF_OutData* out) {
+  out->my_version = ae::kEffectVersion;
+  out->out_flags = ae::kOutFlags | PF_OutFlag_SEQUENCE_DATA_NEEDS_FLATTENING;  // UNVERIFIED bit: see FrameRepairPiPL.r
+  out->out_flags2 = ae::kOutFlags2;
+  SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+  if (!util) {
+    setMessage(out, "Shiftloom Frame Repair: the AEGP Utility Suite is unavailable in this After Effects build.");
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+  AEGP_PluginID id = 0;
+  if (util->AEGP_RegisterWithAEGP(nullptr, ae::kEffectName, &id) != A_Err_NONE) {
+    setMessage(out, "Shiftloom Frame Repair: could not register with the AEGP layer.");
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+  g_pluginId = id;
+  return PF_Err_NONE;
+}
+
+void addParamOrThrow(PF_InData* in, PF_ParamDef& def) {
+  const PF_Err e = PF_ADD_PARAM(in, -1, &def);
+  if (e != PF_Err_NONE) throw std::runtime_error("PF_ADD_PARAM failed (" + std::to_string(static_cast<int>(e)) + ")");
+}
+
+PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
+  PF_ParamDef def;
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_POPUP;
+  std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Engine");
+  def.u.pd.num_choices = 3;
+  def.u.pd.dephault = ae::kEngineFfmpeg;
+  def.u.pd.value = ae::kEngineFfmpeg;
+  def.u.pd.u.namesptr = "FFmpeg|RIFE CPU|RIFE CUDA";
+  def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+  def.uu.id = ae::kIdEngine;
+  addParamOrThrow(in, def);
+
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_BUTTON;
+  std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Analyse");
+  def.u.button_d.u.namesptr = "Analyse";
+  def.flags = PF_ParamFlag_SUPERVISE;
+  def.uu.id = ae::kIdAnalyse;
+  addParamOrThrow(in, def);
+
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_BUTTON;
+  std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Generate");
+  def.u.button_d.u.namesptr = "Generate";
+  def.flags = PF_ParamFlag_SUPERVISE;
+  def.uu.id = ae::kIdGenerate;
+  addParamOrThrow(in, def);
+
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) throw std::runtime_error("the PF Handle Suite is unavailable");
+  PF_Handle dflt = newHandleText(hs.get(), std::string());
+  if (!dflt) throw std::bad_alloc();
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_ARBITRARY_DATA;
+  def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+  std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Frame Repair state");
+  def.ui_flags = PF_PUI_NO_ECW_UI | PF_PUI_INVISIBLE;  // UNVERIFIED on AE: dynamic hiding is not used; see the report
+  def.u.arb_d.value = nullptr;
+  def.u.arb_d.pad = 0;
+  def.u.arb_d.dephault = dflt;
+  def.u.arb_d.id = ae::kIdState;
+  def.uu.id = ae::kIdState;
+  def.u.arb_d.refconPV = nullptr;
+  addParamOrThrow(in, def);
+
+  out->num_params = ae::kParamCount;
+  return PF_Err_NONE;
+}
+
+// Sequence data: a fixed transient record, invalid after setup, resetup and duplication, never flattened to a usable value.
+PF_Err sequenceSetup(PF_InData* in, PF_OutData* out) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  PF_Handle h = newTransientHandle(hs.get());
+  if (!h) return PF_Err_OUT_OF_MEMORY;
+  out->sequence_data = h;
+  return PF_Err_NONE;
+}
+
+PF_Err sequenceResetup(PF_InData* in, PF_OutData* out) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  PF_Handle h = resetupTransient(hs.get(), in->sequence_data);
+  if (!h) return PF_Err_OUT_OF_MEMORY;
+  out->sequence_data = h;
+  return PF_Err_NONE;
+}
+
+PF_Err sequenceFlatten(PF_InData* in, PF_OutData* out) {
+  (void)in;
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  PF_Handle h = newEmptyFlatHandle(hs.get());
+  if (!h) return PF_Err_OUT_OF_MEMORY;
+  out->sequence_data = h;  // the live in->sequence_data is left untouched
+  return PF_Err_NONE;
+}
+
+PF_Err sequenceSetdown(PF_InData* in, PF_OutData* /*out*/) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (hs && in->sequence_data) hs->host_dispose_handle(in->sequence_data);
+  return PF_Err_NONE;
+}
+
+PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
+  PF_UserChangedParamExtra* x = static_cast<PF_UserChangedParamExtra*>(extra);
+  if (!x) return PF_Err_BAD_CALLBACK_PARAM;
+  try {
+    if (x->param_index == ae::kParamAnalyse) {
+      analyseTransaction(in);
+    } else if (x->param_index == ae::kParamGenerate) {
+      generateTransaction(in, params);
+    }
+    return PF_Err_NONE;
+  } catch (const Refusal& e) {
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_NONE;
+  } catch (const fr::Error& e) {
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_NONE;
+  } catch (const st::StoreError& e) {
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_NONE;
+  }
+}
+
+PF_Err renderGuard(PF_OutData* out, const std::function<PF_Err()>& body) {
+  try {
+    return body();
+  } catch (const st::StoreError& e) {
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  } catch (const fr::Error& e) {
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  } catch (const Refusal& e) {
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  } catch (const std::bad_alloc&) {
+    return PF_Err_OUT_OF_MEMORY;
+  } catch (const std::exception& e) {
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  } catch (...) {
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+}
+
+}  // namespace
+
+// ======================================================================================================================
+// Entry points
+// ======================================================================================================================
+SHIFTLOOM_FR_AE_EXPORT PF_Err PluginDataEntryFunction2(PF_PluginDataPtr inPtr, PF_PluginDataCB2 inPluginDataCallBackPtr, SPBasicSuite* inSPBasicSuitePtr,
+                                                       const char* inHostName, const char* inHostVersion) {
+  (void)inSPBasicSuitePtr;
+  (void)inHostName;
+  (void)inHostVersion;
+  PF_Err result = PF_Err_INVALID_CALLBACK;
+  PF_REGISTER_EFFECT_EXT2(inPtr, inPluginDataCallBackPtr, ae::kEffectName, ae::kEffectName, ae::kCategory, AE_RESERVED_INFO, "EffectMain",
+                          "https://shiftloom.invalid/frame-repair");
+  return result;
+}
+
+SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], PF_LayerDef* output, void* extra) {
+  (void)output;
+  try {
+    switch (cmd) {
+      case PF_Cmd_ABOUT:
+        std::snprintf(out_data->return_msg, sizeof(out_data->return_msg),
+                      "Shiftloom Frame Repair 1.0\rRepairs marked repeated frames of the generated Source layer. Analyse adds markers; Generate publishes saved repairs.");
+        return PF_Err_NONE;
+      case PF_Cmd_GLOBAL_SETUP:
+        return globalSetup(in_data, out_data);
+      case PF_Cmd_PARAMS_SETUP:
+        return paramsSetup(in_data, out_data);
+      case PF_Cmd_SEQUENCE_SETUP:
+        return sequenceSetup(in_data, out_data);
+      case PF_Cmd_SEQUENCE_RESETUP:
+        return sequenceResetup(in_data, out_data);
+      case PF_Cmd_SEQUENCE_FLATTEN:
+      case PF_Cmd_GET_FLATTENED_SEQUENCE_DATA:
+        return sequenceFlatten(in_data, out_data);
+      case PF_Cmd_SEQUENCE_SETDOWN:
+        return sequenceSetdown(in_data, out_data);
+      case PF_Cmd_ARBITRARY_CALLBACK:
+        return arbCallback(in_data, out_data, extra);
+      case PF_Cmd_USER_CHANGED_PARAM:
+        return userChangedParam(in_data, out_data, params, extra);
+      case PF_Cmd_SMART_PRE_RENDER:
+        return renderGuard(out_data, [&] { return smartPreRender(in_data, out_data, static_cast<PF_PreRenderExtra*>(extra)); });
+      case PF_Cmd_SMART_RENDER:
+        return renderGuard(out_data, [&] { return smartRender(in_data, out_data, static_cast<PF_SmartRenderExtra*>(extra)); });
+      case PF_Cmd_RENDER:
+        setMessage(out_data, "Shiftloom Frame Repair requires SmartFX rendering (After Effects 26.5).");
+        return PF_Err_BAD_CALLBACK_PARAM;
+      default:
+        return PF_Err_NONE;
+    }
+  } catch (const std::bad_alloc&) {
+    return PF_Err_OUT_OF_MEMORY;
+  } catch (const std::exception& e) {
+    setMessage(out_data, std::string("Shiftloom Frame Repair: ") + e.what());
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  } catch (...) {
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+}
