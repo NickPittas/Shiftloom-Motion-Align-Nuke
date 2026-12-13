@@ -28,6 +28,9 @@ extern char** environ;
 namespace shiftloom::ma::perf {
 namespace {
 constexpr std::size_t kStderrTail = 16 * 1024;
+// Finite budget for the post-stop drain: covers any plausible buffered snapshot,
+// but a continuous writer can never hold up the join past it.
+constexpr std::size_t kStderrDrainBudget = 256 * 1024;
 
 #ifdef _WIN32
 using Handle = HANDLE;
@@ -165,10 +168,16 @@ struct Process::State {
   bool exited(bool& clean) {
 #ifdef _WIN32
     if (process == nullptr) return true;
-    if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) return false;
-    DWORD code = 1;
-    GetExitCodeProcess(process, &code);
-    clean = code == 0;
+    const DWORD r = WaitForSingleObject(process, 0);
+    if (r == WAIT_OBJECT_0) {
+      DWORD code = 1;
+      GetExitCodeProcess(process, &code);
+      clean = code == 0;
+      return true;
+    }
+    if (r == WAIT_TIMEOUT) return false;
+    // WAIT_FAILED: the handle is unusable; stop polling instead of retrying forever.
+    clean = false;
     return true;
 #else
     if (pid <= 0) return true;
@@ -176,47 +185,76 @@ struct Process::State {
       clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
       return true;
     }
-    const int r = waitpid(pid, &status, WNOHANG);
-    if (r == 0) return false;
-    reaped = true;
-    if (r < 0) return true;  // the host reaped it
-    clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-    return true;
+    for (;;) {
+      const int r = waitpid(pid, &status, WNOHANG);
+      if (r == pid) {
+        reaped = true;
+        clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        return true;
+      }
+      if (r == 0) return false;  // still running
+      if (errno == EINTR) continue;  // interrupted; the child may still be running
+      // ECHILD (the host reaped it) or any other error: stop reporting "running"
+      // without ever marking a possibly-live child as reaped.
+      clean = false;
+      return true;
+    }
 #endif
   }
   void drainLoop() {
     std::uint8_t buffer[4096];
     for (;;) {
-      // Once stopped, drain whatever is already buffered, then finish: inherited pipe
-      // handles in other processes can keep stderr open, so EOF alone must not gate the join.
-      const bool stopped = stopDrain.load();
+      // Once stopped, drain the already-buffered snapshot within a finite byte budget,
+      // then finish: inherited pipe handles in other processes can keep stderr open, so
+      // EOF alone must not gate the join and a continuous writer must not delay it.
+      if (stopDrain.load()) {
+        std::size_t budget = kStderrDrainBudget;
+        while (budget > 0) {
+          std::size_t n = 0;
+#ifdef _WIN32
+          DWORD available = 0;
+          if (!PeekNamedPipe(err, nullptr, 0, nullptr, &available, nullptr) || available == 0) break;
+          const DWORD want = static_cast<DWORD>(std::min<std::size_t>(std::min<std::size_t>(available, budget), sizeof buffer));
+          DWORD done = 0;
+          if (!ReadFile(err, buffer, want, &done, nullptr) || done == 0) break;
+          n = done;
+#else
+          pollfd fd{err, POLLIN, 0};
+          const int r = poll(&fd, 1, 20);
+          if (r <= 0) break;  // nothing readable, hung up or errored: snapshot exhausted
+          n = readSome(err, buffer, sizeof buffer);
+          if (n == 0) break;
+#endif
+          {
+            std::lock_guard<std::mutex> lock(tailMutex);
+            tail.insert(tail.end(), buffer, buffer + n);
+            while (tail.size() > kStderrTail) tail.pop_front();
+          }
+          budget = n >= budget ? 0 : budget - n;
+        }
+        break;
+      }
 #ifdef _WIN32
       DWORD available = 0;
       if (!PeekNamedPipe(err, nullptr, 0, nullptr, &available, nullptr)) break;
       if (available == 0) {
-        if (stopped) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         continue;
       }
 #else
       pollfd fd{err, POLLIN, 0};
       const int r = poll(&fd, 1, 20);
-      if (r == 0) {
-        if (stopped) break;
-        continue;
+      if (r == 0) continue;
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        break;
       }
-      if (r < 0 && errno == EINTR) {
-        if (stopped) break;
-        continue;
-      }
-      if (r < 0) break;
 #endif
       const std::size_t n = readSome(err, buffer, sizeof buffer);
       if (n == 0) break;
       std::lock_guard<std::mutex> lock(tailMutex);
       tail.insert(tail.end(), buffer, buffer + n);
       while (tail.size() > kStderrTail) tail.pop_front();
-      if (stopped) break;
     }
   }
 };
@@ -406,6 +444,9 @@ Status Process::finish(const CancelFn& cancelled, std::string& error) {
       terminate();  // kills and reaps only the owned worker, then finishes the drain
       return Status::Cancelled;
     }
+    // exited() reports WAIT_TIMEOUT as "still running" and WAIT_FAILED / a failed
+    // waitpid as terminal with clean=false, so this loop never spins on a broken handle
+    // and the failure propagates through the cleanup below into Status::Failed.
     if (s->exited(clean)) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
