@@ -167,14 +167,16 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   si.analysisIdentity = "linear-rec709";
   FastSolveOptions options;
   options.detectCuts = request.settings.detectCuts;
-  options.wholeSourceFrames = request.settings.wholeFrames;
+  const bool fractional = request.sampleFast && request.settings.performance.sampling != Sampling::Whole;
+  if (fractional && !hooks.slots) refuse("fractional sampling needs sample storage");
+  options.wholeSourceFrames = request.settings.wholeFrames || fractional;
   options.bestEffortTiming = true;
   options.targetMask = mask ? targetMask.data() : nullptr;
   options.cancelRequested = cancel;
   const std::uint64_t units =
       std::max<std::uint64_t>(1, fastSolveWorkUnits(nT, nS, fastTimingStageActive(options, nT)));
-  options.progress = [units, &progress](const char*, std::uint64_t d, std::uint64_t) {
-    progress(Stage::Solving, 0.4f + 0.6f * static_cast<float>(std::min(d, units)) / static_cast<float>(units));
+  options.progress = [units, fractional, &progress](const char*, std::uint64_t d, std::uint64_t) {
+    progress(Stage::Solving, 0.4f + (fractional ? 0.3f : 0.6f) * static_cast<float>(std::min(d, units)) / static_cast<float>(units));
   };
   cp.tick();
   cp.rethrow();  // surface a retained checkpoint failure before more work.
@@ -210,6 +212,47 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
     }
     out.recipes.push_back(o);
   }
+  if (!fractional) return;
+  if (!tiers) broke("the solver returned no retime phases");
+  Inputs inputs;
+  inputs.coverage = performanceTable(source);
+  if (inputs.coverage.frames != donors) refuse("RIFE requires matching native Source coverage");
+  inputs.targetCount = nT;
+  inputs.sourceVeto.assign(nS, 0);
+  out.donorNative = inputs.coverage.native;
+  out.sourceRate = inputs.coverage.rate;
+  std::vector<ResolvedSample> resolved(nT);
+  for (std::size_t j = 0; j < result.targetShots.size(); ++j) {
+    const auto& t = result.targetShots[j];
+    const auto& s = result.sourceShots.at(j);
+    out.shots.push_back({t.begin, t.end, s.begin, s.end});
+    double previous = s.begin;
+    for (std::size_t i = t.begin; i < t.end; ++i) {
+      auto& sample = resolved[i];
+      sample.shot = static_cast<std::uint32_t>(j);
+      const double phase = result.timing[i].fractionalPhase;
+      const auto donor = out.recipes[i].donorIndex[0];
+      sample.phase = donor;
+      sample.op.a = donor;
+      sample.reason = SampleReason::Strict;
+      if (phase >= previous && phase < s.end - 1) {
+        const auto lo = static_cast<std::uint32_t>(phase);
+        sample.phase = phase;
+        sample.op = {SampleOpKind::Between, lo, lo + 1, phase - lo};
+        sample.reason = SampleReason::Refined;
+        out.recipes[i].held = false;
+      }
+      previous = sample.phase;
+    }
+  }
+  cp.tick();
+  cp.rethrow();
+  const auto backend = request.settings.performance.sampling == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu;
+  out.samples = stageSamples(inputs, resolved, backend, hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots,
+                             cancel, [&](float f) { progress(Stage::Solving, 0.70f + 0.29f * f); });
+  cp.tick();
+  cp.rethrow();
+  out.sampled = true;
 }
 
 // timing.rs tier numbering shared with the FastSolve status display.

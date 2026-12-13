@@ -19,15 +19,15 @@ Open **Shiftloom** on the Nodes toolbar or press **Tab** over the Node Graph and
 
 ### First use
 
-1. **Motion Align** — Connect generated footage to Source and the original to Target. For the verified workflow, enable **Keep whole Source frames**, leave **Detect cuts** and **Follow Performance** off, then click **Analyse**. Watch Nuke’s Progress panel and wait for **Result ready** in Status before viewing the result. Follow Performance enables Priority, Sampling, Pairs and Hold controls.
+1. **Motion Align** — Connect generated footage to Source and the original to Target. Set **Retime method** to **Whole Frames**, leave **Detect cuts** and **Follow Performance** off, then click **Analyse**. Watch Nuke’s Progress panel and wait for **Result ready** in Status before viewing the result. Choose **RIFE CPU** or **RIFE CUDA** for fractional timing and click **Analyse** again. Follow Performance is optional and enables Priority, Pairs and Hold controls.
 2. **Frame Repair** — Connect Source and press **Analyse**. The editable **Frames** field lists new repeated frames. If there are none, Status says so. Choose **FFmpeg** and press **Generate** to repair the listed frames. The Nuke process needs `ffmpeg` on PATH with the `minterpolate` filter. Check the repaired frame in the Viewer. Standard premultiplied RGBA input is supported.
 3. Use full resolution, single view and the correct input colorspaces. Keep the stored result folders available when moving a script.
 
 **Engine provisioning.** The bundles include the worker scripts only; they install or download nothing themselves.
 
-- **RIFE CPU / RIFE CUDA** (Frame Repair engine; Motion Align **Sampling** under Follow Performance) need the Shiftloom app's provisioned RIFE profile: `<data dir>/python/rife` and `<data dir>/rife-profiles/cpu.json` / `cuda.json`.
+- **RIFE CPU / RIFE CUDA** (Frame Repair engine; Motion Align **Retime method**) need the Shiftloom app's provisioned RIFE profile: `<data dir>/python/rife` and `<data dir>/rife-profiles/cpu.json` / `cuda.json`.
 - Motion Align **Follow Performance** with **Priority** Face or Lips needs the provisioned face runtime: `<data dir>/python/motion-align-face/1.4.0` and `<data dir>/models/motion-align-face/float16-1/face_landmarker.task`.
-- The data dir is `SHIFTLOOM_DATA_DIR` when set, otherwise the Shiftloom app's per-user data folder (`~/.local/share/Shiftloom` on Linux, `%APPDATA%\Shiftloom` on Windows). Provision these through the Shiftloom application.
+- The data dir is `SHIFTLOOM_DATA_DIR` when set, otherwise the Shiftloom app's per-user data folder (`~/.local/share/Shiftloom` on Linux, or `~/.local/share/shiftloom` for an existing RIFE installation, `%APPDATA%\Shiftloom` on Windows). Provision these through the Shiftloom application.
 - Without them, the affected mode refuses with a Status naming the missing piece; there is no fallback.
 
 ### Remove the plug-ins

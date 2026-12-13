@@ -149,11 +149,11 @@ void validate(const Analysis& a) {
     if (r.targetFrame != a.targetStart + static_cast<std::int64_t>(i)) refuse("recipes are out of order");
     if (r.method > 2 || r.donorIndex[0] >= m || r.donorIndex[1] >= m) refuse("recipe donor out of range");
   }
-  if (!a.settings.followPerformance) {
+  if (!a.settings.followPerformance && !a.sampled) {
     if (!a.decisions.empty() || !a.shots.empty() || a.sampled) refuse("unexpected performance data");
     return;
   }
-  if (a.donorNative.size() != m || a.decisions.size() != n) refuse("incomplete performance data");
+  if (a.donorNative.size() != m || a.decisions.size() != (a.settings.followPerformance ? n : 0)) refuse("incomplete performance data");
   for (std::size_t i = 1; i < m; ++i)
     if (a.donorNative[i] <= a.donorNative[i - 1]) refuse("the donor natives are not ascending");
   std::uint32_t row = 0, column = 0;
@@ -166,6 +166,10 @@ void validate(const Analysis& a) {
   if (row != n || column != m) refuse("the shots do not cover the rows");
   for (std::size_t i = 0; i < n; ++i) {
     const Recipe& r = a.recipes[i];
+    if (!a.settings.followPerformance) {
+      if (r.method != 0 || a.settings.performance.holdAfter) refuse("invalid fast sampling recipe");
+      continue;
+    }
     const Decision& d = a.decisions[i];
     if (r.method != 0) refuse("a performance recipe is not direct");
     if (d.donor >= m || d.shot >= a.shots.size() || r.donorIndex[0] != d.donor) refuse("decision out of range");
@@ -174,7 +178,7 @@ void validate(const Analysis& a) {
   // The hold decisions are exactly the rows after the active end, and the active end is the hold_after frame.
   std::size_t activeEnd = n;
   for (std::size_t i = 0; i < n; ++i)
-    if (a.decisions[i].hold) { activeEnd = i; break; }
+    if (a.settings.followPerformance && a.decisions[i].hold) { activeEnd = i; break; }
   if (a.settings.performance.holdAfter) {
     const std::int64_t r = *a.settings.performance.holdAfter - a.targetStart;
     if (r < 0 || static_cast<std::size_t>(r) + 1 != activeEnd) refuse("the hold rows do not start after the active end");
@@ -200,7 +204,7 @@ void validate(const Analysis& a) {
     const std::size_t limit = s.op == SampleOpKind::Direct ? m : s.op == SampleOpKind::Between ? a.samples.slots.size() : n;
     if (s.op > SampleOpKind::Hold || s.index >= limit) refuse("sample row out of range");
     if (s.reason > SampleReason::Held || s.protect > Protect::NotNeighbour) refuse("a sample row carries an unknown enum");
-    if ((s.op == SampleOpKind::Hold) != a.decisions[i].hold) refuse("a hold row does not match its decision");
+    if ((s.op == SampleOpKind::Hold) != (a.settings.followPerformance && a.decisions[i].hold)) refuse("a hold row does not match its decision");
     // A hold aliases the actual active end and copies its phase exactly, and once a row is held, every row to
     // the last one stays held.
     if (s.op == SampleOpKind::Hold) {

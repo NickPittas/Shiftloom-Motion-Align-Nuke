@@ -660,6 +660,9 @@ fs::path defaultDataDir() {
   if (base.empty()) base = home() / ".local/share";
   const fs::path dir = base / "Shiftloom", legacy = base / "shiftloom";
   std::error_code ec;
+  // PluginResults alone can create the capitalized directory before RIFE is provisioned.
+  if (!fs::is_regular_file(dir / "python/rife/manifest.json", ec) &&
+      fs::is_regular_file(legacy / "python/rife/manifest.json", ec)) return legacy;
   return !fs::exists(dir, ec) && fs::is_directory(legacy, ec) ? legacy : dir;
 #endif
 }

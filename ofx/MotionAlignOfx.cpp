@@ -189,7 +189,7 @@ struct Controls {
   bool detectCuts = false;
   bool wholeFrames = false;
   int priority = 0;   // 0 Face, 1 Lips
-  int sampling = 0;   // 0 Whole frames, 1 RIFE CPU, 2 RIFE CUDA
+  int sampling = 0;   // 0 Automatic, 1 RIFE CPU, 2 RIFE CUDA, 3 Whole Frames
   std::string pairsText;
   bool holdEnabled = false;
   std::int64_t holdFrame = 0;
@@ -224,7 +224,9 @@ Controls readControls(const ofx::OfxCommon& c, void* instance) {
   if (ofx::getParamChoice(c, requireParam(c, instance, "priority"), &i) != kOfxStatOK) fail("Priority unreadable");
   out.priority = i;
   if (ofx::getParamChoice(c, requireParam(c, instance, "sampling"), &i) != kOfxStatOK) fail("Sampling unreadable");
+  if (i < 0 || i > 3) fail("Unknown retime method");
   out.sampling = i;
+  if (i != 0) out.wholeFrames = i == 3;
   if (ofx::getParamString(c, requireParam(c, instance, "pairs"), out.pairsText) != kOfxStatOK) fail("Pairs unreadable");
   if (ofx::getParamBool(c, requireParam(c, instance, "holdEnabled"), &b) != kOfxStatOK) fail("Hold after frame unreadable");
   out.holdEnabled = b;
@@ -248,7 +250,6 @@ SnapshotInputs snapshotInputs(const Controls& raw) {
   Controls ctl = raw;
   if (!ctl.followPerformance) {
     ctl.priority = 0;
-    ctl.sampling = 0;
     ctl.pairsText.clear();
     ctl.holdEnabled = false;
     ctl.holdFrame = 0;
@@ -795,17 +796,7 @@ std::vector<float> convertAlpha(const perf::Picture& in, perf::Alpha target) {
   return out;
 }
 
-void writeOutput(Host& h, double time, const perf::Picture& picture) {
-  const ofx::Suites& s = h.common->suites();
-  OfxImageClipHandle out = nullptr;
-  if (ofx::getClipHandle(*h.common, h.instance, kOutputClip, &out) != kOfxStatOK || out == nullptr) {
-    fail("output clip unavailable");
-  }
-  OfxPropertySetHandle image = nullptr;
-  if (s.imageEffect->clipGetImage(out, static_cast<OfxTime>(time), nullptr, &image) != kOfxStatOK || image == nullptr) {
-    fail("output image unavailable");
-  }
-  ImageHold hold(s, image);
+void writeOutput(const ofx::Suites& s, OfxPropertySetHandle image, const perf::Picture& picture) {
   int b[4] = {0, 0, 0, 0};
   for (int i = 0; i < 4; ++i) {
     if (!propInt(s, image, kOfxImagePropBounds, i, &b[i])) fail("output bounds unreadable");
@@ -1065,7 +1056,12 @@ std::string retainedStatus(const ofx::OfxCommon& c, void* instance, const std::s
 }
 
 void updateVisibility(const ofx::OfxCommon& c, void* instance, bool follow) {
-  const char* conditional[] = {"priority", "sampling", "pairs", "holdEnabled", "holdFrame"};
+  int method = 0;
+  OfxPropertySetHandle whole = nullptr;
+  if (ofx::getParamChoice(c, requireParam(c, instance, "sampling"), &method) == kOfxStatOK &&
+      c.suites().parameter->paramGetPropertySet(requireParam(c, instance, "wholeFrames"), &whole) == kOfxStatOK)
+    ofx::setPropInt(c, whole, kOfxParamPropEnabled, !follow && method == 0);
+  const char* conditional[] = {"priority", "pairs", "holdEnabled", "holdFrame"};
   for (const char* name : conditional) {
     OfxPropertySetHandle props = nullptr;
     if (c.suites().parameter->paramGetPropertySet(requireParam(c, instance, name), &props) == kOfxStatOK)
@@ -1123,13 +1119,14 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     setStatus(c, instance, "Analysing Motion Align…");
     const SnapshotInputs in = snapshotInputs(ctl);
     const bool maskConnected = h.mask.connected;
-    const bool fractional = ctl.followPerformance && ctl.sampling != 0;
+    const bool fractional = ctl.sampling == 1 || ctl.sampling == 2;
     std::string toolsDir;
-    if (ctl.followPerformance) {
+    if (ctl.followPerformance || fractional) {
       toolsDir = bundleToolsFolder();
       if (toolsDir.empty()) fail("Shiftloom Motion Align: the bundle's Resources/tools folder could not be located.");
     }
     perf::Request request;
+    request.sampleFast = fractional;
     request.settings.followPerformance = ctl.followPerformance;
     request.settings.detectCuts = ctl.detectCuts;
     request.settings.wholeFrames = ctl.wholeFrames;
@@ -1217,7 +1214,13 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     setStatus(c, instance, "Verifying analysed frames…");
     job.publish(snapshot, callbacks);
     if (switchResult.hostError.empty() && switchResult.rollbackError.empty()) {
-      setStatus(c, instance, "Result ready.");
+      std::string ready = "Result ready.";
+      if (analysis.sampled) {
+        const auto count = std::count_if(analysis.samples.rows.begin(), analysis.samples.rows.end(),
+            [](const auto& row) { return row.op == perf::SampleOpKind::Between; });
+        ready += " " + std::to_string(count) + " RIFE frames.";
+      }
+      setStatus(c, instance, ready);
     } else {
       std::string warning = switchResult.hostError;
       if (!switchResult.rollbackError.empty()) {
@@ -1268,6 +1271,27 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
       fail("render scale must be full (1:1)");
     }
 
+    // Acquire the destination in the current render context, before any temporal
+    // input requests. Keep its handle alive through verification and reconstruction.
+    if (ofx::hostAborted(c, instance)) return kOfxStatFailed;
+    OfxImageClipHandle out = nullptr;
+    if (ofx::getClipHandle(c, instance, kOutputClip, &out) != kOfxStatOK || out == nullptr)
+      fail("output clip unavailable");
+    OfxPropertySetHandle image = nullptr;
+    const OfxStatus fetched = s.imageEffect->clipGetImage(out, time, nullptr, &image);
+    if (fetched != kOfxStatOK || image == nullptr) {
+      if (fetched == kOfxStatErrMemory) return kOfxStatErrMemory;
+      fail("output image unavailable at frame " + std::to_string(frame) +
+           " (OFX status " + std::to_string(fetched) + ")");
+    }
+    ImageHold output(s, image);
+    const auto finish = [&](const perf::Picture& picture) {
+      if (ofx::hostAborted(c, instance)) return kOfxStatFailed;
+      writeOutput(s, image, picture);
+      ofx::clearError(c, instance);
+      return kOfxStatOK;
+    };
+
     Host h;
     h.common = &c;
     h.instance = instance;
@@ -1288,8 +1312,7 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
       perf::Picture source;
       std::string error;
       if (!passthrough.read(perf::Role::Source, frame, source, error)) fail(error);
-      writeOutput(h, time, source);
-      return kOfxStatOK;
+      return finish(source);
     }
 
     store::Manifest m;
@@ -1328,10 +1351,10 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
     perf::Failure failure;
     const perf::Status st = perf::render(analysis, frame, sources, picture, failure);
     if (st != perf::Status::Ok) fail(failure.message);
-    writeOutput(h, time, picture);
-    return kOfxStatOK;
+    return finish(picture);
   } catch (const std::exception& e) {
-    ofx::reportError(c, instance, "com.shiftloom.MotionAlign.render", e.what());
+    if (!ofx::hostAborted(c, instance))
+      ofx::reportError(c, instance, "com.shiftloom.MotionAlign.render", e.what());
     return kOfxStatFailed;
   }
 }
@@ -1684,14 +1707,14 @@ OfxStatus describeInContext(const ofx::OfxCommon& c, void* effect, const char* c
   }
   ofx::setPropInt(c, priority, kOfxParamPropEnabled, 0);
 
-  OfxPropertySetHandle sampling = defineNamed(kOfxParamTypeChoice, "sampling", "Sampling");
+  OfxPropertySetHandle sampling = defineNamed(kOfxParamTypeChoice, "sampling", "Retime method");
   ofx::setPropInt(c, sampling, kOfxParamPropDefault, 0);
-  if (c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 0, "Whole Frames") != kOfxStatOK ||
+  if (c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 0, "Automatic") != kOfxStatOK ||
       c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 1, "RIFE CPU") != kOfxStatOK ||
-      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 2, "RIFE CUDA") != kOfxStatOK) {
+      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 2, "RIFE CUDA") != kOfxStatOK ||
+      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 3, "Whole Frames") != kOfxStatOK) {
     return kOfxStatFailed;
   }
-  ofx::setPropInt(c, sampling, kOfxParamPropEnabled, 0);
 
   OfxPropertySetHandle pairs = defineNamed(kOfxParamTypeString, "pairs", "Pairs (target:source)");
   ofx::setPropString(c, pairs, kOfxParamPropDefault, "");
@@ -1720,8 +1743,8 @@ OfxStatus describeInContext(const ofx::OfxCommon& c, void* effect, const char* c
 
   OfxPropertySetHandle page = defineNamed(kOfxParamTypePage, "motionAlignPage", "Motion Align");
   int index = 0;
-  for (const char* name : {"analyse", "status", "detectCuts", "wholeFrames", "followPerformance",
-                           "priority", "sampling", "pairs", "holdEnabled", "holdFrame", "resultsFolder"}) {
+  for (const char* name : {"analyse", "status", "detectCuts", "sampling", "wholeFrames", "followPerformance",
+                           "priority", "pairs", "holdEnabled", "holdFrame", "resultsFolder"}) {
     if (c.suites().property->propSetString(page, kOfxParamPropPageChild, index++, name) != kOfxStatOK)
       return kOfxStatFailed;
   }
@@ -1744,7 +1767,7 @@ OfxStatus instanceChanged(const ofx::OfxCommon& c, void* instance, OfxPropertySe
       runAnalyse(c, instance);
       return kOfxStatOK;
     }
-    if (info.name == "followPerformance") {
+    if (info.name == "followPerformance" || info.name == "sampling") {
       bool follow = false;
       if (ofx::getParamBool(c, requireParam(c, instance, "followPerformance"), &follow) != kOfxStatOK) return kOfxStatFailed;
       updateVisibility(c, instance, follow);

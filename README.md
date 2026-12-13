@@ -23,11 +23,17 @@ Use the same command for updates. It replaces both installed bundles without kee
 
 1. Add `ShiftloomMotionAlign` and double-click it to open Properties.
 2. Connect the **generated clip** to **Source** and the **original shot** to **Target**.
-3. For a first pass, enable **Keep whole Source frames**. Leave **Detect cuts** and **Follow Performance** off.
+3. Choose **Retime method**. Start with **Whole Frames** to use existing frames unchanged. Leave **Detect cuts** and **Follow Performance** off.
 4. Click **Analyse**. You can track or cancel the job in Nuke’s **Progress** panel.
 5. When **Status** says **Result ready**, connect the node to the Viewer and compare the timing with Target.
 
-**Keep whole Source frames** uses existing frames without warping them. For facial or lip timing, enable **Follow Performance**. This unlocks **Priority**, **Sampling**, **Pairs** and **Hold after frame**.
+**Retime method** works with Follow Performance on or off. Click **Analyse** again after changing it.
+
+- **Automatic** uses the standard alignment solver. Enable **Keep whole Source frames** to prevent warping. With Follow Performance on, Automatic uses whole frames.
+- **Whole Frames** always uses existing Source frames.
+- **RIFE CPU** and **RIFE CUDA** synthesize in-between frames where the timing calls for them. Exact matches keep the original Source pixels.
+
+Enable **Follow Performance** for facial or lip timing. It unlocks **Priority**, **Pairs** and **Hold after frame**.
 
 ## Frame Repair
 
