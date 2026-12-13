@@ -80,7 +80,7 @@ struct Checkpoints {
     return [this]() {
       if (stop.load(std::memory_order_acquire)) return true;
       tick();
-      return isCancelled(hooks.cancelled);
+      return stop.load(std::memory_order_acquire) || isCancelled(hooks.cancelled);
     };
   }
 
@@ -115,6 +115,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   if (nT == 0) refuse("the Target range has no active rows");
   const CancelFn cancel = cp.cancel();
   cp.tick();
+  cp.rethrow();  // surface a retained checkpoint failure before more work.
 
   FastPolicyRequest policy;
   policy.expectedLibraryDir = request.expectedOpenCvDir;
@@ -176,6 +177,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
     progress(Stage::Solving, 0.4f + 0.6f * static_cast<float>(std::min(d, units)) / static_cast<float>(units));
   };
   cp.tick();
+  cp.rethrow();  // surface a retained checkpoint failure before more work.
   const FastSolveResult result = fastSolve(ti, si, options);
   cp.tick();
   cp.rethrow();  // surface a host checkpoint failure before interpreting the result, even on failure.
@@ -229,6 +231,7 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   const CancelFn cancel = cp.cancel();
   const float read = fractional ? 0.40f : 0.60f, solve = fractional ? 0.60f : 0.95f;
   cp.tick();
+  cp.rethrow();  // surface a retained checkpoint failure before more work.
   Inputs inputs = collectShots(request.target, request.source, request.settings.matchMask, request.settings.detectCuts, fractional,
                                request.face, *hooks.reader, *hooks.identity, cancel,
                                [&](float f) { progress(Stage::Reading, read * f); });
@@ -314,8 +317,8 @@ Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& fai
     cp.tick();
     cp.rethrow();
     checkCancel(hooks.cancelled);
-    out = std::move(next);
     progress(Stage::Solving, 1.0f);
+    out = std::move(next);  // last: a throwing host progress callback must not leave `out` changed.
     return Status::Ok;
   } catch (const Error& e) {
     surface(isCancelled(hooks.cancelled) ? Status::Cancelled : e.status, e.what());
