@@ -4,9 +4,9 @@ This page covers the prerelease OFX packages (dev 4429407) and, in the legacy se
 
 ## Prerelease OFX packages (dev 4429407)
 
-> **Warning — do not install this Linux build (dev 4429407).** In a live Linux Nuke 17.1 session, neither OFX node appeared in Tab search after a checksum-verified installation of `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip`. The Linux ZIP omits `libopencv_video.so.412`, `libopencv_imgproc.so.412` and `libopencv_core.so.412`; the bundles' RUNPATH is `/opt/ma-opencv/lib64`; and the build machine's cache only holds `.501` libraries. The exact loader failure is not confirmed; no fix and no working Linux install are claimed. Do not work around it by aliasing the `.501` libraries, populating `/opt/ma-opencv/lib64`, or making any other system changes. The Windows package is documented separately and is unaffected by this Linux evidence. Every install command below is reference only, for a corrected package.
+> **Warning — do not install this Linux build (dev 4429407).** After a checksum-verified installation of `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip`, neither OFX node appeared in Tab search in a live Linux Nuke 17.1 session. Recorded environment: the user's Linux host carries OpenCV `.501` in ldconfig; the build container carried `.412`. The Linux Nuke 17.1v1 cache recorded both binaries without plugin descriptors, and neither node appeared in Tab. The exact loader diagnosis was not logged; no fix and no working Linux install are claimed. Do not work around it by aliasing `.501` or `.412` libraries, populating `/opt/ma-opencv/lib64`, or making any other system changes. The Windows package is documented separately and is unaffected by this Linux evidence. Every install command below is reference only, for a future corrected package, and loading is not guaranteed.
 
-These are prerelease development builds of two OpenFX plug-ins for Nuke 17.1 on Linux x86-64: **Shiftloom Frame Repair** and **Shiftloom Motion Align**, shipped as OFX bundles instead of the native module described below. They were compiled and packaged from source; no live verification in a Nuke window is claimed yet.
+These are prerelease development builds of two OpenFX plug-ins for Nuke 17.1 on Linux x86-64: **Shiftloom Frame Repair** and **Shiftloom Motion Align**, shipped as OFX bundles instead of the native module described below. They were compiled and packaged from source. The live Linux Nuke 17.1 session recorded in the warning above showed neither node loaded; no successful load is verified in a Nuke window yet.
 
 - Release page: <https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/tag/nuke-ofx-17.1-dev-4429407>
 - File: `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip` (SHA-256 `2f0044e7a63d2d1dc499f90630a3dfa38f323bad194be17f53e1afe5e830381b`; compare against the release page)
@@ -14,15 +14,15 @@ These are prerelease development builds of two OpenFX plug-ins for Nuke 17.1 on 
 
 ### Install
 
-**Reference only.** These commands are written for a corrected package; do not run them against the affected Linux ZIP described in the warning above.
+**Reference only.** These commands are written for a future corrected package; do not run them against the affected Linux ZIP (dev 4429407) described in the warning above. No corrected package exists yet that is verified to load; even for a corrected package, loading in Nuke is not guaranteed.
 
 Finish or cancel every running job, render and analysis in Nuke first. Never restart Nuke while any task is running.
 
-1. Extract the ZIP and check every member:
+1. Extract the corrected-package ZIP and check every member. Replace `corrected-package.zip` with the actual corrected-package filename from the release page, and check the ZIP's SHA-256 against the release page:
 
    ```sh
-   unzip Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip -d Shiftloom-Nuke-17.1-dev-4429407
-   cd Shiftloom-Nuke-17.1-dev-4429407
+   unzip /path/to/corrected-package.zip -d corrected-package
+   cd corrected-package
    sha256sum -c SHA256SUMS
    ```
 
@@ -37,21 +37,21 @@ Finish or cancel every running job, render and analysis in Nuke first. Never res
 
    Nuke loads OFX plug-ins from its plug-in paths; see Foundry's [Loading OFX plug-ins](https://learn.foundry.com/nuke/current/content/comp_environment/configuring_nuke/loading_ofx_plugins.html).
 
-3. Restart Nuke (all jobs finished, per the note above).
+3. Restart Nuke (all jobs finished, per the note above). Whether the nodes load is not guaranteed and is unverified for any corrected package.
 
 ### Load for one session without installing
 
-Point `OFX_PLUGIN_PATH` at the extracted folder before starting Nuke; the bundles load for that session only:
+Point `OFX_PLUGIN_PATH` at the extracted corrected-package folder before starting Nuke; the bundles load for that session only. If `OFX_PLUGIN_PATH` already has a value, keep it and add this folder to the existing entries instead of replacing them:
 
 ```sh
-OFX_PLUGIN_PATH=/path/to/Shiftloom-Nuke-17.1-dev-4429407 nuke
+OFX_PLUGIN_PATH=/path/to/corrected-package nuke
 ```
 
 ### Find the nodes
 
 Press **Tab** in the Node Graph and type `ShiftloomFrameRepair` or `ShiftloomMotionAlign`. No `init.py` or `menu.py` change is required. Both plug-ins request the **Shiftloom** grouping, so they should appear under a Shiftloom group; the exact placement and menu naming inside the host are unverified for this prerelease.
 
-Optional custom toolbar entry: create one node via Tab search, select it, and run in Nuke's Python Script Editor:
+Optional custom toolbar entry: create each node separately via Tab search, select it, and run in Nuke's Python Script Editor to print its class. Do this for Frame Repair and Motion Align one at a time; the two class names are not known in advance:
 
 ```python
 print(nuke.selectedNode().Class())
@@ -72,7 +72,7 @@ nuke.menu("Nodes").addCommand(
 )
 ```
 
-Do not guess the class names: use exactly what `Class()` printed. Restart Nuke after editing `menu.py`.
+Do not guess the class names: replace `REPLACE-WITH-PRINTED-CLASS` in each `addCommand` with exactly the class `Class()` printed for that node. This substitution and the resulting menu entries are unverified for this prerelease. Restart Nuke after editing `menu.py`.
 
 ### First use
 
@@ -89,8 +89,8 @@ Do not guess the class names: use exactly what `Class()` printed. Restart Nuke a
 
 ### Upgrade and removal (scoped to these bundles)
 
-- **Upgrade**: finish all jobs, delete only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `/usr/OFX/Nuke` (or clear `OFX_PLUGIN_PATH`), copy the new bundles with `sudo cp -a`, restart Nuke.
-- **Removal**: delete those two bundle folders, or unset `OFX_PLUGIN_PATH`. No other Nuke files, settings or plug-ins are touched.
+- **Upgrade**: finish all jobs, delete only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `/usr/OFX/Nuke`, copy the new bundles with `sudo cp -a`, restart Nuke. If `OFX_PLUGIN_PATH` was set for a session load, remove only the Shiftloom entry from it, or restore the prior value recorded before the change; do not clear the variable when it holds other entries.
+- **Removal**: delete those two bundle folders. If `OFX_PLUGIN_PATH` was set for a session load, remove only the Shiftloom entry from it, or restore the prior value; do not clear the variable when it holds other entries. No other Nuke files, settings or plug-ins are touched.
 
 ### Troubleshooting
 

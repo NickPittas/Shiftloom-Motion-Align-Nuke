@@ -25,11 +25,15 @@ Finish or cancel every running job, render and analysis in Nuke first. Never res
 
    Every line must say `OK`. Stop and re-download on any mismatch.
 
-2. Copy the two bundles intact into the system OFX folder with an elevated PowerShell (copy the whole `.ofx.bundle` folders):
+2. Copy the two bundles intact into the system OFX folder with an elevated PowerShell (copy the whole `.ofx.bundle` folders). Create the destination directory first and stop at the first failure:
 
    ```powershell
+   $ErrorActionPreference = 'Stop'
+   New-Item -ItemType Directory -Force -Path 'C:\Program Files\Common Files\OFX\Nuke' | Out-Null
    Copy-Item -Recurse .\ShiftloomFrameRepair.ofx.bundle, .\ShiftloomMotionAlign.ofx.bundle 'C:\Program Files\Common Files\OFX\Nuke\'
    ```
+
+   If any command fails, stop; do not continue and do not restart Nuke.
 
    Nuke loads OFX plug-ins from its plug-in paths; see Foundry's [Loading OFX plug-ins](https://learn.foundry.com/nuke/current/content/comp_environment/configuring_nuke/loading_ofx_plugins.html).
 
@@ -37,7 +41,7 @@ Finish or cancel every running job, render and analysis in Nuke first. Never res
 
 ### Load for one session without installing
 
-Point `OFX_PLUGIN_PATH` at the extracted folder, then start Nuke from that same session; the bundles load for that session only:
+Point `OFX_PLUGIN_PATH` at the extracted folder, then start Nuke from that same session; the bundles load for that session only. If `OFX_PLUGIN_PATH` already has a value in this session, keep it and add this folder to the existing entries instead of replacing them:
 
 ```powershell
 $env:OFX_PLUGIN_PATH = 'C:\path\to\extracted-folder'
@@ -47,7 +51,7 @@ $env:OFX_PLUGIN_PATH = 'C:\path\to\extracted-folder'
 
 Press **Tab** in the Node Graph and type `ShiftloomFrameRepair` or `ShiftloomMotionAlign`. No `init.py` or `menu.py` change is required. Both plug-ins request the **Shiftloom** grouping, so they should appear under a Shiftloom group; the exact placement and menu naming inside the host are unverified for this prerelease.
 
-Optional custom toolbar entry: create one node via Tab search, select it, and run in Nuke's Python Script Editor:
+Optional custom toolbar entry: create each node separately via Tab search, select it, and run in Nuke's Python Script Editor to print its class. Do this for Frame Repair and Motion Align one at a time; the two class names are not known in advance:
 
 ```python
 print(nuke.selectedNode().Class())
@@ -68,7 +72,7 @@ nuke.menu("Nodes").addCommand(
 )
 ```
 
-Do not guess the class names: use exactly what `Class()` printed. Restart Nuke after editing `menu.py`.
+Do not guess the class names: replace `REPLACE-WITH-PRINTED-CLASS` in each `addCommand` with exactly the class `Class()` printed for that node. This substitution and the resulting menu entries are unverified for this prerelease. Restart Nuke after editing `menu.py`.
 
 ### First use
 
@@ -85,8 +89,8 @@ Do not guess the class names: use exactly what `Class()` printed. Restart Nuke a
 
 ### Upgrade and removal (scoped to these bundles)
 
-- **Upgrade**: finish all jobs, delete only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `C:\Program Files\Common Files\OFX\Nuke` (or clear `OFX_PLUGIN_PATH`), copy the new bundles, restart Nuke.
-- **Removal**: delete those two bundle folders, or unset `OFX_PLUGIN_PATH`. No other Nuke files, settings or plug-ins are touched.
+- **Upgrade**: finish all jobs, delete only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `C:\Program Files\Common Files\OFX\Nuke`, copy the new bundles, restart Nuke. If `OFX_PLUGIN_PATH` was set for a session load, remove only the Shiftloom entry from it, or restore the prior value recorded before the change; do not clear the variable when it holds other entries.
+- **Removal**: delete those two bundle folders. If `OFX_PLUGIN_PATH` was set for a session load, remove only the Shiftloom entry from it, or restore the prior value; do not clear the variable when it holds other entries. No other Nuke files, settings or plug-ins are touched.
 
 ### Troubleshooting
 
