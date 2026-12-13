@@ -1149,33 +1149,26 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
     const store::InputReader inputs = hostInputReader(h);
     const store::RenderResult rr = store::verifyForRender(m, frame, kViewName, maskNow, inputs);
 
+    // verifyForRender refuses any frame with no saved row for this kind, so rr.record is always present here.
     perf::Picture picture;
-    if (rr.record == nullptr) {
-      // Frame outside the saved outputs: the Source picture of that frame, unchanged.
-      perf::Picture source;
-      std::string error;
-      if (!reader.read(perf::Role::Source, frame, source, error)) fail(error);
-      picture = std::move(source);
-    } else {
-      if (rr.files.empty()) fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
-      const std::vector<std::uint8_t>& bytes = rr.files[0];
-      const std::string analysisText(bytes.begin(), bytes.end());
-      perf::Analysis analysis;
-      std::string parseError;
-      if (!perf::parseAnalysis(analysisText, analysis, parseError)) {
-        fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
-      }
-      RenderIdentity identity(h, m);
-      RecordedSlots slots(*rr.record, rr.files);
-      perf::RenderSources sources;
-      sources.reader = &reader;
-      sources.identity = &identity;
-      sources.slots = &slots;
-      sources.cancelled = [&cancelled]() { return cancelled.load(); };
-      perf::Failure failure;
-      const perf::Status st = perf::render(analysis, frame, sources, picture, failure);
-      if (st != perf::Status::Ok) fail(failure.message);
+    if (rr.files.empty()) fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
+    const std::vector<std::uint8_t>& bytes = rr.files[0];
+    const std::string analysisText(bytes.begin(), bytes.end());
+    perf::Analysis analysis;
+    std::string parseError;
+    if (!perf::parseAnalysis(analysisText, analysis, parseError)) {
+      fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
     }
+    RenderIdentity identity(h, m);
+    RecordedSlots slots(*rr.record, rr.files);
+    perf::RenderSources sources;
+    sources.reader = &reader;
+    sources.identity = &identity;
+    sources.slots = &slots;
+    sources.cancelled = [&cancelled]() { return cancelled.load(); };
+    perf::Failure failure;
+    const perf::Status st = perf::render(analysis, frame, sources, picture, failure);
+    if (st != perf::Status::Ok) fail(failure.message);
     writeOutput(h, time, picture);
     return kOfxStatOK;
   } catch (const std::exception& e) {
@@ -1297,22 +1290,20 @@ OfxStatus framesNeededAction(const void* handle, OfxPropertySetHandle inArgs, Of
     const ClipSpan source = clipSpan(c, instance, kSourceClip);
     const ClipSpan target = clipSpan(c, instance, kTargetClip);
     const ClipSpan mask = clipSpan(c, instance, kMaskClip);
+    // A frame with no saved row is refused at render by the store (ResultStore verifyForRender); declare the same
+    // refusal here instead of a Source passthrough.
     const store::OutputRecord* record = m.find(frame, kViewName);
-    if (record == nullptr) {
-      // Unrequested frame: render passes the Source picture of this frame through unchanged.
-      sourceFrames.push_back(frame);
-    } else {
-      targetFrames.push_back(frame);
-      for (const store::InputKey& key : record->required) {
-        if (key.view != kViewName) fail("saved dependency is outside the single view");
-        switch (key.role) {
-          case store::Role::Source: sourceFrames.push_back(key.frame); break;
-          case store::Role::Target: targetFrames.push_back(key.frame); break;
-          case store::Role::Mask:
-            // The Match mask is a dependency only while it is connected.
-            if (mask.connected) maskFrames.push_back(key.frame);
-            break;
-        }
+    if (record == nullptr) fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::TargetChanged));
+    targetFrames.push_back(frame);
+    for (const store::InputKey& key : record->required) {
+      if (key.view != kViewName) fail("saved dependency is outside the single view");
+      switch (key.role) {
+        case store::Role::Source: sourceFrames.push_back(key.frame); break;
+        case store::Role::Target: targetFrames.push_back(key.frame); break;
+        case store::Role::Mask:
+          // The Match mask is a dependency only while it is connected.
+          if (mask.connected) maskFrames.push_back(key.frame);
+          break;
       }
     }
 
@@ -1333,6 +1324,104 @@ OfxStatus framesNeededAction(const void* handle, OfxPropertySetHandle inArgs, Of
     return kOfxStatOK;
   } catch (const std::exception& e) {
     ofx::reportError(c, instance, "com.shiftloom.MotionAlign.framesNeeded", e.what());
+    return kOfxStatFailed;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Region of definition and time domain
+// ---------------------------------------------------------------------------
+
+// The declared RoD follows the picture render would produce at this time: the Source clip's RoD before any
+// publication (render passes the Source picture through), and the Target clip's RoD once the hidden active manifest
+// exists (render writes the full Target frame, which writeOutput requires). A damaged or newer manifest is a named
+// error, exactly as in render.
+OfxStatus regionOfDefinitionAction(const void* handle, OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+  const ofx::OfxCommon& c = gCommon;
+  void* instance = const_cast<void*>(handle);
+  const ofx::Suites& s = c.suites();
+  if (s.imageEffect == nullptr || s.property == nullptr || s.parameter == nullptr) return kOfxStatFailed;
+  try {
+    double time = 0.0;
+    if (!propDouble(s, inArgs, kOfxPropTime, 0, &time) || !std::isfinite(time)) fail("region-of-definition time unavailable");
+    const std::int64_t frame = std::llround(time);
+    if (std::fabs(time - static_cast<double>(frame)) > 1e-6) fail("region-of-definition time is not an integer frame");
+
+    OfxParamHandle manifestParam = requireParam(c, instance, "manifest");
+    std::string text;
+    if (ofx::getParamStringAtTime(c, manifestParam, static_cast<OfxTime>(time), text) != kOfxStatOK) {
+      fail("saved result unreadable");
+    }
+
+    const char* clipName = kSourceClip;
+    if (!text.empty()) {
+      store::Manifest m;
+      try {
+        m = store::parseManifest(text);
+      } catch (const store::StoreError& e) {
+        const store::Reason reason = e.code() == store::Code::NewerVersion ? store::Reason::NewerPlugin : store::Reason::DamagedRecord;
+        fail(store::renderFailureText(store::Kind::MotionAlign, frame, reason));
+      }
+      if (m.kind != store::Kind::MotionAlign) {
+        fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
+      }
+      clipName = kTargetClip;
+    }
+
+    OfxImageClipHandle clip = nullptr;
+    if (ofx::getClipHandle(c, instance, clipName, &clip) != kOfxStatOK || clip == nullptr) {
+      fail(std::string("clip unavailable: ") + clipName);
+    }
+    OfxRectD rod{};
+    if (s.imageEffect->clipGetRegionOfDefinition(clip, static_cast<OfxTime>(time), &rod) != kOfxStatOK) {
+      fail(std::string("region of definition unavailable: ") + clipName);
+    }
+    const OfxPropertySuiteV1* props = s.property;
+    if (props->propSetDouble(outArgs, kOfxImageEffectPropRegionOfDefinition, 0, rod.x1) != kOfxStatOK ||
+        props->propSetDouble(outArgs, kOfxImageEffectPropRegionOfDefinition, 1, rod.y1) != kOfxStatOK ||
+        props->propSetDouble(outArgs, kOfxImageEffectPropRegionOfDefinition, 2, rod.x2) != kOfxStatOK ||
+        props->propSetDouble(outArgs, kOfxImageEffectPropRegionOfDefinition, 3, rod.y2) != kOfxStatOK) {
+      fail("region of definition could not be written");
+    }
+    return kOfxStatOK;
+  } catch (const std::exception& e) {
+    ofx::reportError(c, instance, "com.shiftloom.MotionAlign.regionOfDefinition", e.what());
+    return kOfxStatFailed;
+  }
+}
+
+// GetTimeDomain carries no time, so the manifest cannot be read here and neither publication state can be assumed.
+// The effect can produce a picture over the union of the connected mandatory input ranges: the Source passthrough
+// and the saved-Target renders both live inside it.
+OfxStatus timeDomainAction(const void* handle, OfxPropertySetHandle outArgs) {
+  const ofx::OfxCommon& c = gCommon;
+  void* instance = const_cast<void*>(handle);
+  const ofx::Suites& s = c.suites();
+  if (s.imageEffect == nullptr || s.property == nullptr || s.parameter == nullptr) return kOfxStatFailed;
+  try {
+    const ClipSpan source = clipSpan(c, instance, kSourceClip);
+    const ClipSpan target = clipSpan(c, instance, kTargetClip);
+    double first = 0.0, last = 0.0;
+    if (source.connected && target.connected) {
+      first = std::min(static_cast<double>(source.first), static_cast<double>(target.first));
+      last = std::max(static_cast<double>(source.last), static_cast<double>(target.last));
+    } else if (source.connected) {
+      first = static_cast<double>(source.first);
+      last = static_cast<double>(source.last);
+    } else if (target.connected) {
+      first = static_cast<double>(target.first);
+      last = static_cast<double>(target.last);
+    } else {
+      fail("connect Source and Target: the time domain needs at least one mandatory input clip");
+    }
+    const OfxPropertySuiteV1* props = s.property;
+    if (props->propSetDouble(outArgs, kOfxImageEffectPropFrameRange, 0, first) != kOfxStatOK ||
+        props->propSetDouble(outArgs, kOfxImageEffectPropFrameRange, 1, last) != kOfxStatOK) {
+      fail("time domain could not be written");
+    }
+    return kOfxStatOK;
+  } catch (const std::exception& e) {
+    ofx::reportError(c, instance, "com.shiftloom.MotionAlign.timeDomain", e.what());
     return kOfxStatFailed;
   }
 }
@@ -1492,6 +1581,12 @@ OfxStatus mainEntryThunk(const char* action, const void* handle, OfxPropertySetH
     if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return renderAction(handle, inArgs);
     if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0) {
       return framesNeededAction(handle, inArgs, outArgs);
+    }
+    if (std::strcmp(action, kOfxImageEffectActionGetRegionOfDefinition) == 0) {
+      return regionOfDefinitionAction(handle, inArgs, outArgs);
+    }
+    if (std::strcmp(action, kOfxImageEffectActionGetTimeDomain) == 0) {
+      return timeDomainAction(handle, outArgs);
     }
     return ofx::dispatchAction(gCommon, kCallbacks, action, handle, inArgs, outArgs);
   } catch (...) {
