@@ -1592,7 +1592,11 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   request.target = targetT;
   request.source = sourceT;
   request.expectedOpenCvDir = "";
-  request.face = perf::appFaceProvision(dataDirectory(), toolsDirectory(), tempDirectory());
+  // toolsDirectory() is empty only when the installed module cannot be located. Leave the provisioning inputs empty
+  // instead of composing cwd-relative or drive-root paths: the dependent routes refuse with their own named
+  // missing-worker errors (Face.cpp worker/lock checks, framerepair/Rife.cpp worker-script check).
+  const std::string tools = toolsDirectory();
+  if (!tools.empty()) request.face = perf::appFaceProvision(dataDirectory(), tools, tempDirectory());
 
   // Progress: total work = every frame read of both roles (the engine reads each once) plus one publication unit.
   const std::uint64_t total = static_cast<std::uint64_t>(tg.n + sg.n) + 1;
@@ -1605,7 +1609,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   hooks.reader = &reader;
   hooks.identity = &identity;
   hooks.slots = &slots;
-  if (opt.sampling != ma2::kSamplingWhole) hooks.rife = perf::makeRifeFactory(dataDirectory(), toolsDirectory() + "\\rife_worker.py");
+  if (opt.sampling != ma2::kSamplingWhole)
+    hooks.rife = perf::makeRifeFactory(dataDirectory(), tools.empty() ? std::string() : tools + "\\rife_worker.py");
   // Solver threads only read this atomic. The UI thread pumps progress and Cancel from the frame reads.
   hooks.cancelled = [&cancelFlag] { return cancelFlag.load(); };
   hooks.progress = [](perf::Stage, float) {};
