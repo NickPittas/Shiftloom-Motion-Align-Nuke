@@ -1,0 +1,1134 @@
+// Shiftloom Motion Align: Nuke 17.1 OFX bundle (plan R3.1 T19, §2.3 and §3.2-3.5).
+//
+// Standard OpenFX single-view only: no named views, no host view extension. Every full frame is evaluated with
+// clipGetImage inside the user's Analyse action or inside render, and all handles are released before the action
+// returns. Analysis runs the shared engine (engine/perf/Dispatch.h) and publishes through the shared result store
+// (store/ResultStore.h). Render reads only the saved snapshot, verifies every input it needs, and reconstructs with
+// engine/perf/Reconstruction.h. Render never writes parameters and never runs a new analysis.
+//
+// Refused by name in this build (no fake success, no fallback): Follow Performance (the face runtime and the app's
+// tools folder are not located by this bundle) and RIFE sampling (needs the RIFE client and slot storage).
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <map>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "OfxCommon.h"
+#include "engine/perf/Analysis.h"
+#include "engine/perf/Dispatch.h"
+#include "engine/perf/Reconstruction.h"
+#include "store/ResultStore.h"
+
+namespace ofx = shiftloom::ofx;
+namespace perf = shiftloom::ma::perf;
+namespace store = shiftloom::store;
+
+namespace {
+
+constexpr const char* kPluginId = "com.shiftloom.MotionAlign";
+constexpr const char* kPluginLabel = "ShiftloomMotionAlign";
+constexpr const char* kViewName = "ofx-single-stream";
+constexpr const char* kAnalysisFile = "analysis.txt";
+constexpr const char* kSourceClip = "Source";
+constexpr const char* kTargetClip = "Target";
+constexpr const char* kMaskClip = "Mask";
+constexpr const char* kOutputClip = "Output";
+constexpr const char* kNoResult = "No result yet. Press Analyse.";
+
+ofx::OfxCommon gCommon;
+
+[[noreturn]] void fail(const std::string& message) { throw std::runtime_error(message); }
+
+// ---------------------------------------------------------------------------
+// Property helpers (every host call is checked)
+// ---------------------------------------------------------------------------
+
+bool propInt(const ofx::Suites& s, OfxPropertySetHandle p, const char* name, int index, int* out) {
+  return s.property->propGetInt(p, name, index, out) == kOfxStatOK;
+}
+bool propDouble(const ofx::Suites& s, OfxPropertySetHandle p, const char* name, int index, double* out) {
+  return s.property->propGetDouble(p, name, index, out) == kOfxStatOK;
+}
+bool propPointer(const ofx::Suites& s, OfxPropertySetHandle p, const char* name, void** out) {
+  return s.property->propGetPointer(p, name, 0, out) == kOfxStatOK;
+}
+bool propString(const ofx::Suites& s, OfxPropertySetHandle p, const char* name, std::string& out) {
+  char* value = nullptr;
+  if (s.property->propGetString(p, name, 0, &value) != kOfxStatOK || value == nullptr) return false;
+  out = value;
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Rates, times and text
+// ---------------------------------------------------------------------------
+
+perf::Rate rateOf(double fps) {
+  if (!std::isfinite(fps) || fps <= 0.0) fail("clip frame rate must be finite and positive");
+  static const std::pair<std::int64_t, std::int64_t> known[] = {
+      {24000, 1001}, {30000, 1001}, {60000, 1001}, {24, 1}, {25, 1}, {30, 1}, {50, 1}, {60, 1}};
+  for (const auto& k : known) {
+    if (std::fabs(fps - static_cast<double>(k.first) / static_cast<double>(k.second)) < 1e-6) {
+      return perf::Rate{k.first, k.second};
+    }
+  }
+  const std::int64_t n = std::llround(fps * 1000.0);
+  if (n <= 0) fail("clip frame rate is not representable");
+  const std::int64_t g = std::gcd(n, static_cast<std::int64_t>(1000));
+  return perf::Rate{n / g, 1000 / g};
+}
+
+store::Rational reduced(std::int64_t num, std::int64_t den) {
+  if (den < 0) {
+    num = -num;
+    den = -den;
+  }
+  const std::int64_t g = std::gcd(num < 0 ? -num : num, den);
+  if (g == 0) return store::Rational{0, 1};
+  return store::Rational{num / g, den / g};
+}
+
+store::Rational frameTime(std::int64_t frame, const perf::Rate& fps) { return reduced(frame * fps.den, fps.num); }
+
+store::Rational toStore(const perf::Rate& r) { return reduced(r.num, r.den); }
+
+std::string trim(const std::string& s) {
+  const char* ws = " \t\r\n";
+  const std::size_t b = s.find_first_not_of(ws);
+  if (b == std::string::npos) return std::string();
+  const std::size_t e = s.find_last_not_of(ws);
+  return s.substr(b, e - b + 1);
+}
+
+std::int64_t parseInteger(const std::string& text, const char* what) {
+  const std::string t = trim(text);
+  if (t.empty()) fail(std::string(what) + " is empty");
+  char* end = nullptr;
+  const long long v = std::strtoll(t.c_str(), &end, 10);
+  if (end == nullptr || *end != '\0') fail(std::string(what) + " is not an integer: " + t);
+  return static_cast<std::int64_t>(v);
+}
+
+// Pairs: one `target:source` per line, unbounded. Empty lines are ignored.
+void parsePairs(const std::string& text, std::vector<perf::Anchor>& anchors,
+                std::vector<std::pair<std::int64_t, std::int64_t>>& normalised) {
+  std::size_t start = 0;
+  int line = 0;
+  while (start <= text.size()) {
+    std::size_t end = text.find('\n', start);
+    if (end == std::string::npos) end = text.size();
+    const std::string row = trim(text.substr(start, end - start));
+    ++line;
+    if (!row.empty()) {
+      const std::size_t colon = row.find(':');
+      if (colon == std::string::npos) {
+        fail("Pairs line " + std::to_string(line) + " must be target:source");
+      }
+      const std::int64_t t = parseInteger(row.substr(0, colon), "Pairs target");
+      const std::int64_t s = parseInteger(row.substr(colon + 1), "Pairs source");
+      anchors.push_back(perf::Anchor{t, s});
+      normalised.emplace_back(t, s);
+    }
+    if (end == text.size()) break;
+    start = end + 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Controls (the user's parameter values; read only in instanceChanged/Analyse)
+// ---------------------------------------------------------------------------
+
+struct Controls {
+  bool followPerformance = false;
+  bool detectCuts = false;
+  bool wholeFrames = false;
+  int priority = 0;   // 0 Face, 1 Lips
+  int sampling = 0;   // 0 Whole frames, 1 RIFE CPU, 2 RIFE CUDA
+  std::string pairsText;
+  bool holdEnabled = false;
+  std::int64_t holdFrame = 0;
+  std::string resultsFolder;
+};
+
+OfxStatus paramHandle(const ofx::OfxCommon& c, void* instance, const char* name, OfxParamHandle* out) {
+  OfxParamSetHandle set = nullptr;
+  const OfxStatus s = ofx::effectParamSet(c, instance, &set);
+  if (s != kOfxStatOK) return s;
+  return ofx::getParamHandle(c, set, name, out);
+}
+
+OfxParamHandle requireParam(const ofx::OfxCommon& c, void* instance, const char* name) {
+  OfxParamHandle p = nullptr;
+  if (paramHandle(c, instance, name, &p) != kOfxStatOK || p == nullptr) {
+    fail(std::string("parameter missing: ") + name);
+  }
+  return p;
+}
+
+Controls readControls(const ofx::OfxCommon& c, void* instance) {
+  Controls out;
+  bool b = false;
+  int i = 0;
+  if (ofx::getParamBool(c, requireParam(c, instance, "followPerformance"), &b) != kOfxStatOK) fail("Follow Performance unreadable");
+  out.followPerformance = b;
+  if (ofx::getParamBool(c, requireParam(c, instance, "detectCuts"), &b) != kOfxStatOK) fail("Detect cuts unreadable");
+  out.detectCuts = b;
+  if (ofx::getParamBool(c, requireParam(c, instance, "wholeFrames"), &b) != kOfxStatOK) fail("Keep whole Source frames unreadable");
+  out.wholeFrames = b;
+  if (ofx::getParamChoice(c, requireParam(c, instance, "priority"), &i) != kOfxStatOK) fail("Priority unreadable");
+  out.priority = i;
+  if (ofx::getParamChoice(c, requireParam(c, instance, "sampling"), &i) != kOfxStatOK) fail("Sampling unreadable");
+  out.sampling = i;
+  if (ofx::getParamString(c, requireParam(c, instance, "pairs"), out.pairsText) != kOfxStatOK) fail("Pairs unreadable");
+  if (ofx::getParamBool(c, requireParam(c, instance, "holdEnabled"), &b) != kOfxStatOK) fail("Hold after frame unreadable");
+  out.holdEnabled = b;
+  if (ofx::getParamInt(c, requireParam(c, instance, "holdFrame"), &i) != kOfxStatOK) fail("Hold frame unreadable");
+  out.holdFrame = i;
+  if (ofx::getParamString(c, requireParam(c, instance, "resultsFolder"), out.resultsFolder) != kOfxStatOK) fail("Results folder unreadable");
+  return out;
+}
+
+// Output-affecting values in the store's terms. Follow-only controls are neutralised while Follow is off, so they
+// cannot make a Settings change without changing the output.
+struct SnapshotInputs {
+  store::Settings settings;
+  store::Edits edits;
+  std::vector<perf::Anchor> anchors;
+  bool holdEnabled = false;
+  std::int64_t holdFrame = 0;
+};
+
+SnapshotInputs snapshotInputs(const Controls& raw) {
+  Controls ctl = raw;
+  if (!ctl.followPerformance) {
+    ctl.priority = 0;
+    ctl.sampling = 0;
+    ctl.pairsText.clear();
+    ctl.holdEnabled = false;
+    ctl.holdFrame = 0;
+  }
+  SnapshotInputs out;
+  parsePairs(ctl.pairsText, out.anchors, out.edits.pairs);
+  out.edits.holdEnabled = ctl.holdEnabled;
+  out.edits.holdFrame = ctl.holdEnabled ? ctl.holdFrame : 0;
+  out.holdEnabled = ctl.holdEnabled;
+  out.holdFrame = out.edits.holdFrame;
+  out.settings = {
+      {"followPerformance", ctl.followPerformance ? "1" : "0"},
+      {"detectCuts", ctl.detectCuts ? "1" : "0"},
+      {"wholeFrames", ctl.wholeFrames ? "1" : "0"},
+      {"priority", std::to_string(ctl.priority)},
+      {"sampling", std::to_string(ctl.sampling)},
+  };
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Host clips and frames
+// ---------------------------------------------------------------------------
+
+struct Clip {
+  OfxImageClipHandle handle = nullptr;
+  bool connected = false;
+  std::int64_t first = 0, last = 0;
+  perf::Rate fps;
+  std::uint32_t formatWidth = 0, formatHeight = 0;
+};
+
+struct Host {
+  const ofx::OfxCommon* common = nullptr;
+  void* instance = nullptr;
+  Clip source, target, mask;
+  std::atomic<bool>* cancelled = nullptr;
+  std::atomic<float>* fraction = nullptr;
+  ofx::ProgressScope* progress = nullptr;  // main thread only
+};
+
+const Clip& clipOf(const Host& h, perf::Role role) {
+  switch (role) {
+    case perf::Role::Source: return h.source;
+    case perf::Role::Mask: return h.mask;
+    case perf::Role::Target: break;
+  }
+  return h.target;
+}
+
+bool clipConnected(const ofx::OfxCommon& c, void* instance, const char* name) {
+  OfxImageClipHandle handle = nullptr;
+  if (ofx::getClipHandle(c, instance, name, &handle) != kOfxStatOK || handle == nullptr) return false;
+  OfxPropertySetHandle props = nullptr;
+  if (c.suites().imageEffect->clipGetPropertySet(handle, &props) != kOfxStatOK || props == nullptr) return false;
+  int connected = 0;
+  return propInt(c.suites(), props, kOfxImageClipPropConnected, 0, &connected) && connected != 0;
+}
+
+Clip loadClip(const Host& h, const char* name) {
+  Clip clip;
+  const ofx::Suites& s = h.common->suites();
+  if (ofx::getClipHandle(*h.common, h.instance, name, &clip.handle) != kOfxStatOK || clip.handle == nullptr) {
+    fail(std::string("clip unavailable: ") + name);
+  }
+  OfxPropertySetHandle props = nullptr;
+  if (s.imageEffect->clipGetPropertySet(clip.handle, &props) != kOfxStatOK || props == nullptr) {
+    fail(std::string("clip properties unavailable: ") + name);
+  }
+  int connected = 0;
+  if (!propInt(s, props, kOfxImageClipPropConnected, 0, &connected)) fail(std::string("connection unreadable: ") + name);
+  clip.connected = connected != 0;
+  if (!clip.connected) return clip;
+
+  double range[2] = {0.0, 0.0};
+  double rate = 0.0;
+  if (!propDouble(s, props, kOfxImageEffectPropFrameRange, 0, &range[0]) ||
+      !propDouble(s, props, kOfxImageEffectPropFrameRange, 1, &range[1])) {
+    fail(std::string("frame range unreadable: ") + name);
+  }
+  if (!std::isfinite(range[0]) || !std::isfinite(range[1])) fail(std::string("frame range not finite: ") + name);
+  clip.first = std::llround(range[0]);
+  clip.last = std::llround(range[1]);
+  if (clip.last < clip.first) fail(std::string("frame range is empty: ") + name);
+  if (!propDouble(s, props, kOfxImageEffectPropFrameRate, 0, &rate)) fail(std::string("frame rate unreadable: ") + name);
+  clip.fps = rateOf(rate);
+
+  OfxRectD rod{};
+  if (s.imageEffect->clipGetRegionOfDefinition(clip.handle, static_cast<OfxTime>(clip.first), &rod) != kOfxStatOK) {
+    fail(std::string("region of definition unavailable: ") + name);
+  }
+  const long long w = std::llround(rod.x2 - rod.x1);
+  const long long hh = std::llround(rod.y2 - rod.y1);
+  if (w <= 0 || hh <= 0) fail(std::string("region of definition is empty: ") + name);
+  clip.formatWidth = static_cast<std::uint32_t>(w);
+  clip.formatHeight = static_cast<std::uint32_t>(hh);
+  return clip;
+}
+
+void pollHost(Host& h) {
+  if (h.cancelled->load()) fail("cancelled");
+  if (ofx::hostAborted(*h.common, h.instance)) {
+    h.cancelled->store(true);
+    fail("cancelled");
+  }
+  if (h.progress != nullptr && h.progress->active() && h.fraction != nullptr) {
+    const OfxStatus s = h.progress->update(static_cast<double>(h.fraction->load()));
+    if (s == kOfxStatReplyNo) {
+      h.cancelled->store(true);
+      fail("cancelled");
+    }
+    if (s != kOfxStatOK) fail("progress update failed");
+  }
+}
+
+class ImageHold {
+ public:
+  ImageHold(const ofx::Suites& s, OfxPropertySetHandle image) : s_(s), image_(image) {}
+  ~ImageHold() {
+    if (image_ != nullptr) s_.imageEffect->clipReleaseImage(image_);
+  }
+  ImageHold(const ImageHold&) = delete;
+  ImageHold& operator=(const ImageHold&) = delete;
+
+ private:
+  const ofx::Suites& s_;
+  OfxPropertySetHandle image_;
+};
+
+perf::Alpha alphaOf(const std::string& premult) {
+  if (premult == kOfxImagePreMultiplied) return perf::Alpha::Premultiplied;
+  if (premult == kOfxImageUnPreMultiplied) return perf::Alpha::Straight;
+  if (premult == kOfxImageOpaque) return perf::Alpha::None;
+  fail("image premultiplication is not supported: " + premult);
+}
+
+// Reads one full frame, top row first. Validates depth, components, full region of definition, stride and origin.
+void readPicture(Host& h, perf::Role role, std::int64_t frame, perf::Picture& out) {
+  const Clip& clip = clipOf(h, role);
+  if (clip.handle == nullptr) fail("clip unavailable");
+  if (role == perf::Role::Mask && !clip.connected) fail("Match mask is not connected");
+  if (!clip.connected) fail("clip is not connected");
+  if (frame < clip.first || frame > clip.last) fail("frame " + std::to_string(frame) + " is outside the clip range");
+  const ofx::Suites& s = h.common->suites();
+  const OfxTime time = static_cast<OfxTime>(frame);
+
+  OfxPropertySetHandle image = nullptr;
+  if (s.imageEffect->clipGetImage(clip.handle, time, nullptr, &image) != kOfxStatOK || image == nullptr) {
+    fail("clipGetImage failed at frame " + std::to_string(frame));
+  }
+  ImageHold hold(s, image);
+
+  int b[4] = {0, 0, 0, 0};
+  for (int i = 0; i < 4; ++i) {
+    if (!propInt(s, image, kOfxImagePropBounds, i, &b[i])) fail("image bounds unreadable");
+  }
+  const std::int64_t w = static_cast<std::int64_t>(b[2]) - b[0];
+  const std::int64_t hh = static_cast<std::int64_t>(b[3]) - b[1];
+  if (w <= 0 || hh <= 0) fail("image bounds are empty");
+  if (b[0] != 0 || b[1] != 0) fail("image bounds do not start at the region origin");
+  if (w != clip.formatWidth || hh != clip.formatHeight) {
+    fail("image does not cover the full region of definition");
+  }
+
+  std::string depth, components, premult;
+  if (!propString(s, image, kOfxImageEffectPropPixelDepth, depth) || depth != kOfxBitDepthFloat) {
+    fail("pixel depth must be float");
+  }
+  const bool isMask = role == perf::Role::Mask;
+  if (!propString(s, image, kOfxImageEffectPropComponents, components)) fail("components unreadable");
+  if (components != (isMask ? kOfxImageComponentAlpha : kOfxImageComponentRGBA)) {
+    fail(std::string("components must be ") + (isMask ? "Alpha" : "RGBA"));
+  }
+  int rowBytes = 0;
+  if (!propInt(s, image, kOfxImagePropRowBytes, 0, &rowBytes)) fail("row stride unreadable");
+  const std::int64_t bytesPerPixel = isMask ? 4 : 16;
+  if (std::llabs(static_cast<long long>(rowBytes)) < w * bytesPerPixel) fail("row stride is shorter than the row");
+  void* data = nullptr;
+  if (!propPointer(s, image, kOfxImagePropData, &data) || data == nullptr) fail("image data unavailable");
+  if (!isMask && !propString(s, image, kOfxImageEffectPropPreMultiplication, premult)) fail("premultiplication unreadable");
+
+  const std::uint32_t width = static_cast<std::uint32_t>(w);
+  const std::uint32_t height = static_cast<std::uint32_t>(hh);
+  out.width = width;
+  out.height = height;
+  out.formatWidth = width;
+  out.formatHeight = height;
+  out.originX = 0;
+  out.originY = 0;
+  out.rgba.assign(static_cast<std::size_t>(width) * height * 4, 0.0f);
+  out.scalarMask = isMask;
+  out.alpha = isMask ? perf::Alpha::None : alphaOf(premult);
+
+  const char* base = static_cast<const char*>(data);
+  // Copies are complete before the hold releases the image.
+  for (std::uint32_t r = 0; r < height; ++r) {
+    // OFX rows are bottom-up: top-first row r is host row (height - 1 - r) from the data pointer.
+    const std::uint32_t row = height - 1 - r;
+    const char* src = base + static_cast<std::ptrdiff_t>(row) * rowBytes;
+    float* dst = &out.rgba[static_cast<std::size_t>(r) * width * 4];
+    if (isMask) {
+      const float* a = reinterpret_cast<const float*>(src);
+      for (std::uint32_t x = 0; x < width; ++x) {
+        const float v = a[x];
+        dst[x * 4 + 0] = v;
+        dst[x * 4 + 1] = v;
+        dst[x * 4 + 2] = v;
+        dst[x * 4 + 3] = v;
+      }
+    } else {
+      std::memcpy(dst, src, static_cast<std::size_t>(width) * 16);
+    }
+  }
+}
+
+// Frame metadata for the store. The identity covers the independent role origin and rate.
+store::FrameMeta frameMeta(const Host& h, perf::Role role, std::int64_t frame, std::uint32_t w, std::uint32_t hh) {
+  const Clip& c = clipOf(h, role);
+  store::FrameMeta m;
+  m.role = role == perf::Role::Source ? "source" : "target";
+  m.frame = frame;
+  m.rangeFirst = c.first;
+  m.rangeLast = c.last;
+  m.time = frameTime(frame, c.fps);
+  m.timeOrigin = frameTime(0, c.fps);
+  m.fps = toStore(c.fps);
+  m.par = store::Rational{1, 1};
+  m.view = kViewName;
+  m.proxy[0] = store::Rational{1, 1};
+  m.proxy[1] = store::Rational{1, 1};
+  m.format[0] = 0;
+  m.format[1] = 0;
+  m.format[2] = w;
+  m.format[3] = hh;
+  m.bbox[0] = 0;
+  m.bbox[1] = 0;
+  m.bbox[2] = w;
+  m.bbox[3] = hh;
+  m.channels = "RGBA";
+  return m;
+}
+
+store::MaskMeta maskMeta(const Host& h, std::int64_t frame, std::uint32_t w, std::uint32_t hh) {
+  const Clip& c = h.mask;
+  store::MaskMeta m;
+  m.frame = frame;
+  m.rangeFirst = c.first;
+  m.rangeLast = c.last;
+  m.time = frameTime(frame, c.fps);
+  m.timeOrigin = frameTime(0, c.fps);
+  m.fps = toStore(c.fps);
+  m.par = store::Rational{1, 1};
+  m.view = kViewName;
+  m.proxy[0] = store::Rational{1, 1};
+  m.proxy[1] = store::Rational{1, 1};
+  m.format[0] = 0;
+  m.format[1] = 0;
+  m.format[2] = w;
+  m.format[3] = hh;
+  m.bbox[0] = 0;
+  m.bbox[1] = 0;
+  m.bbox[2] = w;
+  m.bbox[3] = hh;
+  return m;
+}
+
+perf::Role toPerf(store::Role role) {
+  switch (role) {
+    case store::Role::Source: return perf::Role::Source;
+    case store::Role::Mask: return perf::Role::Mask;
+    case store::Role::Target: break;
+  }
+  return perf::Role::Target;
+}
+
+store::Role toStoreRole(perf::Role role) {
+  switch (role) {
+    case perf::Role::Source: return store::Role::Source;
+    case perf::Role::Mask: return store::Role::Mask;
+    case perf::Role::Target: break;
+  }
+  return store::Role::Target;
+}
+
+// Feeds one evaluated picture to the store in its own encoding: rows bottom-to-top, columns left-to-right.
+void feedPicture(const Host& h, perf::Role role, std::int64_t frame, const perf::Picture& pic, store::FrameConsumer& consumer) {
+  const std::size_t w = pic.width, hh = pic.height;
+  const std::size_t count = w * hh;
+  if (role == perf::Role::Mask) {
+    consumer.mask(maskMeta(h, frame, pic.width, pic.height));
+    std::vector<float> a(count);
+    for (std::size_t b = 0; b < hh; ++b) {
+      const std::size_t r = hh - 1 - b;
+      for (std::size_t x = 0; x < w; ++x) a[b * w + x] = pic.rgba[(r * w + x) * 4];
+    }
+    consumer.pixels(reinterpret_cast<const std::uint8_t*>(a.data()), count);
+    return;
+  }
+  consumer.image(frameMeta(h, role, frame, pic.width, pic.height));
+  std::vector<float> px(count * 4);
+  for (std::size_t b = 0; b < hh; ++b) {
+    const std::size_t r = hh - 1 - b;
+    std::memcpy(&px[b * w * 4], &pic.rgba[r * w * 4], w * 4 * sizeof(float));
+  }
+  consumer.pixels(reinterpret_cast<const std::uint8_t*>(px.data()), count);
+}
+
+// Store reader that evaluates the host now (fresh read for publication and for render verification).
+store::InputReader hostInputReader(Host& h) {
+  return [&h](const store::InputKey& key, store::FrameConsumer& consumer) {
+    if (key.view != kViewName) fail("input view does not match the single stream");
+    const perf::Role role = toPerf(key.role);
+    perf::Picture pic;
+    pollHost(h);
+    readPicture(h, role, key.frame, pic);
+    feedPicture(h, role, key.frame, pic, consumer);
+  };
+}
+
+// Store reader over an already evaluated picture (analysis recording and render verification).
+store::InputReader pictureReader(const Host& h, const perf::Picture& pic, perf::Role role, std::int64_t frame) {
+  return [&h, &pic, role, frame](const store::InputKey& key, store::FrameConsumer& consumer) {
+    if (key.view != kViewName || key.frame != frame || toPerf(key.role) != role) {
+      fail("input key does not match the evaluated picture");
+    }
+    feedPicture(h, role, frame, pic, consumer);
+  };
+}
+
+// Engine reader: each read is a full host evaluation; failures return false with the reason.
+class HostReader final : public perf::FrameReader {
+ public:
+  explicit HostReader(Host& h) : h_(h) {}
+  bool read(perf::Role role, std::int64_t frame, perf::Picture& out, std::string& error) override {
+    try {
+      pollHost(h_);
+      readPicture(h_, role, frame, out);
+      return true;
+    } catch (const std::exception& e) {
+      error = e.what();
+      return false;
+    }
+  }
+
+ private:
+  Host& h_;
+};
+
+// Analysis-time identity: records each evaluated input into the publication job.
+class RecordingIdentity final : public perf::InputIdentity {
+ public:
+  RecordingIdentity(Host& h, store::PublishJob& job) : h_(h), job_(job) {}
+  bool record(perf::Role role, std::int64_t frame, const perf::Picture& picture, std::string& error) override {
+    try {
+      const store::InputKey key{toStoreRole(role), frame, kViewName};
+      job_.recordInput(key, pictureReader(h_, picture, role, frame));
+      return true;
+    } catch (const std::exception& e) {
+      error = e.what();
+      return false;
+    }
+  }
+  bool verify(perf::Role, std::int64_t, const perf::Picture&) override {
+    // Analysis never verifies; render uses RenderIdentity.
+    return false;
+  }
+
+ private:
+  Host& h_;
+  store::PublishJob& job_;
+};
+
+// Render-time identity: the full frame must still match the digest recorded in the active manifest.
+class RenderIdentity final : public perf::InputIdentity {
+ public:
+  RenderIdentity(Host& h, const store::Manifest& m) : h_(h), m_(m) {}
+  bool record(perf::Role, std::int64_t, const perf::Picture&, std::string&) override { return false; }
+  bool verify(perf::Role role, std::int64_t frame, const perf::Picture& picture) override {
+    const store::InputKey key{toStoreRole(role), frame, kViewName};
+    for (const store::InputRecord& rec : m_.inputs) {
+      if (rec.key == key) {
+        return store::digestInput(key, pictureReader(h_, picture, role, frame)) == rec.digest;
+      }
+    }
+    return false;
+  }
+
+ private:
+  Host& h_;
+  const store::Manifest& m_;
+};
+
+// Alpha conversion of an evaluated picture into the output clip's convention.
+std::vector<float> convertAlpha(const perf::Picture& in, perf::Alpha target) {
+  std::vector<float> out = in.rgba;
+  if (target == perf::Alpha::None) {
+    for (std::size_t i = 0; i < out.size(); i += 4) out[i + 3] = 1.0f;
+    return out;
+  }
+  if (in.alpha == perf::Alpha::None || in.alpha == target) return out;
+  for (std::size_t i = 0; i < out.size(); i += 4) {
+    const float a = out[i + 3];
+    if (in.alpha == perf::Alpha::Premultiplied && target == perf::Alpha::Straight) {
+      for (int k = 0; k < 3; ++k) out[i + k] = a > 0.0f ? out[i + k] / a : 0.0f;
+    } else if (in.alpha == perf::Alpha::Straight && target == perf::Alpha::Premultiplied) {
+      for (int k = 0; k < 3; ++k) out[i + k] *= a;
+    }
+  }
+  return out;
+}
+
+void writeOutput(Host& h, double time, const perf::Picture& picture) {
+  const ofx::Suites& s = h.common->suites();
+  OfxImageClipHandle out = nullptr;
+  if (ofx::getClipHandle(*h.common, h.instance, kOutputClip, &out) != kOfxStatOK || out == nullptr) {
+    fail("output clip unavailable");
+  }
+  OfxPropertySetHandle image = nullptr;
+  if (s.imageEffect->clipGetImage(out, static_cast<OfxTime>(time), nullptr, &image) != kOfxStatOK || image == nullptr) {
+    fail("output image unavailable");
+  }
+  ImageHold hold(s, image);
+  int b[4] = {0, 0, 0, 0};
+  for (int i = 0; i < 4; ++i) {
+    if (!propInt(s, image, kOfxImagePropBounds, i, &b[i])) fail("output bounds unreadable");
+  }
+  if (b[0] != 0 || b[1] != 0 || b[2] != static_cast<int>(picture.width) || b[3] != static_cast<int>(picture.height)) {
+    fail("output window does not match the full Target frame (tiled output is not supported)");
+  }
+  std::string depth, premult;
+  if (!propString(s, image, kOfxImageEffectPropPixelDepth, depth) || depth != kOfxBitDepthFloat) fail("output depth must be float");
+  if (!propString(s, image, kOfxImageEffectPropPreMultiplication, premult)) fail("output premultiplication unreadable");
+  const perf::Alpha target = alphaOf(premult);
+  int rowBytes = 0;
+  if (!propInt(s, image, kOfxImagePropRowBytes, 0, &rowBytes)) fail("output stride unreadable");
+  void* data = nullptr;
+  if (!propPointer(s, image, kOfxImagePropData, &data) || data == nullptr) fail("output data unavailable");
+  const std::uint32_t w = picture.width, hh = picture.height;
+  if (std::llabs(static_cast<long long>(rowBytes)) < static_cast<long long>(w) * 16) fail("output stride is shorter than the row");
+
+  const std::vector<float> rgba = convertAlpha(picture, target);
+  char* base = static_cast<char*>(data);
+  for (std::uint32_t r = 0; r < hh; ++r) {
+    const std::uint32_t row = hh - 1 - r;
+    std::memcpy(base + static_cast<std::ptrdiff_t>(row) * rowBytes, &rgba[static_cast<std::size_t>(r) * w * 4], static_cast<std::size_t>(w) * 16);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Timelines, outputs and status
+// ---------------------------------------------------------------------------
+
+perf::Timeline buildTimeline(const Clip& clip, perf::Role role) {
+  perf::Timeline t;
+  t.start = clip.first;
+  t.fps = clip.fps;
+  t.formatWidth = clip.formatWidth;
+  t.formatHeight = clip.formatHeight;
+  t.originX = 0;
+  t.originY = 0;
+  t.rows.reserve(static_cast<std::size_t>(clip.last - clip.first + 1));
+  for (std::int64_t f = clip.first; f <= clip.last; ++f) {
+    perf::RowSample row;
+    row.kind = perf::SampleKind::Native;
+    row.ordinal = f;
+    row.rate = clip.fps;
+    row.sourceId = role == perf::Role::Source ? 2u : 1u;
+    t.rows.push_back(row);
+  }
+  return t;
+}
+
+std::vector<store::OutputRecord> outputsFor(const perf::Analysis& an, bool mask) {
+  std::vector<store::OutputRecord> outputs;
+  outputs.reserve(an.recipes.size());
+  for (const perf::Recipe& recipe : an.recipes) {
+    store::OutputRecord rec;
+    rec.frame = recipe.targetFrame;
+    rec.view = kViewName;
+    rec.state = store::OutputState::Resolved;
+    rec.required.push_back(store::InputKey{store::Role::Target, recipe.targetFrame, kViewName});
+    const std::size_t donorCount = recipe.method == 2 ? 2 : 1;
+    for (std::size_t k = 0; k < donorCount; ++k) {
+      const std::uint32_t idx = recipe.donorIndex[k];
+      if (idx >= an.donorFrames.size()) fail("analysis donor index out of range");
+      rec.required.push_back(store::InputKey{store::Role::Source, an.donorFrames[idx], kViewName});
+    }
+    if (mask) rec.required.push_back(store::InputKey{store::Role::Mask, recipe.targetFrame, kViewName});
+    rec.files.push_back(kAnalysisFile);
+    outputs.push_back(std::move(rec));
+  }
+  return outputs;
+}
+
+void setStatus(const ofx::OfxCommon& c, void* instance, const std::string& text) {
+  OfxParamHandle p = nullptr;
+  if (paramHandle(c, instance, "status", &p) == kOfxStatOK && p != nullptr) {
+    ofx::setParamString(c, p, text.c_str());
+  }
+}
+
+std::string manifestText(const ofx::OfxCommon& c, void* instance) {
+  std::string text;
+  ofx::getParamString(c, requireParam(c, instance, "manifest"), text);
+  return text;
+}
+
+bool switchManifest(const ofx::OfxCommon& c, void* instance, const std::string& text) {
+  OfxParamSetHandle set = nullptr;
+  if (ofx::effectParamSet(c, instance, &set) != kOfxStatOK || set == nullptr) return false;
+  OfxParamHandle p = nullptr;
+  if (ofx::getParamHandle(c, set, "manifest", &p) != kOfxStatOK || p == nullptr) return false;
+  ofx::ParamEditGroup group;
+  if (group.begin(c, set, "Motion Align analysis") != kOfxStatOK) return false;
+  const bool wrote = ofx::setParamString(c, p, text.c_str()) == kOfxStatOK;
+  const OfxStatus ended = group.end();
+  return wrote && ended == kOfxStatOK;
+}
+
+// Status is a pure function of the saved manifest and the current controls (S-2a). Never writes the manifest.
+void refreshStatus(const ofx::OfxCommon& c, void* instance) {
+  const std::string text = manifestText(c, instance);
+  if (text.empty()) {
+    setStatus(c, instance, kNoResult);
+    return;
+  }
+  store::Manifest m;
+  try {
+    m = store::parseManifest(text);
+  } catch (const std::exception&) {
+    setStatus(c, instance, "Saved result is damaged or made by a newer plug-in. Press Analyse.");
+    return;
+  }
+  try {
+    const SnapshotInputs in = snapshotInputs(readControls(c, instance));
+    const store::Pending pending = store::pendingChanges(m, in.settings, in.edits);
+    if (pending.edits || pending.settings) {
+      setStatus(c, instance, "Settings changed since Analyse. Press Analyse.");
+      return;
+    }
+    if (clipConnected(c, instance, kMaskClip) != m.snapshot.maskConnected) {
+      setStatus(c, instance, "Match mask changed since Analyse. Press Analyse.");
+      return;
+    }
+    setStatus(c, instance, "Result ready.");
+  } catch (const std::exception& e) {
+    setStatus(c, instance, std::string("Settings invalid: ") + e.what());
+  }
+}
+
+void updateVisibility(const ofx::OfxCommon& c, void* instance, bool follow) {
+  const char* conditional[] = {"priority", "sampling", "pairs", "holdEnabled", "holdFrame"};
+  for (const char* name : conditional) {
+    ofx::setParamSecret(c, requireParam(c, instance, name), !follow);
+  }
+}
+
+std::string resultsRoot(const std::string& folder) {
+  if (folder.empty()) return store::defaultResultsRoot();
+  const bool absolute = folder[0] == '/' || (folder.size() > 2 && folder[1] == ':' && (folder[2] == '\\' || folder[2] == '/'));
+  if (!absolute) fail("Results folder must be an absolute path");
+  return folder;
+}
+
+// ---------------------------------------------------------------------------
+// Analyse (user button action) and Render
+// ---------------------------------------------------------------------------
+
+void runAnalyse(const ofx::OfxCommon& c, void* instance) {
+  const Controls ctl = readControls(c, instance);
+  if (ctl.followPerformance) {
+    setStatus(c, instance, "Follow Performance is not available in this build: its face runtime and the app's tools folder are not located by this bundle. Turn Follow Performance off.");
+    return;
+  }
+  std::atomic<bool> cancelled{false};
+  std::atomic<float> fraction{0.0f};
+  ofx::ProgressScope progress;
+  Host h;
+  h.common = &c;
+  h.instance = instance;
+  h.cancelled = &cancelled;
+  h.fraction = &fraction;
+  h.progress = &progress;
+  try {
+    h.source = loadClip(h, kSourceClip);
+    h.target = loadClip(h, kTargetClip);
+    h.mask = loadClip(h, kMaskClip);
+    if (!h.source.connected || !h.target.connected) fail("connect Source and Target before Analyse");
+    if (progress.start(c, instance, "Analysing Motion Align") != kOfxStatOK) {
+      setStatus(c, instance, "Progress is unavailable on this host; Analyse was not run.");
+      return;
+    }
+
+    const SnapshotInputs in = snapshotInputs(ctl);
+    const bool maskConnected = h.mask.connected;
+    perf::Request request;
+    request.settings.followPerformance = false;
+    request.settings.detectCuts = ctl.detectCuts;
+    request.settings.wholeFrames = ctl.wholeFrames;
+    request.settings.matchMask = maskConnected;
+    request.settings.performance.priority = ctl.priority == 1 ? perf::Priority::Lips : perf::Priority::Face;
+    request.settings.performance.anchors = in.anchors;
+    if (in.holdEnabled) request.settings.performance.holdAfter = in.holdFrame;
+    request.settings.performance.sampling = perf::Sampling::Whole;
+    request.target = buildTimeline(h.target, perf::Role::Target);
+    request.source = buildTimeline(h.source, perf::Role::Source);
+
+    store::PublishJob job(store::Kind::MotionAlign, resultsRoot(ctl.resultsFolder));
+    HostReader reader(h);
+    RecordingIdentity identity(h, job);
+    perf::Hooks hooks;
+    hooks.reader = &reader;
+    hooks.identity = &identity;
+    hooks.cancelled = [&cancelled]() { return cancelled.load(); };
+    hooks.progress = [&fraction](perf::Stage, float f) { fraction.store(f); };
+
+    perf::Analysis analysis;
+    perf::Failure failure;
+    const perf::Status st = perf::analyse(request, hooks, analysis, failure);
+    if (st == perf::Status::Cancelled || cancelled.load()) {
+      setStatus(c, instance, "Analyse cancelled. The previous result is kept.");
+      return;
+    }
+    if (st != perf::Status::Ok) {
+      setStatus(c, instance, "Analyse failed: " + failure.message + " The previous result is kept.");
+      return;
+    }
+
+    const std::string text = perf::serializeAnalysis(analysis);
+    job.addPayload(kAnalysisFile, text.data(), text.size());
+
+    store::Snapshot snapshot;
+    snapshot.settings = in.settings;
+    snapshot.edits = in.edits;
+    snapshot.maskConnected = maskConnected;
+    snapshot.outputs = outputsFor(analysis, maskConnected);
+
+    store::PublishCallbacks callbacks;
+    callbacks.reader = hostInputReader(h);
+    callbacks.settings = [&c, instance]() { return snapshotInputs(readControls(c, instance)).settings; };
+    callbacks.edits = [&c, instance]() { return snapshotInputs(readControls(c, instance)).edits; };
+    callbacks.maskConnected = [&c, instance]() { return clipConnected(c, instance, kMaskClip); };
+    callbacks.cancelled = [&cancelled]() { return cancelled.load(); };
+    callbacks.switchManifest = [&c, instance](const std::string& manifest) { return switchManifest(c, instance, manifest); };
+    job.publish(snapshot, callbacks);
+    setStatus(c, instance, "Result ready.");
+  } catch (const store::StoreError& e) {
+    if (e.code() == store::Code::Cancelled) {
+      setStatus(c, instance, "Analyse cancelled. The previous result is kept.");
+    } else if (e.code() == store::Code::InputsChanged) {
+      setStatus(c, instance, "Inputs or settings changed during Analyse; press again. The previous result is kept.");
+    } else {
+      setStatus(c, instance, std::string("Analyse failed: ") + e.what() + " The previous result is kept.");
+    }
+  } catch (const std::exception& e) {
+    if (cancelled.load()) {
+      setStatus(c, instance, "Analyse cancelled. The previous result is kept.");
+    } else {
+      setStatus(c, instance, std::string("Analyse failed: ") + e.what() + " The previous result is kept.");
+    }
+  }
+}
+
+OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
+  const ofx::OfxCommon& c = gCommon;
+  void* instance = const_cast<void*>(handle);
+  const ofx::Suites& s = c.suites();
+  if (s.imageEffect == nullptr || s.property == nullptr || s.parameter == nullptr) return kOfxStatFailed;
+  try {
+    double time = 0.0;
+    if (!propDouble(s, inArgs, kOfxPropTime, 0, &time) || !std::isfinite(time)) fail("render time unavailable");
+    const std::int64_t frame = std::llround(time);
+    if (std::fabs(time - static_cast<double>(frame)) > 1e-6) fail("render time is not an integer frame");
+
+    double scale[2] = {1.0, 1.0};
+    if (!propDouble(s, inArgs, kOfxImageEffectPropRenderScale, 0, &scale[0]) ||
+        !propDouble(s, inArgs, kOfxImageEffectPropRenderScale, 1, &scale[1]) ||
+        scale[0] != 1.0 || scale[1] != 1.0) {
+      fail("render scale must be full (1:1)");
+    }
+
+    Host h;
+    h.common = &c;
+    h.instance = instance;
+    std::atomic<bool> cancelled{false};
+    std::atomic<float> fraction{0.0f};
+    h.cancelled = &cancelled;
+    h.fraction = &fraction;
+    h.source = loadClip(h, kSourceClip);
+    h.target = loadClip(h, kTargetClip);
+    h.mask = loadClip(h, kMaskClip);
+
+    OfxParamHandle manifestParam = requireParam(c, instance, "manifest");
+    std::string text;
+    if (ofx::getParamStringAtTime(c, manifestParam, static_cast<OfxTime>(time), text) != kOfxStatOK) fail("saved result unreadable");
+    if (text.empty()) fail("Shiftloom Motion Align: no saved result. Press Analyse.");
+
+    store::Manifest m;
+    try {
+      m = store::parseManifest(text);
+    } catch (const store::StoreError& e) {
+      const store::Reason reason = e.code() == store::Code::NewerVersion ? store::Reason::NewerPlugin : store::Reason::DamagedRecord;
+      fail(store::renderFailureText(store::Kind::MotionAlign, frame, reason));
+    }
+    if (m.kind != store::Kind::MotionAlign) {
+      fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
+    }
+
+    HostReader reader(h);
+    const bool maskNow = h.mask.connected;
+    const store::InputReader inputs = hostInputReader(h);
+    const store::RenderResult rr = store::verifyForRender(m, frame, kViewName, maskNow, inputs);
+
+    perf::Picture picture;
+    if (rr.record == nullptr) {
+      // Frame outside the saved outputs: the Source picture of that frame, unchanged.
+      perf::Picture source;
+      std::string error;
+      if (!reader.read(perf::Role::Source, frame, source, error)) fail(error);
+      picture = std::move(source);
+    } else {
+      if (rr.files.empty()) fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
+      const std::vector<std::uint8_t>& bytes = rr.files[0];
+      const std::string analysisText(bytes.begin(), bytes.end());
+      perf::Analysis analysis;
+      std::string parseError;
+      if (!perf::parseAnalysis(analysisText, analysis, parseError)) {
+        fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
+      }
+      RenderIdentity identity(h, m);
+      perf::RenderSources sources;
+      sources.reader = &reader;
+      sources.identity = &identity;
+      sources.slots = nullptr;
+      sources.cancelled = [&cancelled]() { return cancelled.load(); };
+      perf::Failure failure;
+      const perf::Status st = perf::render(analysis, frame, sources, picture, failure);
+      if (st != perf::Status::Ok) fail(failure.message);
+    }
+    writeOutput(h, time, picture);
+    return kOfxStatOK;
+  } catch (const std::exception& e) {
+    ofx::reportError(c, instance, "com.shiftloom.MotionAlign.render", e.what());
+    return kOfxStatFailed;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor and instance callbacks
+// ---------------------------------------------------------------------------
+
+OfxStatus describeEffect(const ofx::OfxCommon& c, void* effect) {
+  OfxPropertySetHandle props = nullptr;
+  if (ofx::effectPropertySet(c, effect, &props) != kOfxStatOK || props == nullptr) return kOfxStatFailed;
+  ofx::setPropString(c, props, kOfxPropLabel, kPluginLabel);
+  ofx::setPropString(c, props, kOfxPropShortLabel, kPluginLabel);
+  ofx::setPropString(c, props, kOfxPropLongLabel, kPluginLabel);
+  ofx::setPropString(c, props, kOfxImageEffectPluginPropGrouping, "Shiftloom");
+  ofx::setPropString(c, props, kOfxImageEffectPropSupportedContexts, kOfxImageEffectContextGeneral);
+  ofx::setPropString(c, props, kOfxImageEffectPropSupportedPixelDepths, kOfxBitDepthFloat);
+  ofx::setPropInt(c, props, kOfxImageEffectPropSupportsTiles, 0);
+  ofx::setPropString(c, props, kOfxImageEffectPluginRenderThreadSafety, kOfxImageEffectRenderInstanceSafe);
+
+  OfxParamSetHandle params = nullptr;
+  if (ofx::effectParamSet(c, effect, &params) != kOfxStatOK || params == nullptr) return kOfxStatFailed;
+
+  auto defineNamed = [&](const char* type, const char* name, const char* label) {
+    OfxPropertySetHandle p = nullptr;
+    if (ofx::defineParam(c, params, type, name, &p) != kOfxStatOK || p == nullptr) fail(std::string("param define: ") + name);
+    ofx::setPropString(c, p, kOfxPropLabel, label);
+    return p;
+  };
+  auto boolDefault = [&](OfxPropertySetHandle p) { ofx::setPropInt(c, p, kOfxParamPropDefault, 0); };
+
+  // Analyse: user push button. Status: display-only label. Detect cuts and Keep whole Source frames: default off.
+  defineNamed(kOfxParamTypePushButton, "analyse", "Analyse");
+  OfxPropertySetHandle status = defineNamed(kOfxParamTypeString, "status", "Status");
+  ofx::setPropString(c, status, kOfxParamPropDefault, kNoResult);
+  ofx::setParamLabelModeOnSet(c, status, true);
+  ofx::setParamPersistantOnSet(c, status, true);
+
+  boolDefault(defineNamed(kOfxParamTypeBoolean, "detectCuts", "Detect cuts"));
+  boolDefault(defineNamed(kOfxParamTypeBoolean, "wholeFrames", "Keep whole Source frames"));
+  boolDefault(defineNamed(kOfxParamTypeBoolean, "followPerformance", "Follow Performance"));
+
+  OfxPropertySetHandle priority = defineNamed(kOfxParamTypeChoice, "priority", "Priority");
+  ofx::setPropInt(c, priority, kOfxParamPropDefault, 0);
+  if (c.suites().property->propSetString(priority, kOfxParamPropChoiceOption, 0, "Face") != kOfxStatOK ||
+      c.suites().property->propSetString(priority, kOfxParamPropChoiceOption, 1, "Lips") != kOfxStatOK) {
+    return kOfxStatFailed;
+  }
+  ofx::setParamSecretOnSet(c, priority, true);
+
+  OfxPropertySetHandle sampling = defineNamed(kOfxParamTypeChoice, "sampling", "Sampling");
+  ofx::setPropInt(c, sampling, kOfxParamPropDefault, 0);
+  if (c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 0, "Whole Frames") != kOfxStatOK ||
+      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 1, "RIFE CPU") != kOfxStatOK ||
+      c.suites().property->propSetString(sampling, kOfxParamPropChoiceOption, 2, "RIFE CUDA") != kOfxStatOK) {
+    return kOfxStatFailed;
+  }
+  ofx::setParamSecretOnSet(c, sampling, true);
+
+  OfxPropertySetHandle pairs = defineNamed(kOfxParamTypeString, "pairs", "Pairs (target:source)");
+  ofx::setPropString(c, pairs, kOfxParamPropDefault, "");
+  ofx::setParamMultilineOnSet(c, pairs, true);
+  ofx::setParamSecretOnSet(c, pairs, true);
+
+  OfxPropertySetHandle holdEnabled = defineNamed(kOfxParamTypeBoolean, "holdEnabled", "Hold after frame");
+  boolDefault(holdEnabled);
+  ofx::setParamSecretOnSet(c, holdEnabled, true);
+  OfxPropertySetHandle holdFrame = defineNamed(kOfxParamTypeInteger, "holdFrame", "Hold frame (inclusive)");
+  ofx::setPropInt(c, holdFrame, kOfxParamPropDefault, 0);
+  ofx::setParamSecretOnSet(c, holdFrame, true);
+
+  OfxPropertySetHandle results = defineNamed(kOfxParamTypeString, "resultsFolder", "Results folder");
+  ofx::setPropString(c, results, kOfxParamPropDefault, "");
+
+  // Hidden persistent manifest: the active snapshot (S-2a). Written only by Analyse, through a grouped param edit.
+  OfxPropertySetHandle manifest = defineNamed(kOfxParamTypeString, "manifest", "Manifest");
+  ofx::setPropString(c, manifest, kOfxParamPropDefault, "");
+  ofx::setParamSecretOnSet(c, manifest, true);
+  ofx::setParamPersistantOnSet(c, manifest, true);
+  ofx::setParamCanUndoOnSet(c, manifest, true);
+  return kOfxStatOK;
+}
+
+OfxStatus describeInContext(const ofx::OfxCommon& c, void* effect, const char* context) {
+  if (context == nullptr || std::strcmp(context, kOfxImageEffectContextGeneral) != 0) return kOfxStatErrUnsupported;
+  struct ClipDef {
+    const char* name;
+    const char* label;
+    bool optional;
+    const char* components;
+  };
+  const ClipDef defs[] = {
+      {kSourceClip, "Source", false, kOfxImageComponentRGBA},
+      {kTargetClip, "Target", false, kOfxImageComponentRGBA},
+      {kMaskClip, "Match mask", true, kOfxImageComponentAlpha},
+  };
+  for (const ClipDef& d : defs) {
+    OfxPropertySetHandle clip = nullptr;
+    if (ofx::defineClip(c, effect, d.name, &clip) != kOfxStatOK || clip == nullptr) return kOfxStatFailed;
+    ofx::setPropString(c, clip, kOfxPropLabel, d.label);
+    ofx::setPropString(c, clip, kOfxImageEffectPropSupportedComponents, d.components);
+    ofx::setPropInt(c, clip, kOfxImageClipPropOptional, d.optional ? 1 : 0);
+  }
+  OfxPropertySetHandle output = nullptr;
+  if (ofx::defineClip(c, effect, kOutputClip, &output) != kOfxStatOK || output == nullptr) return kOfxStatFailed;
+  ofx::setPropString(c, output, kOfxImageEffectPropSupportedComponents, kOfxImageComponentRGBA);
+  return kOfxStatOK;
+}
+
+OfxStatus createInstance(const ofx::OfxCommon&, void*, OfxPropertySetHandle, OfxPropertySetHandle) {
+  // Parameter reads are not legal here; the defaults already hide the Follow-only controls and show the status.
+  return kOfxStatOK;
+}
+
+OfxStatus destroyInstance(const ofx::OfxCommon&, void*) { return kOfxStatOK; }
+
+OfxStatus instanceChanged(const ofx::OfxCommon& c, void* instance, OfxPropertySetHandle inArgs, OfxPropertySetHandle) {
+  ofx::ChangeInfo info;
+  if (ofx::classifyChange(c, inArgs, info) != kOfxStatOK) return kOfxStatFailed;
+  if (!info.isParameter) return kOfxStatOK;
+  try {
+    if (info.name == "analyse") {
+      runAnalyse(c, instance);
+      return kOfxStatOK;
+    }
+    if (info.name == "followPerformance") {
+      bool follow = false;
+      if (ofx::getParamBool(c, requireParam(c, instance, "followPerformance"), &follow) != kOfxStatOK) return kOfxStatFailed;
+      updateVisibility(c, instance, follow);
+    }
+    refreshStatus(c, instance);
+    return kOfxStatOK;
+  } catch (const std::exception& e) {
+    setStatus(c, instance, std::string("Settings invalid: ") + e.what());
+    return kOfxStatOK;
+  }
+}
+
+const ofx::EffectCallbacks kCallbacks = {
+    describeEffect,
+    describeInContext,
+    createInstance,
+    destroyInstance,
+    instanceChanged,
+};
+
+void setHostThunk(OfxHost* host) { gCommon.setHost(host); }
+
+OfxStatus mainEntryThunk(const char* action, const void* handle, OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+  try {
+    if (action == nullptr) return kOfxStatReplyDefault;
+    if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return renderAction(handle, inArgs);
+    return ofx::dispatchAction(gCommon, kCallbacks, action, handle, inArgs, outArgs);
+  } catch (...) {
+    return kOfxStatFailed;
+  }
+}
+
+OfxPlugin gPlugin = {
+    kOfxImageEffectPluginApi,
+    1,
+    kPluginId,
+    1,
+    0,
+    setHostThunk,
+    mainEntryThunk,
+};
+
+}  // namespace
+
+extern "C" {
+
+OfxExport int OfxGetNumberOfPlugins(void) { return 1; }
+
+OfxExport OfxPlugin* OfxGetPlugin(int nth) { return nth == 0 ? &gPlugin : nullptr; }
+
+}  // extern "C"
