@@ -10,8 +10,10 @@
 //   (DRAWBOT text via PF_EffectCustomUISuite2::PF_GetDrawingReference), the identity capture during the Status draw
 //   (comp item ID, layer ID, Engine stream unique ID; PF interface calls only inside that draw), and the upstream Source read
 //   (AEGP_NewFromUpstreamOfEffect, AEGP_RenderAndCheckoutLayerFrame, AEGP_GetReceiptWorld, AEGP_WorldSuite3 accessors).
-//   Not implemented (reported): the pending-edit Status line ("Markers changed since Generate"); the Status row shows the
-//   saved result only. Not verified: every name marked UNVERIFIED below, the Windows build and the runtime behaviour.
+//   Pending-edit Status lines ("Markers changed since Generate", "Settings changed since Generate") are compared in the Status
+//   DRAW only, through store::pendingChanges against the exact ordered Source marker starts. Render uses the active snapshot
+//   only. Generate's upstream reads poll cancellation through AEGP_RenderAndCheckoutLayerFrame.
+//   Not verified: every name marked UNVERIFIED below, the Windows build and the runtime behaviour.
 //
 // UNVERIFIED SDK assumptions: every call marked "UNVERIFIED" uses a name or argument order taken from the T4 evidence
 // (build/r31-evidence) or from memory and must be confirmed against the SDK 27 headers on the Windows build host.
@@ -38,6 +40,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -112,6 +115,11 @@ void ck(A_Err err, const char* what) {
 }
 
 AEGP_PluginID g_pluginId = 0;  // set once in GLOBAL_SETUP (single-threaded); read-only afterwards
+
+// The single explicit composition-local raster domain of this adapter. Every saved input key, output record, lookup, render
+// verification and frame metadata uses it. It is not a host view selector: After Effects gives this effect no view identifier.
+constexpr const char* kAeView = "ae-single-raster";
+st::InputKey sourceKey(std::int64_t frame) { return st::InputKey{st::Role::Source, frame, std::string(kAeView)}; }
 
 void setMessage(PF_OutData* out, const std::string& msg) {
   std::snprintf(out->return_msg, sizeof(out->return_msg), "%s", msg.c_str());
@@ -519,6 +527,21 @@ Timing readTiming(Suites& s, AEGP_LayerH layer) {
 std::int64_t ordinalOf(const Timing& tm, const A_Time& t) { return qFloor(qDiv(qSub(qFromTime(t), tm.inPoint), tm.frameDur)); }
 A_Time timeOf(const Timing& tm, std::int64_t ordinal) { return toATime(qAdd(tm.inPoint, qMul(Q{ordinal, 1}, tm.frameDur))); }
 
+// Exact reduced rational of each marker start, subframes kept, in host order. Generate's snapshot, its publish check and the
+// Status comparison all use this one form, so the store compares identical values.
+std::vector<ma::Rational> markerRationals(const std::vector<A_Time>& starts) {
+  std::vector<ma::Rational> out;
+  out.reserve(starts.size());
+  for (const A_Time& at : starts) {
+    const Q q = qFromTime(at);
+    out.push_back(ma::Rational{q.n, q.d});
+  }
+  return out;
+}
+
+// The Engine setting as store settings. The same function feeds Generate's snapshot, its publish check and the Status line.
+st::Settings frSettings(fr::Engine engine) { return {{"engine", fr::engineLabel(engine)}, {"analysis width", "480"}}; }
+
 // ======================================================================================================================
 // G. Pixels: host worlds <-> fr::Image (top-down straight RGBA float), and the store's input feed (bottom-up LE RGBA32F).
 // ======================================================================================================================
@@ -576,7 +599,7 @@ void feedFrame(const fr::Frame& f, std::int64_t ordinal, std::int64_t count, con
   meta.timeOrigin = ma::Rational{0, 1};
   meta.fps = ma::Rational{static_cast<std::int64_t>(tm.fdur.scale), static_cast<std::int64_t>(tm.fdur.value)};
   meta.par = ma::Rational{1, 1};  // UNVERIFIED: pixel aspect is not read in this build
-  meta.view = std::string();      // UNVERIFIED: no authoritative AE view identifier (T4 section 3, view identity BLOCKED)
+  meta.view = kAeView;
   meta.proxy[0] = ma::Rational{1, 1};
   meta.proxy[1] = ma::Rational{1, 1};
   meta.format[0] = 0;
@@ -604,9 +627,19 @@ void feedFrame(const fr::Frame& f, std::int64_t ordinal, std::int64_t count, con
 // H. Source access: the full evaluated upstream of this effect (native frame ordinal -> full-scale RGBA float).
 //    UNVERIFIED route: AEGP_NewFromUpstreamOfEffect + AEGP_RenderAndCheckoutLayerFrame (T4 evidence, not confirmed for SDK 27).
 // ======================================================================================================================
+// Host cancel poll for AEGP_RenderAndCheckoutLayerFrame. The host may call it on its own render thread, so it reads only the
+// atomic flag that the UI thread sets from the progress dialog. It never calls the dialog or any other host UI.
+A_Err renderCancelPoll(void* refcon, A_Boolean* cancelPB) {
+  const std::atomic<bool>* flag = static_cast<const std::atomic<bool>*>(refcon);
+  if (cancelPB) *cancelPB = (flag && flag->load()) ? static_cast<A_Boolean>(1) : static_cast<A_Boolean>(0);
+  return A_Err_NONE;
+}
+
 class UpstreamSource final : public fr::Source {
  public:
-  UpstreamSource(Suites& s, AEGP_EffectRefH effect, const Timing& tm) : s_(s), effect_(effect), tm_(tm) {}
+  // `cancel` is the transaction's progress flag. Null disables the poll.
+  UpstreamSource(Suites& s, AEGP_EffectRefH effect, const Timing& tm, const std::atomic<bool>* cancel)
+      : s_(s), effect_(effect), tm_(tm), cancel_(cancel) {}
 
   std::size_t count() override { return static_cast<std::size_t>(tm_.count); }
 
@@ -623,9 +656,16 @@ class UpstreamSource final : public fr::Source {
     ck(s_.lro->AEGP_SetWorldType(opts, AEGP_WorldType_32), "AEGP_SetWorldType(32)");
 
     // Explicit supervised action only (Analyse/Generate). The synchronous call is the documented route for a user-requested
-    // operation; the host may show its own progress dialog for slow frames. No cancel callback is installed here.
+    // operation. The host polls renderCancelPoll during the render. A cancel is raised as fr::Error(Cancelled), so no publish
+    // happens; no receipt is kept on that path.
     AEGP_FrameReceiptH receipt = nullptr;
-    ck(s_.render->AEGP_RenderAndCheckoutLayerFrame(opts, nullptr, nullptr, &receipt), "AEGP_RenderAndCheckoutLayerFrame");
+    AEGP_RenderSuiteCheckForCancel poll = cancel_ ? renderCancelPoll : nullptr;
+    AEGP_CancelRefcon pollRef = cancel_ ? reinterpret_cast<AEGP_CancelRefcon>(const_cast<std::atomic<bool>*>(cancel_)) : nullptr;
+    const A_Err renderErr = s_.render->AEGP_RenderAndCheckoutLayerFrame(opts, poll, pollRef, &receipt);
+    if (renderErr != A_Err_NONE) {
+      if (cancel_ && cancel_->load()) throw fr::Error(fr::ErrorKind::Cancelled, "cancelled");
+      ck(renderErr, "AEGP_RenderAndCheckoutLayerFrame");
+    }
     Defer dReceipt([&] {
       if (receipt) s_.render->AEGP_CheckinFrame(receipt);
     });
@@ -636,7 +676,7 @@ class UpstreamSource final : public fr::Source {
 
   fr::Digest digest(std::size_t ordinal, const fr::Frame& frame) override {
     // The store's shipped digest over exactly the frame just read; no second evaluation.
-    const st::InputKey key{st::Role::Source, static_cast<std::int64_t>(ordinal), std::string()};
+    const st::InputKey key = sourceKey(static_cast<std::int64_t>(ordinal));
     return st::digestInput(key, [&](const st::InputKey&, st::FrameConsumer& c) {
       feedFrame(frame, static_cast<std::int64_t>(ordinal), tm_.count, tm_, c);
     });
@@ -701,6 +741,7 @@ class UpstreamSource final : public fr::Source {
   Suites& s_;
   AEGP_EffectRefH effect_;
   const Timing& tm_;
+  const std::atomic<bool>* cancel_;
 };
 
 // ======================================================================================================================
@@ -764,17 +805,19 @@ class ProgressJob final : public fr::Job {
   ProgressJob(const ProgressJob&) = delete;
   ProgressJob& operator=(const ProgressJob&) = delete;
 
-  bool cancelled() override { return cancelled_; }
+  bool cancelled() override { return cancelled_.load(); }
+  // The flag the render poll reads. Set only from progress(), which runs on the UI thread.
+  const std::atomic<bool>& cancelFlag() const { return cancelled_; }
   void progress(const char* /*stage*/, std::size_t done, std::size_t total) override {
     if (!dlg_) return;
     const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, static_cast<A_long>(done), static_cast<A_long>(total));
-    if (e == PF_Interrupt_CANCEL) cancelled_ = true;
+    if (e == PF_Interrupt_CANCEL) cancelled_.store(true);
   }
 
  private:
   Suites& s_;
   PF_AppProgressDialogP dlg_ = nullptr;
-  bool cancelled_ = false;
+  std::atomic<bool> cancelled_{false};
 };
 
 // ======================================================================================================================
@@ -823,8 +866,8 @@ void analyseTransaction(PF_InData* in) {
   const Timing tm = readTiming(s, inst.layer);
   const std::vector<A_Time> before = readMarkerStarts(s, inst.layer);
 
-  UpstreamSource source(s, inst.effect, tm);
   ProgressJob job(s);
+  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag());
   fr::AnalyseOptions opts;
   opts.analysisWidth = 480;
   fr::Analysis result;
@@ -976,8 +1019,8 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   go.analysisWidth = 480;
   go.rife.workerScript = rifeWorkerPath();
 
-  UpstreamSource source(s, inst.effect, tm);
   ProgressJob job(s);
+  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag());
   st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
   ResultSink sink(pub);
   const fr::Summary sum = fr::generate(source, requests, go, sink, job);
@@ -986,16 +1029,15 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   // Snapshot: every requested frame is an output (Resolved with its saved picture, or Unresolved as passthrough).
   const std::vector<std::uint8_t> recipe = metaRecipe(tm);
   st::Snapshot snap;
-  snap.settings = {{"engine", fr::engineLabel(go.engine)}, {"analysis width", "480"}};
-  for (const A_Time& at : starts) snap.edits.markerStarts.push_back(ma::Rational{at.value, static_cast<std::int64_t>(at.scale)});
+  snap.settings = frSettings(go.engine);
+  snap.edits.markerStarts = markerRationals(starts);
   snap.maskConnected = false;
   for (const ResultSink::Staged& sg : sink.staged()) {
     st::OutputRecord r;
     r.frame = sg.ordinal;
-    r.view = std::string();
+    r.view = kAeView;
     r.state = st::OutputState::Resolved;
-    r.required = {st::InputKey{st::Role::Source, sg.ordinal, std::string()}, st::InputKey{st::Role::Source, sg.donorA, std::string()},
-                  st::InputKey{st::Role::Source, sg.donorB, std::string()}};
+    r.required = {sourceKey(sg.ordinal), sourceKey(sg.donorA), sourceKey(sg.donorB)};
     r.files = {sg.name};
     r.recipe = recipe;
     snap.outputs.push_back(r);
@@ -1004,7 +1046,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
     for (std::size_t o = nr.first; o <= nr.last; ++o) {
       st::OutputRecord r;
       r.frame = static_cast<std::int64_t>(o);
-      r.view = std::string();
+      r.view = kAeView;
       r.state = st::OutputState::Unresolved;
       snap.outputs.push_back(r);
     }
@@ -1025,12 +1067,10 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
 
   st::PublishCallbacks cb;
   cb.reader = reader;
-  cb.settings = [&]() -> st::Settings {
-    return {{"engine", fr::engineLabel(engineFromPopup(params[ae::kParamEngine]->u.pd.value))}, {"analysis width", "480"}};
-  };
+  cb.settings = [&]() -> st::Settings { return frSettings(engineFromPopup(params[ae::kParamEngine]->u.pd.value)); };
   cb.edits = [&]() -> st::Edits {
     st::Edits e;
-    for (const A_Time& at : readMarkerStarts(s, inst.layer)) e.markerStarts.push_back(ma::Rational{at.value, static_cast<std::int64_t>(at.scale)});
+    e.markerStarts = markerRationals(readMarkerStarts(s, inst.layer));
     return e;
   };
   cb.maskConnected = [] { return false; };
@@ -1077,9 +1117,22 @@ std::string readStateText(PF_InData* in) {
 PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) {
   auto plan = std::make_unique<RenderPlan>();
   const std::string text = readStateText(in);
-  // Native frame ordinal of the current time (UNVERIFIED: assumes the layer starts at comp time zero; see the report).
-  plan->frame = in->time_step > 0 ? static_cast<std::int64_t>(in->current_time / in->time_step) : 0;
   if (!text.empty()) plan->manifest = st::parseManifest(text);  // throws on newer or damaged text; reported by the guard
+  // The frame ordinal comes from the stored timing of the active snapshot: the same in-point and frame duration Generate read
+  // for the Source. No zero origin is assumed. A snapshot with no Resolved record renders passthrough and needs no timing.
+  const st::OutputRecord* anyResolved = nullptr;
+  for (const st::OutputRecord& o : plan->manifest.snapshot.outputs)
+    if (o.state == st::OutputState::Resolved) {
+      anyResolved = &o;
+      break;
+    }
+  if (anyResolved) {
+    plan->tm = parseMetaRecipe(anyResolved->recipe);
+    A_Time now;
+    now.value = in->current_time;
+    now.scale = in->time_scale;
+    plan->frame = ordinalOf(plan->tm, now);
+  }
 
   PF_RenderRequest req = x->input->output_request;
   PF_CheckoutResult own;
@@ -1087,9 +1140,9 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) 
   PF_Err e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, kIdOwn, &req, in->current_time, in->time_step, in->time_scale, &own);
   if (e != PF_Err_NONE) return e;
 
-  const st::OutputRecord* rec = text.empty() ? nullptr : plan->manifest.find(plan->frame, std::string());
+  const st::OutputRecord* rec = anyResolved ? plan->manifest.find(plan->frame, std::string(kAeView)) : nullptr;
   if (rec && rec->state == st::OutputState::Resolved) {
-    if (rec->required.size() != 3 || rec->required[0].frame != plan->frame)
+    if (rec->required.size() != 3 || rec->required[0].frame != plan->frame || rec->required[0].view != kAeView)
       throw std::runtime_error(st::renderFailureText(st::Kind::FrameRepair, plan->frame, st::Reason::DamagedRecord));
     plan->requested = true;
     plan->tm = parseMetaRecipe(rec->recipe);
@@ -1102,7 +1155,9 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) 
       dreq.rect = own.max_result_rect;  // full donor: the core verifies full frames
       PF_CheckoutResult dr;
       std::memset(&dr, 0, sizeof dr);
-      const A_long what = static_cast<A_long>(frames[d] * in->time_step);
+      // Donor time from the stored timing, expressed in the effect's time scale (exact; floored only if not representable).
+      const Q donorAt = qFromTime(timeOf(plan->tm, frames[d]));
+      const A_long what = static_cast<A_long>(qFloor(qMul(donorAt, Q{static_cast<std::int64_t>(in->time_scale), 1})));
       e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, ids[d], &dreq, what, in->time_step, in->time_scale, &dr);
       if (e != PF_Err_NONE) return e;
     }
@@ -1245,7 +1300,7 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
     feedFrame(f, k.frame, plan->tm.count, plan->tm, c);
   };
 
-  const st::RenderResult rr = st::verifyForRender(plan->manifest, plan->frame, std::string(), false, reader);
+  const st::RenderResult rr = st::verifyForRender(plan->manifest, plan->frame, std::string(kAeView), false, reader);
   if (rr.passthrough || !rr.record || rr.files.empty()) {
     // Not repairable: the Source is unchanged. Verification already passed for the frames it needed.
     copyPassthrough();
@@ -1312,13 +1367,37 @@ void captureInstanceIdentity(PF_InData* in) {
   s.handle->host_unlock_handle(in->sequence_data);
 }
 
-// Text of the two read-only rows, from the active snapshot in the state parameter. Reads nothing else.
+// The current Engine value as store settings, read in the Status DRAW only (checked out and back in before returning).
+st::Settings currentSettingsForStatus(PF_InData* in) {
+  PF_ParamDef def;
+  std::memset(&def, 0, sizeof def);
+  const PF_Err e = PF_CHECKOUT_PARAM(in, ae::kParamEngine, in->current_time, in->time_step, in->time_scale, &def);
+  if (e != PF_Err_NONE) refuse("the Engine setting could not be read for the Status line (host error " + std::to_string(static_cast<int>(e)) + ")");
+  const fr::Engine engine = engineFromPopup(def.u.pd.value);
+  PF_CHECKIN_PARAM(in, &def);
+  return frSettings(engine);
+}
+
+// Pending-edit comparison (store::pendingChanges): the exact ordered Source marker starts against the published identity.
+// Read-only, from this DRAW's own effect reference. Nothing is retained, inserted, deleted or written.
+st::Pending currentPending(PF_InData* in, const st::Manifest& m) {
+  Suites s(in->pica_basicP);
+  if (!s.pfi) refuse("the PF Interface Suite is unavailable");
+  AEGP_LayerH layer = nullptr;
+  ck(s.pfi->AEGP_GetEffectLayer(in->effect_ref, &layer), "AEGP_GetEffectLayer");
+  st::Edits edits;
+  edits.markerStarts = markerRationals(readMarkerStarts(s, layer));
+  return st::pendingChanges(m, currentSettingsForStatus(in), edits);
+}
+
+// Text of the two read-only rows, from the active snapshot in the state parameter. Reads nothing else except, for the
+// Status row, the pending-edit comparison above.
 struct SurfaceText {
   std::string status;
   std::string results;
 };
 
-SurfaceText surfaceText(PF_InData* in) {
+SurfaceText surfaceText(PF_InData* in, bool withPending) {
   SurfaceText r;
   r.results = st::defaultResultsRoot();
   std::string text;
@@ -1348,6 +1427,11 @@ SurfaceText surfaceText(PF_InData* in) {
       for (std::size_t i = 0; i < refused.size(); ++i) r.status += (i ? ", " : "") + std::to_string(refused[i]);
     }
     if (!m.root.empty()) r.results = m.root + "/" + m.instanceUid;
+    if (withPending) {
+      const st::Pending p = currentPending(in, m);
+      if (p.edits) r.status += ". Markers changed since Generate";
+      if (p.settings) r.status += ". Settings changed since Generate";
+    }
   } catch (const st::StoreError& e) {
     r.status = e.what();
   }
@@ -1409,7 +1493,7 @@ PF_Err eventHandler(PF_InData* in, PF_OutData* out, PF_EventExtra* ev) {
     SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
     if (index == ae::kParamStatus && hs && in->sequence_data && !transientCaptured(hs.get(), in->sequence_data))
       captureInstanceIdentity(in);
-    const SurfaceText txt = surfaceText(in);
+    const SurfaceText txt = surfaceText(in, index == ae::kParamStatus);
     drawSurfaceText(in, ev, index == ae::kParamStatus ? txt.status : txt.results);
     ev->evt_out_flags |= PF_EO_HANDLED_EVENT;
   } catch (const std::exception& e) {
@@ -1564,7 +1648,8 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
     setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
     return PF_Err_NONE;
   } catch (const fr::Error& e) {
-    setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
+    const bool cancelled = e.kind() == fr::ErrorKind::Cancelled;
+    setMessage(out, std::string("Shiftloom Frame Repair: ") + (cancelled ? "cancelled; the previous result stays active." : e.what()));
     return PF_Err_NONE;
   } catch (const st::StoreError& e) {
     setMessage(out, std::string("Shiftloom Frame Repair: ") + e.what());
