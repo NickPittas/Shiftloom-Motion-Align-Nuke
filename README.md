@@ -2,6 +2,8 @@
 
 ## Prerelease: Nuke 17.1 OFX builds (dev 4429407)
 
+> **Warning — Linux dev 4429407: do not install this Linux build.** In a live Linux Nuke 17.1 session, neither OFX node appeared in Tab search after a checksum-verified installation of `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip`. The Linux ZIP omits `libopencv_video.so.412`, `libopencv_imgproc.so.412` and `libopencv_core.so.412`; the bundles' RUNPATH is `/opt/ma-opencv/lib64`; and the build machine's cache only holds `.501` libraries. The exact loader failure is not confirmed; no fix and no working Linux install are claimed. Do not work around it by aliasing the `.501` libraries, populating `/opt/ma-opencv/lib64`, or making any other system changes. The Windows package is separate: this evidence does not change it, and it remains unverified in a Nuke window. The Linux install commands in [docs/INSTALL.md](docs/INSTALL.md) are reference only, for a corrected package.
+
 A prerelease development build ships the two Nuke plug-ins as OpenFX bundles — **Shiftloom Frame Repair** and **Shiftloom Motion Align** — for Nuke 17.1 on Linux x86-64 and Windows x64. These builds were compiled and packaged from source; no live verification in a Nuke window is claimed yet.
 
 - Release: [nuke-ofx-17.1-dev-4429407](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/tag/nuke-ofx-17.1-dev-4429407)
