@@ -177,10 +177,15 @@ const char* outputStructureError(Kind kind, bool maskConnected, const OutputReco
     // An unrepairable frame stays a legitimate passthrough: no donors or payload are required.
     if (o.state != OutputState::Resolved) return nullptr;
     if (!has(Role::Source, o.frame)) return "a repaired frame must require its own Source frame";
-    std::set<std::int64_t> donors;
+    // Donor views already match o.view (checked above), so this is a same-view bracket:
+    // a resolved repair needs a Source strictly below AND strictly above the output frame.
+    bool below = false, above = false;
     for (const InputKey& key : o.required)
-      if (key.role == Role::Source && key.frame != o.frame) donors.insert(key.frame);
-    if (donors.size() < 2) return "a repaired frame must require two distinct bracketing Source donors";
+      if (key.role == Role::Source && key.frame != o.frame) {
+        if (key.frame < o.frame) below = true;
+        else above = true;
+      }
+    if (!below || !above) return "a repaired frame must require Source donors strictly below and strictly above";
     if (o.files.empty()) return "a repaired frame must carry its saved payload";
   } else {
     if (!has(Role::Target, o.frame)) return "a Motion Align frame must require its own Target frame";
