@@ -42,7 +42,7 @@ home = Path.home()/".nuke"
 menu = home/"menu.py"
 dest = home/"Shiftloom"
 line = b"import Shiftloom; Shiftloom.register()  # Shiftloom artist panel"
-if menu.is_symlink() or dest.is_symlink():
+if home.is_symlink() or menu.is_symlink() or dest.is_symlink():
     sys.exit("Panel install stopped at a symbolic link. Your scripts were left alone.")
 src = menu.read_bytes() if menu.exists() else b""
 owned = dest/".shiftloom-panel"
@@ -61,7 +61,10 @@ if sys.argv[1] in ("check","yes"):
     dest.mkdir(parents=True,exist_ok=True)
     owned.touch()
     for name in files:
-        shutil.copyfile(Path("Shiftloom")/name,dest/name)
+        source = Path("Shiftloom")/name
+        shutil.copyfile(source,dest/name)
+        if source.read_bytes() != (dest/name).read_bytes():
+            sys.exit(f"Panel verification failed: {name}")
     if line not in src.splitlines():
         with menu.open("ab") as f:
             f.write((b"\n" if src and not src.endswith(b"\n") else b"")+line+b"\n")
@@ -71,8 +74,16 @@ else:
         menu.write_bytes(b"".join(v for v in src.splitlines(True) if v.rstrip(b"\r\n") != line))
     if owned.is_file():
         for name in files: (dest/name).unlink(missing_ok=True)
-        owned.unlink()
-        if not any(dest.iterdir()): dest.rmdir()
+        cache = dest/"__pycache__"
+        if not cache.is_symlink() and cache.is_dir():
+            for name in files:
+                for pyc in cache.glob(Path(name).stem + ".cpython-*.pyc"):
+                    if pyc.is_file() and not pyc.is_symlink(): pyc.unlink()
+            if not any(cache.iterdir()): cache.rmdir()
+        # Keep the ownership marker if unrelated files remain.
+        if set(dest.iterdir()) == {owned}:
+            owned.unlink()
+            dest.rmdir()
     print("Removed the Shiftloom panel. OFX nodes and saved results are unchanged.")
 PY
 }

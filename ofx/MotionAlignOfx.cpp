@@ -1729,6 +1729,10 @@ OfxStatus describeInContext(const ofx::OfxCommon& c, void* effect, const char* c
     OfxPropertySetHandle p = nullptr;
     if (ofx::defineParam(c, params, type, name, &p) != kOfxStatOK || p == nullptr) fail(std::string("param define: ") + name);
     ofx::setPropString(c, p, kOfxPropLabel, label);
+    // Draft controls only affect a future Analyse. Only a published manifest
+    // changes the render. Input range expressions are defined separately.
+    if (std::strcmp(name, "manifest") != 0 && std::strcmp(type, kOfxParamTypePage) != 0)
+      ofx::setPropInt(c, p, kOfxParamPropEvaluateOnChange, 0);
     return p;
   };
   auto boolDefault = [&](OfxPropertySetHandle p) { ofx::setPropInt(c, p, kOfxParamPropDefault, 0); };
@@ -1820,6 +1824,8 @@ OfxStatus instanceChanged(const ofx::OfxCommon& c, void* instance, OfxPropertySe
       });
     });
     if (info.name == "analyse") {
+      JobGuard guard;
+      if (!guard.acquired) return kOfxStatFailed;
       runAnalyse(c, instance);
       return kOfxStatOK;
     }

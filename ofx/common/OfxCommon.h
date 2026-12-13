@@ -268,7 +268,8 @@ bool hostAborted(const OfxCommon& common, void* instance);
 // Diagnostics
 // ---------------------------------------------------------------------------
 
-// Error diagnostics: transient Message V2 where available, else V1
+// Log only. The action returns its failure separately. Never request a modal
+// error dialog from a render callback. Use V2 where available, else V1
 // message. Stable plugin message id; diagnostic text is passed as data via
 // "%s", never as format. Non-OK when no usable message capability exists.
 OfxStatus reportError(const OfxCommon& common, void* handle,

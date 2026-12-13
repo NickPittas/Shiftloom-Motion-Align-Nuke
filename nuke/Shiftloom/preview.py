@@ -13,7 +13,18 @@ _modules = {}
 def module(kind):
     if kind not in _modules:
         name = "Shiftloom" + kind + ".ofx"
-        path = f"/usr/OFX/Nuke/{name}.bundle/Contents/Linux-x86-64/{name}"
+        suffix = f"/{name}.bundle/Contents/Linux-x86-64/{name}"
+        with open(
+            "/proc/self/maps", encoding="utf-8", errors="surrogateescape"
+        ) as maps:
+            paths = {
+                line.split(None, 5)[5].rstrip("\n")
+                for line in maps
+                if line.endswith(suffix + "\n")
+            }
+        if len(paths) != 1:
+            raise RuntimeError(f"Expected one loaded {name} bundle, found {len(paths)}")
+        path = paths.pop()
         lib = C.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_LOCAL)
         lib.ShiftloomPreviewBegin.argtypes = [C.c_uint64, C.c_int, C.c_int]
         lib.ShiftloomPreviewEnd.argtypes = [

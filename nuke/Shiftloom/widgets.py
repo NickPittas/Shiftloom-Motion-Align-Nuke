@@ -145,9 +145,9 @@ class Strip(W.QWidget):
                     C.QRectF(x(start) - step / 2, h + 4, (end - start + 1) * step, 5),
                     G.QColor(BLUE if None not in self.bounds else "#526e91"),
                 )
-                for edge in (a, b):
-                    if edge is not None:
-                        p.fillRect(int(x(edge)), h + 2, 2, 10, G.QColor("white"))
+            for edge in (a, b):
+                if edge is not None and self.lo <= edge <= self.hi:
+                    p.fillRect(int(x(edge)), h + 2, 2, 10, G.QColor("white"))
         p.setPen(G.QColor("#afbac3"))
         for i in range(6):
             frame = round(self.lo + i * (self.hi - self.lo) / 5)

@@ -660,10 +660,10 @@ OfxStatus reportError(const OfxCommon& common, void* handle,
   const Suites& s = common.suites();
   // Diagnostic text is data via "%s", never part of the format string.
   if (s.messageV2 && s.messageV2->message) {
-    return s.messageV2->message(handle, kOfxMessageError, messageId, "%s", text);
+    return s.messageV2->message(handle, kOfxMessageLog, messageId, "%s", text);
   }
   if (s.messageV1 != nullptr) {
-    return s.messageV1->message(handle, kOfxMessageError, messageId, "%s", text);
+    return s.messageV1->message(handle, kOfxMessageLog, messageId, "%s", text);
   }
   return kOfxStatErrMissingHostFeature;
 }

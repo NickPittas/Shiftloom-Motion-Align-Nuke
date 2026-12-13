@@ -750,15 +750,18 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
   definePreview(g_common, params);
   ofx::defineBounds(g_common, params, false);
   check(ofx::defineParam(g_common, params, kOfxParamTypePushButton, kParamAnalyse, &props), "Analyse");
+  ofx::setPropInt(g_common, props, kOfxParamPropEvaluateOnChange, 0);
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Analyse"), "Analyse label");
 
   check(ofx::defineParam(g_common, params, kOfxParamTypeString, kParamFrames, &props), "Frames");
+  ofx::setPropInt(g_common, props, kOfxParamPropEvaluateOnChange, 0);
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Frames"), "Frames label");
   check(ofx::setParamMultilineOnSet(g_common, props, true), "Frames multi-line");
   check(ofx::setPropString(g_common, props, kOfxParamPropDefault, ""), "Frames default");
   check(ofx::setParamCanUndoOnSet(g_common, props, true), "Frames undo");
 
   check(ofx::defineParam(g_common, params, kOfxParamTypeChoice, kParamEngine, &props), "Engine");
+  ofx::setPropInt(g_common, props, kOfxParamPropEvaluateOnChange, 0);
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Engine"), "Engine label");
   check(setStringAt(props, kOfxParamPropChoiceOption, 0, "FFmpeg"), "Engine option");
   check(setStringAt(props, kOfxParamPropChoiceOption, 1, "RIFE CPU"), "Engine option");
@@ -767,6 +770,7 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
   check(ofx::setParamCanUndoOnSet(g_common, props, true), "Engine undo");
 
   check(ofx::defineParam(g_common, params, kOfxParamTypePushButton, kParamGenerate, &props), "Generate");
+  ofx::setPropInt(g_common, props, kOfxParamPropEvaluateOnChange, 0);
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Generate"), "Generate label");
 
   check(ofx::defineParam(g_common, params, kOfxParamTypeString, kParamStatus, &props), "Status");
@@ -785,6 +789,7 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
         "Results default");
 
   check(ofx::defineParam(g_common, params, kOfxParamTypeBoolean, "protectCuts", &props), "Protect cuts");
+  ofx::setPropInt(g_common, props, kOfxParamPropEvaluateOnChange, 0);
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Protect cuts"), "Protect cuts label");
   check(ofx::setPropInt(g_common, props, kOfxParamPropDefault, 1), "Protect cuts default");
   check(ofx::setPropInt(g_common, props, kOfxParamPropAnimates, 0), "Protect cuts animation");
@@ -836,6 +841,8 @@ OfxStatus instanceChanged(const OfxCommon& common, void* instance, OfxPropertySe
     });
   });
   if (name == kParamAnalyse || name == kParamGenerate) {
+    JobGuard guard;
+    if (!guard.acquired) return kOfxStatFailed;
     const Params p = fetchParams(instance);
     try {
       setStatus(p, name == kParamAnalyse ? "Analysing repeated frames…" : "Generating repairs…");

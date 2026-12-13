@@ -19,6 +19,8 @@ Two OpenFX nodes for Nuke 17.1 that work on the timing of a shot.
 
 Select a node and choose **Shiftloom → Open selected node panel**. The panel installs for your account only. Use the same command for updates. It replaces both bundles without keeping backups. Use `--ofx-only` for the bare plug-ins or `--remove-panel` to remove the panel.
 
+The panel uses an sRGB preview for timing comparisons. Use the Nuke Viewer for your project display transform. The panel installer adds the Motion Align Group with selectable output range. Bare OFX nodes lack that Group.
+
 ## Motion Align
 
 1. Add `ShiftloomMotionAlign` and double-click it to open Properties.

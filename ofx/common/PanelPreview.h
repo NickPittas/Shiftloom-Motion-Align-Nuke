@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +37,13 @@ struct Preview {
     }
   }
 };
+// A host progress callback can re-enter the dock during a job. Refuse
+// nested actions without waiting for the UI thread, even from another dock.
+std::atomic_flag actionBusy = ATOMIC_FLAG_INIT;
+struct JobGuard {
+  const bool acquired = !actionBusy.test_and_set();
+  ~JobGuard() { if (acquired) actionBusy.clear(); }
+};
 thread_local Preview preview;
 template<class Fn> OfxStatus previewAction(Fn evaluate) {
   if (!preview.token || preview.active || preview.width || preview.error[0]) return kOfxStatReplyDefault;
@@ -70,7 +78,7 @@ void definePreview(const shiftloom::ofx::OfxCommon& c, OfxParamSetHandle params)
 #endif
 
 PANEL_API int ShiftloomPreviewBegin(std::uint64_t token, int role, int frame) noexcept {
-  if (!token || preview.token || role < 0 || role > 2) return 0;
+  if (!token || preview.token || role < 0 || role > 2 || actionBusy.test_and_set()) return 0;
   preview.token = token;
   preview.role = role;
   preview.frame = frame;
@@ -82,6 +90,7 @@ PANEL_API int ShiftloomPreviewEnd(std::uint64_t token, unsigned char* dst, int c
   if (!token || token != preview.token || preview.active) return 0;
   Preview result = std::move(preview);
   preview = {};
+  actionBusy.clear();
   if (!result.width || result.error[0] || !dst || !width || !height || capacity < int(result.rgb.size())) {
     if (error && size > 0) std::snprintf(error, size, "%s", result.error[0] ? result.error : "Preview callback unavailable");
     return 0;

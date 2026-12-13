@@ -67,8 +67,9 @@ class Panel(W.QScrollArea):
         self.cache.clear()
         self.owner = node
         self.node = node = solver(node) if node else None
-        self.signature = self.text = None
+        self.invalid = self.signature = self.text = None
         self.history = []
+        self.match_dirty = True
         self.controls = {}
         self.body = W.QWidget()
         self.body.setObjectName("loom")
@@ -384,11 +385,26 @@ class Panel(W.QScrollArea):
             ranges,
             [link.fullName() if link else None for link in links],
         )
+        if signature == self.invalid:
+            return
+        if self.invalid is not None:
+            self.invalid = self.signature = None
+            self.body.setEnabled(True)
         if signature == self.signature:
             if self.strip.frame != nuke.frame():
                 self.update_frame()
             return
         self.cache.clear()
+        self.match_dirty = True
+        try:
+            self.populate(n, keys, values, ranges, signature)
+        except (ValueError, KeyError, IndexError, OverflowError) as error:
+            self.pending.stop()
+            self.invalid = signature
+            self.body.setEnabled(False)
+            self.status.setText(f"Check node Properties · {error}")
+
+    def populate(self, n, keys, values, ranges, signature):
         if self.text != values["manifest"]:
             self.snap = Snapshot(values["manifest"], self.ma)
             self.text = values["manifest"]
@@ -469,6 +485,7 @@ class Panel(W.QScrollArea):
             self.edit({"resultsFolder": dest})
 
     def purge(self):
+        self.match_dirty = True
         self.cache.clear()
         self.update_frame()
 
@@ -584,10 +601,21 @@ class Panel(W.QScrollArea):
         self.schedule()
 
     def schedule(self):
-        self.pending.start(95)
+        # Never pull a full upstream frame for every timer tick during playback.
+        self.pending.start(
+            120 if self.ma and self.match_dirty and self.match.isVisible() else 300
+        )
 
     def preview(self):
-        if self.busy or not self.isVisible() or not self.node:
+        if (
+            self.busy
+            or not self.isVisible()
+            or not self.node
+            or self.invalid is not None
+        ):
+            return
+        if self.strip.frame != nuke.frame():
+            self.update_frame()
             return
         self.busy = True
         node = self.node
@@ -599,18 +627,22 @@ class Panel(W.QScrollArea):
             hashes = (
                 tuple(map(str, link.opHashes())) if hasattr(link, "opHashes") else ()
             )
+            # Nuke hashes the current context, not independent scrub positions.
+            playhead = nuke.frame()
+            cacheable = hashes and frame == playhead
             key = (role, frame, hashes, self.text if role == 2 else "")
-            if not hashes or key not in self.cache:
+            if not cacheable or key not in self.cache:
                 pix = capture(node, self.kind, role, frame)
                 current = node if role == 2 else self.owner.input(role)
                 if (
                     self.node != node
                     or node["manifest"].value() != self.text
                     or current != link
+                    or nuke.frame() != playhead
                     or (hashes and tuple(map(str, link.opHashes())) != hashes)
                 ):
                     raise ValueError("Preview changed")
-                if not hashes:
+                if not cacheable:
                     return pix
                 self.cache[key] = pix
                 if len(self.cache) > 16:
@@ -634,7 +666,8 @@ class Panel(W.QScrollArea):
 
         try:
             f = nuke.frame()
-            if self.ma:
+            if self.ma and self.match_dirty and self.match.isVisible():
+                self.match_dirty = False
                 t, s = (rail[0].value() for rail in self.rails)
                 display(
                     self.match,
@@ -741,6 +774,7 @@ class Panel(W.QScrollArea):
         self.count.setText(f"{len(self.manual)} matches")
         self.back.setEnabled(bool(self.manual))
         self.forward.setEnabled(bool(self.manual))
+        self.match_dirty = True
         self.schedule()
 
     def load_match(self, t, s):
@@ -799,9 +833,10 @@ class Panel(W.QScrollArea):
         for (lo, hi), (field, lock, slider, *_) in zip(
             reversed(self.ranges), self.rails
         ):
-            field.setRange(lo, hi)
-            slider.setRange(lo, hi)
-            slider.setValue(field.value())
+            with C.QSignalBlocker(field), C.QSignalBlocker(slider):
+                field.setRange(lo, hi)
+                slider.setRange(lo, hi)
+                slider.setValue(field.value())
         data = self.snap.rows
         self.repeats = {
             f
@@ -970,6 +1005,7 @@ class Panel(W.QScrollArea):
         if outside:
             self.summary += f" · {len(outside)} outside scan"
         self.expand()
+        self.tabs.setTabText(0, f"Repairs ({len((wanted | active) - outside)})")
         self.tabs.setTabText(1, f"Outside scan ({len(outside)})")
         for i, values in enumerate(((wanted | active) - outside, outside)):
             lines = []
