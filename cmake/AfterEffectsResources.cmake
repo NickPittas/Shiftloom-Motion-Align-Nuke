@@ -36,7 +36,10 @@ endfunction()
 
 # shiftloom_ae_stage_tools(<target> <aex_dir> <script>...)
 # <script> is a path relative to <aex_dir> (e.g. rife_worker.py or tools/rife_worker.py); each script is copied
-# verbatim from ${SHIFTLOOM_AE_TOOLS_DIR}/<script> to <aex_dir>/<script>.
+# verbatim from ${SHIFTLOOM_AE_TOOLS_DIR}/<file name of script> to <aex_dir>/<script>. SHIFTLOOM_AE_TOOLS_DIR is a
+# flat directory: every script resides directly inside it under its file name, even when the staged relative path
+# carries a tools/ prefix (Motion Align 2 supplies tools/rife_worker.py while the directory already IS the tools
+# directory), so the source is resolved by file name only and the output keeps the full relative path.
 function(shiftloom_ae_stage_tools target aex_dir)
   set(_scripts ${ARGN})
   if(NOT SHIFTLOOM_AE_TOOLS_DIR)
@@ -51,7 +54,8 @@ function(shiftloom_ae_stage_tools target aex_dir)
   endif()
   set(_outputs)
   foreach(_script IN LISTS _scripts)
-    set(_src "${SHIFTLOOM_AE_TOOLS_DIR}/${_script}")
+    get_filename_component(_src_name "${_script}" NAME)
+    set(_src "${SHIFTLOOM_AE_TOOLS_DIR}/${_src_name}")
     set(_dst "${aex_dir}/${_script}")
     if(NOT EXISTS "${_src}")
       message(FATAL_ERROR
