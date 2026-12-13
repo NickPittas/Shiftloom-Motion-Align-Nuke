@@ -4,7 +4,8 @@
 //   Connected: GLOBAL/PARAMS setup (Engine popup, Analyse, Generate, hidden state, and the read-only Status and Results
 //   folder custom UI rows registered through PF_REGISTER_UI), the supervised Analyse and Generate transactions (UI thread,
 //   progress with cancel, undo group, exact marker-start revalidation, rollback of own insertions), the Generate publication
-//   through store::PublishJob (fresh input re-read, durable publish, undoable CHANGED_VALUE manifest switch), the transient
+//   through store::PublishJob (read-time recording of every evaluated input, fresh publication re-read, durable publish,
+//   undoable CHANGED_VALUE manifest switch), the transient
 //   sequence-data lifecycle (invalid on setup, resetup, duplication and flatten), SmartFX pre-render/render through
 //   store::verifyForRender with restoreAlpha, the PF_Cmd_EVENT / PF_Event_DRAW handler for the Status and Results rows
 //   (DRAWBOT text via PF_EffectCustomUISuite2::PF_GetDrawingReference), the identity capture during the Status draw
@@ -53,6 +54,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -852,7 +854,9 @@ class ProgressJob final : public fr::Job {
   const std::atomic<bool>& cancelFlag() const { return cancelled_; }
   void progress(const char* /*stage*/, std::size_t done, std::size_t total) override {
     // T20 finding 4: cancel and other progress errors are handled distinctly. This runs on the UI thread only.
-    const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, static_cast<A_long>(done), static_cast<A_long>(total));
+    lastDone_ = static_cast<A_long>(done);
+    lastTotal_ = static_cast<A_long>(total);
+    const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
     if (e == PF_Interrupt_CANCEL) {
       cancelled_.store(true);
       return;
@@ -862,10 +866,31 @@ class ProgressJob final : public fr::Job {
              "); the operation stops.");
   }
 
+  // T20 finding 1: a fresh dialog update for the publication checks (the store's input re-reads, the durable
+  // rename and the manifest switch), so a cancel during publication is observed instead of only the cached flag
+  // from the last engine progress update. The update keeps the latest progress fraction. Cancel and other
+  // dialog errors stay distinct. The SDK requires these calls from the AE main/UI thread only: off that thread
+  // (a solver lane) the cached flag is read and the host is never called.
+  bool pollCancel() {
+    if (std::this_thread::get_id() != uiThread_) return cancelled_.load();
+    const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
+    if (e == PF_Interrupt_CANCEL) {
+      cancelled_.store(true);
+      return true;
+    }
+    if (e != PF_Err_NONE)
+      refuse("the Frame Repair progress dialog reported an error during the result publication checks (host error " +
+             std::to_string(static_cast<int>(e)) + "); the operation stops.");
+    return cancelled_.load();
+  }
+
  private:
   Suites& s_;
   PF_AppProgressDialogP dlg_ = nullptr;
   std::atomic<bool> cancelled_{false};
+  std::thread::id uiThread_ = std::this_thread::get_id();  // the UI thread that created the dialog
+  A_long lastDone_ = 0;
+  A_long lastTotal_ = 0;  // latest progress fraction, kept for pollCancel
 };
 
 // ======================================================================================================================
@@ -1049,6 +1074,41 @@ void analyseTransaction(PF_InData* in) {
 // L. Generate (UI thread, supervised). Reads every Source-layer marker start once, repairs one frame per start through the
 //    core, publishes an immutable result through store::PublishJob and switches the manifest after durable publication.
 // ======================================================================================================================
+
+// T20 finding 1 (OFX RecordingSource precedent, 7ab2c07, adapted to the AE identity; no OFX dependency): records the
+// identity digest of every successfully read frame AT READ TIME, through an in-memory reader that feeds the exact frame
+// the core received through the same consumer.image/pixels mapping as the publication re-read. The publication therefore
+// certifies the pixels actually used (cut analysis, targets, donors and widened donor candidates) instead of discarding
+// them and certifying a later re-read that could return different pixels. A repeated conflicting digest fails as
+// fr::Error(Sink), which the core rethrows past the donor-read catches that swallow Input errors and non-fr::Error
+// exceptions (Generate.cpp widenDonors/readDonor), and it stays distinct from Cancelled.
+class RecordingSource final : public fr::Source {
+ public:
+  RecordingSource(fr::Source& inner, st::PublishJob& pub, const Timing& tm) : inner_(inner), pub_(pub), tm_(tm) {}
+  std::size_t count() override { return inner_.count(); }
+  fr::Frame read(std::size_t ordinal) override {
+    fr::Frame frame = inner_.read(ordinal);  // host read failures and cancellation propagate unchanged
+    // Only a full picture is an evaluated input; an incomplete frame is left for the core's read to refuse.
+    if (frame.image.empty() || frame.image.data.size() != static_cast<std::size_t>(frame.image.width) * frame.image.height)
+      return frame;
+    const st::InputKey key = sourceKey(static_cast<std::int64_t>(ordinal));
+    // The frame stays alive until the synchronous consumer feed inside recordInput completes.
+    const st::InputReader reader = [this, &frame](const st::InputKey& k, st::FrameConsumer& c) { feedFrame(frame, k.frame, tm_.count, tm_, c); };
+    try {
+      pub_.recordInput(key, reader);
+    } catch (const std::exception& e) {
+      throw fr::Error(fr::ErrorKind::Sink, std::string("Frame Repair could not record the evaluated input: ") + e.what());
+    }
+    return frame;
+  }
+  fr::Digest digest(std::size_t ordinal, const fr::Frame& frame) override { return inner_.digest(ordinal, frame); }
+
+ private:
+  fr::Source& inner_;
+  st::PublishJob& pub_;
+  const Timing& tm_;
+};
+
 class ResultSink final : public fr::Sink {
  public:
   struct Staged {
@@ -1148,7 +1208,10 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   UpstreamSource source(s, inst.effect, tm, &job.cancelFlag());
   st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
   ResultSink sink(pub);
-  const fr::Summary sum = fr::generate(source, requests, go, sink, job);
+  // T20 finding 1: every frame the core evaluates is recorded at read time, so the publication certifies the
+  // exact pixels that were used.
+  RecordingSource rec(source, pub, tm);
+  const fr::Summary sum = fr::generate(rec, requests, go, sink, job);
   if (!sum.publish) refuse(sum.status.empty() ? std::string("Frame Repair: nothing was generated; the previous result stays active.") : sum.status);
 
   // Snapshot: every requested frame is an output (Resolved with its saved picture, or Unresolved as passthrough).
@@ -1176,19 +1239,14 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
       snap.outputs.push_back(r);
     }
   }
-  // Fresh evaluation of every recorded input through the same source path.
+  // The separate fresh publication re-read (store S-3): at publish time every captured input is re-evaluated
+  // through the same source path and compared with the digest recorded at read time. Inputs are never recorded
+  // from this later re-read.
   const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
     if (k.role != st::Role::Source) refuse("Frame Repair: an unexpected input role was requested");
     const fr::Frame f = source.read(static_cast<std::size_t>(k.frame));
     feedFrame(f, k.frame, tm.count, tm, c);
   };
-  std::vector<std::int64_t> recorded;
-  for (const st::OutputRecord& o : snap.outputs)
-    for (const st::InputKey& k : o.required) {
-      if (std::find(recorded.begin(), recorded.end(), k.frame) != recorded.end()) continue;
-      recorded.push_back(k.frame);
-      pub.recordInput(k, reader);
-    }
 
   st::PublishCallbacks cb;
   cb.reader = reader;
@@ -1199,7 +1257,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
     return e;
   };
   cb.maskConnected = [] { return false; };
-  cb.cancelled = [&] { return job.cancelled(); };
+  cb.cancelled = [&] { return job.pollCancel(); };
   cb.switchManifest = [&](const std::string& text) -> bool {
     switchManifest(in, params, text);
     return true;
