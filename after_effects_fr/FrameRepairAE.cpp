@@ -1109,6 +1109,16 @@ bool equalsBasePlusAdded(const std::vector<A_Time>& cur, const std::vector<A_Tim
   return matchAll(base) && matchAll(added);
 }
 
+// True when `live` is exactly `snap` plus one new occurrence of `at` and nothing else, and `at` did not occur in
+// `snap`: the only difference this Analyse's pending insertion attempt could have produced (T20 review finding 2).
+bool exactlyOneNewStart(const std::vector<A_Time>& live, const std::vector<A_Time>& snap, const A_Time& at) {
+  if (live.size() != snap.size() + 1) return false;
+  for (const A_Time& n : snap)
+    if (sameTime(n, at)) return false;  // the requested start was not absent before
+  const std::vector<A_Time> extra{at};
+  return equalsBasePlusAdded(live, snap, extra);
+}
+
 bool sameTiming(const Timing& a, const Timing& b) {
   return a.count == b.count && a.k0 == b.k0 && qCmp(a.inPoint, b.inPoint) == 0 && qCmp(a.outPoint, b.outPoint) == 0 &&
          qCmp(a.frameDur, b.frameDur) == 0 && qCmp(a.par, b.par) == 0;
@@ -1167,9 +1177,10 @@ void analyseTransaction(PF_InData* in) {
     throw;
   }
 
-  // T20 finding 5: the analysis' final progress update can be the one that cancels, and the core does not recheck
-  // after it returns. A cancelled analysis never reaches any mutation.
-  if (job.cancelled()) refuse("Analyse cancelled; no markers were added.");
+  // T20 finding 5 / review finding 1: the analysis' final progress update can be the one that cancels, and the core
+  // does not recheck after it returns; the cached flag would miss it. A fresh UI-thread dialog update is polled here
+  // so a cancelled analysis never reaches any mutation.
+  if (job.pollCancel()) refuse("Analyse cancelled; no markers were added.");
 
   // Revalidate: nothing is inserted if the markers or the layer timing changed while the analysis ran.
   const std::vector<A_Time> now = readMarkerStarts(s, inst.layer);
@@ -1198,17 +1209,38 @@ void analyseTransaction(PF_InData* in) {
   ck(s.stream->AEGP_GetNewLayerStream(g_pluginId, inst.layer, AEGP_LayerStream_MARKER, &ms), "AEGP_GetNewLayerStream(MARKER)");
   Defer dMs([&] { s.stream->AEGP_DisposeStream(ms); });
 
-  // T20 finding 5: reserve the bookkeeping before any mutation and record only insertions the host confirms.
+  // T20 finding 5 / review findings 1-3: reserve every bookkeeping buffer before any mutation and record only
+  // insertions the host confirms or that reconciliation proves to be this Analyse's own.
   // AEGP_InsertKeyframe (SDK 27 AE_GeneralPlug.h, KeyframeSuite5) "leaves stream unchanged if a keyframe already exists
-  // at specified time" and still succeeds, so success alone is not evidence of an addition. Each insertion is confirmed
-  // by the exact before/after key count and the resulting key time; between insertions, cancellation and a revalidation
-  // that the live markers are still exactly the pre-Analyse starts plus the confirmed additions are checked.
+  // at specified time" and still succeeds, so success alone is not evidence of an addition, and the confirmation reads
+  // can fail AFTER an insertion really happened. Each attempt is therefore tracked while pending: its requested start
+  // and the verified pre-insertion multiset. Every insertion is confirmed by the exact before/after key count and the
+  // resulting key time; before EVERY insertion (including the first) a fresh UI-thread cancel is polled and the live
+  // markers and the layer timing are revalidated; on failure or cancellation the rollback removes only confirmed additions
+  // and proven-own pending insertions, and reports anything whose ownership cannot be proved.
+  struct PendingAttempt {
+    bool active = false;
+    bool proved = false;  // ownership already proved by the confirmation-failure reconciliation
+    A_Time at{};
+    std::vector<A_Time> snapshot;  // verified live starts immediately before the attempt
+  };
+  PendingAttempt pending;
   std::vector<A_Time> added;
-  added.reserve(add.size());
+  added.reserve(add.size());           // every request can produce at most one confirmed addition
+  std::vector<A_Time> left;            // confirmed additions the rollback could not remove; reserved before any mutation
+  std::vector<A_Time> unproven;        // pending requests whose ownership could not be proved (at most one)
+  left.reserve(add.size());
+  unproven.reserve(1);
+  pending.snapshot.reserve(before.size() + add.size());  // no fallible growth per attempt
+  bool rolledBack = false;             // the rollback runs at most once per transaction
+
   auto rollbackAdded = [&]() {
-    // Re-identify each confirmed addition by its exact start in the live stream and remove it. Only this Analyse's
-    // confirmed insertions are ever deleted; pre-existing markers are never touched. Runs at most once per transaction.
-    std::vector<A_Time> left;
+    // Re-identify each confirmed addition by its exact start in the live stream and remove it; resolve the pending
+    // attempt the same way. Only proven-own markers are ever deleted; pre-existing and uncertain markers are never
+    // touched. Individual failures are collected and cleanup continues. No bookkeeping vector grows here: both
+    // buffers were reserved before any mutation (T20 review finding 3).
+    if (rolledBack) return;  // once-only
+    rolledBack = true;
     for (const A_Time& at : added) {
       try {
         if (!deleteMarkerAt(s, ms, at)) left.push_back(at);
@@ -1217,55 +1249,117 @@ void analyseTransaction(PF_InData* in) {
       }
     }
     added.clear();
-    return left;
+    if (pending.active) {
+      bool proved = pending.proved;
+      if (!proved) {
+        // Ownership can only be proved from the pre-insertion snapshot: exactly one new occurrence of the requested
+        // start, absent before, and nothing else new. An exception anywhere here leaves the attempt unproved.
+        try {
+          proved = exactlyOneNewStart(readMarkerStarts(s, inst.layer), pending.snapshot, pending.at);
+        } catch (...) {
+          proved = false;
+        }
+      }
+      if (proved) {
+        try {
+          if (!deleteMarkerAt(s, ms, pending.at)) unproven.push_back(pending.at);
+        } catch (...) {
+          unproven.push_back(pending.at);
+        }
+      } else {
+        unproven.push_back(pending.at);  // never delete an uncertain marker; report the requested time
+      }
+      pending.active = false;
+      pending.proved = false;
+    }
   };
-  auto survivorsText = [](const std::vector<A_Time>& left) {
+  auto remainingText = [&]() {
     std::string list;
-    for (const A_Time& at : left) list += (list.empty() ? "" : ", ") + describeTime(at);
+    for (const A_Time& at : left) {
+      if (!list.empty()) list += ", ";
+      list += describeTime(at);
+    }
+    for (const A_Time& at : unproven) {
+      if (!list.empty()) list += ", ";
+      list += describeTime(at) + " (possibly added by this Analyse; ownership could not be proved)";
+    }
     return list;
   };
   try {
     for (std::size_t i = 0; i < add.size(); ++i) {
-      if (job.cancelled()) {
-        const std::vector<A_Time> left = rollbackAdded();
-        if (!left.empty())
-          refuse("Frame Repair: Analyse was cancelled and could not remove the markers it added. Remaining added markers at: " +
-                 survivorsText(left) + ".");
+      // T20 review finding 1: a fresh UI-thread dialog update, never the cached flag, immediately before the mutation
+      // and between insertions; a cancel stops the mutation where it stands and rolls back the confirmed additions.
+      if (job.pollCancel()) {
+        rollbackAdded();
+        if (!left.empty() || !unproven.empty())
+          refuse("Frame Repair: Analyse was cancelled and could not remove every marker it added. Remaining markers at: " +
+                 remainingText() + ".");
         refuse("Analyse cancelled; the markers it added were removed.");
       }
-      if (i > 0 && !equalsBasePlusAdded(readMarkerStarts(s, inst.layer), before, added)) {
-        const std::vector<A_Time> left = rollbackAdded();
-        if (!left.empty())
-          refuse("Frame Repair: markers changed during Analyse and the markers it added could not all be removed. Remaining added markers at: " +
-                 survivorsText(left) + ".");
+      // T20 review finding 1: revalidate before EVERY insertion, including the first: the live markers are still
+      // exactly the pre-Analyse starts plus this Analyse's confirmed additions, and the layer timing is unchanged.
+      // The verified read doubles as this attempt's pre-insertion snapshot.
+      const std::vector<A_Time> live = readMarkerStarts(s, inst.layer);
+      if (!equalsBasePlusAdded(live, before, added) || !sameTiming(readTiming(s, inst.layer), tm)) {
+        rollbackAdded();
+        if (!left.empty() || !unproven.empty())
+          refuse("Frame Repair: markers changed during Analyse and the markers it added could not all be removed. Remaining markers at: " +
+                 remainingText() + ".");
         refuse("Frame Repair: markers changed during Analyse; the markers it added were removed. Press Analyse again.");
       }
       // The marker starts at the native frame's capture time (the layer in-point clamps the first, partial frame).
       const A_Time at = toATime(captureTime(tm, add[i]));
       A_long numBefore = 0, numAfter = 0;
       ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &numBefore), "AEGP_GetStreamNumKFs");
+      // Arm the pending attempt BEFORE the mutation: the requested start and the verified pre-insertion snapshot are
+      // recorded so every exit path - including an exception inside the insert or its confirmation - accounts for it.
+      pending.active = true;
+      pending.proved = false;
+      pending.at = at;
+      pending.snapshot = live;
       AEGP_KeyframeIndex idx = 0;
       ck(s.keyframe->AEGP_InsertKeyframe(ms, AEGP_LTimeMode_LayerTime, &at, &idx), "AEGP_InsertKeyframe(marker)");
       ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &numAfter), "AEGP_GetStreamNumKFs");
       A_Time got{};
       ck(s.keyframe->AEGP_GetKeyframeTime(ms, idx, AEGP_LTimeMode_LayerTime, &got), "AEGP_GetKeyframeTime");
+      pending.active = false;  // the attempt completed; its outcome is confirmed or reconciled below
       if (numAfter != numBefore + 1 || !sameTime(got, at)) {
-        // Not confirmed as a new key: never delete or overwrite what cannot be identified. Remove the confirmed additions.
-        const std::vector<A_Time> left = rollbackAdded();
-        if (!left.empty())
-          refuse("Frame Repair: Analyse could not confirm its marker insertions and could not remove the markers it added. Remaining added markers at: " +
-                 survivorsText(left) + ".");
+        // T20 review finding 2: the confirmation did not certify a new key, and the insertion may or may not have
+        // happened. Reconcile against the verified pre-insertion snapshot: only exactly one new occurrence of the
+        // requested start, absent before, is proved to be this attempt's own insertion and is removed by the
+        // rollback; anything else is reported as a possible survivor and never deleted.
+        bool proved = false;
+        try {
+          proved = exactlyOneNewStart(readMarkerStarts(s, inst.layer), pending.snapshot, at);
+        } catch (...) {
+          proved = false;
+        }
+        if (proved) {
+          pending.proved = true;  // proven own insertion: the once-only rollback removes it by its exact start
+        } else {
+          pending.active = false;
+          pending.proved = false;
+          unproven.push_back(at);  // ownership unproved: report the requested time, never delete an uncertain marker
+        }
+        rollbackAdded();
+        if (!left.empty() || !unproven.empty())
+          refuse("Frame Repair: Analyse could not confirm its marker insertions and could not remove every marker it added. Remaining markers at: " +
+                 remainingText() + ".");
         refuse("Frame Repair: Analyse could not confirm its marker insertions; the markers it added were removed.");
       }
       added.push_back(at);
     }
   } catch (...) {
-    const std::vector<A_Time> left = rollbackAdded();
-    if (!left.empty()) {
-      refuse("Frame Repair: Analyse could not finish and could not remove the markers it added. Remaining added markers at: " +
-             survivorsText(left) + ".");
+    // An exception from an abort site above already rolled back and composed its exact report: rethrow it unchanged
+    // (cancel, changed, unconfirmed and dialog-error refusals stay distinct). Otherwise roll back once and report.
+    if (!rolledBack) {
+      rollbackAdded();
+      if (!left.empty() || !unproven.empty()) {
+        refuse("Frame Repair: Analyse could not finish and could not remove every marker it added. Remaining markers at: " +
+               remainingText() + ".");
+      }
     }
-    throw;  // rolled back cleanly: report the original insertion failure
+    throw;  // rolled back cleanly, or already reported by the aborting site
   }
 }
 
