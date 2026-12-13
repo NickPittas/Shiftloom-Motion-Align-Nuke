@@ -1165,6 +1165,161 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
 }
 
 // ---------------------------------------------------------------------------
+// Frames needed (kOfxImageEffectActionGetFramesNeeded)
+// ---------------------------------------------------------------------------
+
+// The host's temporal clip access (kOfxImageEffectPropTemporalClipAccess on the host property set). Required only when
+// a frame other than the current one is needed.
+bool hostTemporalAccess(const ofx::OfxCommon& c) {
+  const OfxHost* host = c.host();
+  if (host == nullptr || host->host == nullptr) return false;
+  int supported = 0;
+  return propInt(c.suites(), host->host, kOfxImageEffectPropTemporalClipAccess, 0, &supported) && supported != 0;
+}
+
+struct ClipSpan {
+  bool connected = false;
+  std::int64_t first = 0;
+  std::int64_t last = -1;
+};
+
+// Connection and frame range of a clip, from its properties only (no pixels and no region of definition).
+ClipSpan clipSpan(const ofx::OfxCommon& c, void* instance, const char* name) {
+  const ofx::Suites& s = c.suites();
+  OfxImageClipHandle handle = nullptr;
+  if (ofx::getClipHandle(c, instance, name, &handle) != kOfxStatOK || handle == nullptr) {
+    fail(std::string("clip unavailable: ") + name);
+  }
+  OfxPropertySetHandle props = nullptr;
+  if (s.imageEffect->clipGetPropertySet(handle, &props) != kOfxStatOK || props == nullptr) {
+    fail(std::string("clip properties unavailable: ") + name);
+  }
+  int connected = 0;
+  if (!propInt(s, props, kOfxImageClipPropConnected, 0, &connected)) fail(std::string("connection unreadable: ") + name);
+  ClipSpan out;
+  out.connected = connected != 0;
+  if (!out.connected) return out;
+  double range[2] = {0.0, 0.0};
+  if (!propDouble(s, props, kOfxImageEffectPropFrameRange, 0, &range[0]) ||
+      !propDouble(s, props, kOfxImageEffectPropFrameRange, 1, &range[1])) {
+    fail(std::string("frame range unreadable: ") + name);
+  }
+  if (!std::isfinite(range[0]) || !std::isfinite(range[1])) fail(std::string("frame range not finite: ") + name);
+  out.first = std::llround(range[0]);
+  out.last = std::llround(range[1]);
+  if (out.last < out.first) fail(std::string("frame range is empty: ") + name);
+  return out;
+}
+
+// A frame the render would read must lie inside a connected clip's range.
+void requireFrame(const ClipSpan& span, const char* name, std::int64_t frame) {
+  if (!span.connected) fail(std::string("clip is not connected: ") + name);
+  if (frame < span.first || frame > span.last) {
+    fail("frame " + std::to_string(frame) + " is outside the " + std::string(name) + " clip range");
+  }
+}
+
+// Writes the needed frames of one input as inclusive [first, last] pairs of OfxImageClipPropFrameRange_<clip>, with
+// consecutive frames merged. Indices are contiguous from zero, so each write is an existing index or the next one.
+void writeFramesNeeded(const ofx::OfxCommon& c, OfxPropertySetHandle outArgs, const char* clipName,
+                       std::vector<std::int64_t> frames) {
+  std::sort(frames.begin(), frames.end());
+  frames.erase(std::unique(frames.begin(), frames.end()), frames.end());
+  const std::string property = std::string("OfxImageClipPropFrameRange_") + clipName;
+  const OfxPropertySuiteV1* props = c.suites().property;
+  int index = 0;
+  for (std::size_t i = 0; i < frames.size();) {
+    std::size_t j = i;
+    while (j + 1 < frames.size() && frames[j + 1] == frames[j] + 1) ++j;
+    if (props->propSetDouble(outArgs, property.c_str(), index, static_cast<double>(frames[i])) != kOfxStatOK ||
+        props->propSetDouble(outArgs, property.c_str(), index + 1, static_cast<double>(frames[j])) != kOfxStatOK) {
+      fail("frames-needed range could not be written for " + std::string(clipName));
+    }
+    index += 2;
+    i = j + 1;
+  }
+}
+
+// Frames needed for the frame at kOfxPropTime. Reads the active hidden manifest at that time, exactly as render does,
+// and declares the saved dependencies of the single view: every Source donor (both fractional proofs and Hold
+// dependencies are already in the saved record), the full current Target, and the Match mask when connected. An
+// unrequested frame declares its Source picture only (render passes it through). No pixels, parameters or workers here.
+OfxStatus framesNeededAction(const void* handle, OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+  const ofx::OfxCommon& c = gCommon;
+  void* instance = const_cast<void*>(handle);
+  const ofx::Suites& s = c.suites();
+  if (s.imageEffect == nullptr || s.property == nullptr || s.parameter == nullptr) return kOfxStatFailed;
+  try {
+    double time = 0.0;
+    if (!propDouble(s, inArgs, kOfxPropTime, 0, &time) || !std::isfinite(time)) fail("frames-needed time unavailable");
+    const std::int64_t frame = std::llround(time);
+    if (std::fabs(time - static_cast<double>(frame)) > 1e-6) fail("render time is not an integer frame");
+
+    OfxParamHandle manifestParam = requireParam(c, instance, "manifest");
+    std::string text;
+    if (ofx::getParamStringAtTime(c, manifestParam, static_cast<OfxTime>(time), text) != kOfxStatOK) {
+      fail("saved result unreadable");
+    }
+    if (text.empty()) fail("Shiftloom Motion Align: no saved result. Press Analyse.");
+
+    store::Manifest m;
+    try {
+      m = store::parseManifest(text);
+    } catch (const store::StoreError& e) {
+      const store::Reason reason = e.code() == store::Code::NewerVersion ? store::Reason::NewerPlugin : store::Reason::DamagedRecord;
+      fail(store::renderFailureText(store::Kind::MotionAlign, frame, reason));
+    }
+    if (m.kind != store::Kind::MotionAlign) {
+      fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
+    }
+
+    std::vector<std::int64_t> sourceFrames;
+    std::vector<std::int64_t> targetFrames;
+    std::vector<std::int64_t> maskFrames;
+    const ClipSpan source = clipSpan(c, instance, kSourceClip);
+    const ClipSpan target = clipSpan(c, instance, kTargetClip);
+    const ClipSpan mask = clipSpan(c, instance, kMaskClip);
+    const store::OutputRecord* record = m.find(frame, kViewName);
+    if (record == nullptr) {
+      // Unrequested frame: render passes the Source picture of this frame through unchanged.
+      sourceFrames.push_back(frame);
+    } else {
+      targetFrames.push_back(frame);
+      for (const store::InputKey& key : record->required) {
+        if (key.view != kViewName) fail("saved dependency is outside the single view");
+        switch (key.role) {
+          case store::Role::Source: sourceFrames.push_back(key.frame); break;
+          case store::Role::Target: targetFrames.push_back(key.frame); break;
+          case store::Role::Mask:
+            // The Match mask is a dependency only while it is connected.
+            if (mask.connected) maskFrames.push_back(key.frame);
+            break;
+        }
+      }
+    }
+
+    bool temporal = false;
+    for (const std::int64_t f : sourceFrames) {
+      requireFrame(source, kSourceClip, f);
+      if (f != frame) temporal = true;
+    }
+    for (const std::int64_t f : targetFrames) requireFrame(target, kTargetClip, f);
+    for (const std::int64_t f : maskFrames) requireFrame(mask, kMaskClip, f);
+    if (temporal && !hostTemporalAccess(c)) {
+      fail("the host does not provide temporal clip access, which this Motion Align result needs for its donor frames");
+    }
+
+    writeFramesNeeded(c, outArgs, kSourceClip, sourceFrames);
+    if (!targetFrames.empty()) writeFramesNeeded(c, outArgs, kTargetClip, targetFrames);
+    if (!maskFrames.empty()) writeFramesNeeded(c, outArgs, kMaskClip, maskFrames);
+    return kOfxStatOK;
+  } catch (const std::exception& e) {
+    ofx::reportError(c, instance, "com.shiftloom.MotionAlign.framesNeeded", e.what());
+    return kOfxStatFailed;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Descriptor and instance callbacks
 // ---------------------------------------------------------------------------
 
@@ -1179,6 +1334,8 @@ OfxStatus describeEffect(const ofx::OfxCommon& c, void* effect) {
   ofx::setPropString(c, props, kOfxImageEffectPropSupportedPixelDepths, kOfxBitDepthFloat);
   ofx::setPropInt(c, props, kOfxImageEffectPropSupportsTiles, 0);
   ofx::setPropString(c, props, kOfxImageEffectPluginRenderThreadSafety, kOfxImageEffectRenderInstanceSafe);
+  // The plug-in reads donor frames at other times, so the host must call GetFramesNeeded for each render.
+  if (ofx::setPropInt(c, props, kOfxImageEffectPropTemporalClipAccess, 1) != kOfxStatOK) return kOfxStatFailed;
 
   OfxParamSetHandle params = nullptr;
   if (ofx::effectParamSet(c, effect, &params) != kOfxStatOK || params == nullptr) return kOfxStatFailed;
@@ -1262,6 +1419,11 @@ OfxStatus describeInContext(const ofx::OfxCommon& c, void* effect, const char* c
     ofx::setPropString(c, clip, kOfxPropLabel, d.label);
     ofx::setPropString(c, clip, kOfxImageEffectPropSupportedComponents, d.components);
     ofx::setPropInt(c, clip, kOfxImageClipPropOptional, d.optional ? 1 : 0);
+    // Only Source is read at frames other than the current one (saved donors and Hold dependencies).
+    if (std::strcmp(d.name, kSourceClip) == 0 &&
+        ofx::setPropInt(c, clip, kOfxImageEffectPropTemporalClipAccess, 1) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
   }
   OfxPropertySetHandle output = nullptr;
   if (ofx::defineClip(c, effect, kOutputClip, &output) != kOfxStatOK || output == nullptr) return kOfxStatFailed;
@@ -1312,6 +1474,9 @@ OfxStatus mainEntryThunk(const char* action, const void* handle, OfxPropertySetH
   try {
     if (action == nullptr) return kOfxStatReplyDefault;
     if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return renderAction(handle, inArgs);
+    if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0) {
+      return framesNeededAction(handle, inArgs, outArgs);
+    }
     return ofx::dispatchAction(gCommon, kCallbacks, action, handle, inArgs, outArgs);
   } catch (...) {
     return kOfxStatFailed;
