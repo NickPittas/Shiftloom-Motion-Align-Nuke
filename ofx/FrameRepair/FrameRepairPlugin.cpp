@@ -305,6 +305,9 @@ bool switchManifest(void* instance, const std::string& text, const std::string& 
   const std::string prevManifest = readText(p.manifest);
   const std::string prevStatus = readText(p.status);
 
+  // Before the first write attempt, assume indeterminate; only observed confirmations narrow it.
+  outcome = SwitchOutcome::Indeterminate;
+
   bool wrote = false;
   try {
     ofx::ParamEditGroup group;
