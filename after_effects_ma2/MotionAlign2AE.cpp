@@ -13,12 +13,16 @@
 #include "AEConfig.h"
 #include "AE_EffectVers.h"
 #include "AE_PluginData.h"
+#include "entry.h"  // SDK Examples/Headers: PF_REGISTER_EFFECT_EXT2 / AE_RESERVED_INFO (same precedent as the frozen MotionAlignAE and FrameRepairAE)
 #include "AE_Effect.h"
 #include "AE_EffectCB.h"
 #include "AE_Macros.h"
 #include "AE_EffectCBSuites.h"
 #include "AE_GeneralPlug.h"
 #include "AE_EffectSuites.h"
+// The SDK copy in this tree names DRAWBOT_UTF16Char in DrawString but does not define it. UTF-16 code units are unsigned short.
+typedef unsigned short DRAWBOT_UTF16Char;
+#include "adobesdk/DrawbotSuite.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -59,7 +63,8 @@ namespace store = shiftloom::store;
 namespace ma2 = shiftloom::ma2::ae;
 
 static_assert(ma2::kEffectVersion == 525825, "PiPL version");
-static_assert(ma2::kOutFlags == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_NON_PARAM_VARY | PF_OutFlag_WIDE_TIME_INPUT), "out flags");
+static_assert(ma2::kOutFlags == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_NON_PARAM_VARY | PF_OutFlag_WIDE_TIME_INPUT | PF_OutFlag_CUSTOM_UI),
+              "out flags");
 static_assert(ma2::kOutFlags2 == (PF_OutFlag2_SUPPORTS_THREADED_RENDERING | PF_OutFlag2_AUTOMATIC_WIDE_TIME_INPUT |
                                   PF_OutFlag2_FLOAT_COLOR_AWARE | PF_OutFlag2_SUPPORTS_SMART_RENDER),
               "out flags 2");
@@ -399,7 +404,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
     def.flags = PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY;
     add(def, index);
   };
-  auto popup = [&](const char* name, const char* choices, int index, A_long dephault, bool readOnly, bool supervised) {
+  auto popup = [&](const char* name, const char* choices, int index, A_long dephault, bool readOnly, bool supervised, bool drawnRow = false) {
     PF_ParamDef def;
     std::memset(&def, 0, sizeof def);
     def.param_type = PF_Param_POPUP;
@@ -412,7 +417,14 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
       if (*c == '|') ++count;
     def.u.pd.num_choices = count;
     def.flags = PF_ParamFlag_CANNOT_TIME_VARY | (supervised ? PF_ParamFlag_SUPERVISE : 0);
-    if (readOnly) def.ui_flags = PF_PUI_DISABLED;
+    if (drawnRow) {
+      // Effect Controls custom UI row, drawn in PF_Cmd_EVENT / PF_Event_DRAW (the value stays the popup's state).
+      def.ui_flags = PF_PUI_CONTROL;
+      def.ui_width = 300;  // pixels; the text is truncated to fit the row
+      def.ui_height = 22;
+    } else if (readOnly) {
+      def.ui_flags = PF_PUI_DISABLED;
+    }
     add(def, index);
   };
   auto slider = [&](const char* name, int index) {
@@ -450,7 +462,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   // 3: Status (read-only): legal states only. The detailed refusal text is returned through return_msg.
   popup("Status",
         "Not analysed|Analysed|Refused|Analysis cancelled|Changed since Analyse: Analyse again|Analysed: some frames uncertain",
-        ma2::kParamStatus, ma2::kStNotAnalysed, true, false);
+        ma2::kParamStatus, ma2::kStNotAnalysed, true, false, true);
 
   // 4: Results folder (read-only): the per-user results root as the single choice of a disabled popup.
   g_resultsChoice = store::defaultResultsRoot();
@@ -490,15 +502,24 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
     def.u.arb_d.refconPV = nullptr;
     add(def, ma2::kParamState);
   }
+  // Custom UI for the drawn Status row (PF_PUI_CONTROL): Effect Controls window only. The PF_Cmd_EVENT / PF_Event_DRAW
+  // handler captures the applied instance identity from the Status draw, which supervised Analyse uses to identify the effect.
+  PF_CustomUIInfo ui;
+  std::memset(&ui, 0, sizeof ui);
+  ui.events = PF_CustomEFlag_EFFECT;
+  if (PF_REGISTER_UI(in, &ui) != PF_Err_NONE) refuse("PF_REGISTER_UI failed");
+
   out->num_params = ma2::kParamCount;
   return PF_Err_NONE;
 }
 
 // The Follow Performance rows are hidden with AEGP_SetDynamicStreamFlag(HIDDEN). Only the non-undoable form accepts HIDDEN.
-// Values are retained: hiding never changes a stream value.
+// Values are retained: hiding never changes a stream value. SDK 27: AEGP_SetDynamicStreamFlag is a member of the separate
+// AEGP_DynamicStreamSuite4 (kAEGPDynamicStreamSuite / kAEGPDynamicStreamSuiteVersion4), not of AEGP_StreamSuite7.
 void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
   SuiteRef<AEGP_StreamSuite7> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
-  if (!stream) return;
+  SuiteRef<AEGP_DynamicStreamSuite4> dyn(basic, kAEGPDynamicStreamSuite, kAEGPDynamicStreamSuiteVersion4);
+  if (!stream || !dyn) return;
   AEGP_StreamRefH followStream = nullptr;
   if (stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, ma2::kParamFollow, &followStream) != A_Err_NONE || !followStream) return;
   AEGP_StreamValue2 value;
@@ -518,8 +539,9 @@ void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
   for (int index : conditional) {
     AEGP_StreamRefH st = nullptr;
     if (stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, index, &st) != A_Err_NONE || !st) continue;
-    stream->AEGP_SetDynamicStreamFlag(st, AEGP_DynStreamFlag_HIDDEN, FALSE, follow ? FALSE : TRUE);
+    const A_Err setErr = dyn->AEGP_SetDynamicStreamFlag(st, AEGP_DynStreamFlag_HIDDEN, FALSE, follow ? FALSE : TRUE);
     stream->AEGP_DisposeStream(st);
+    if (setErr != A_Err_NONE) break;  // best effort: visibility is re-applied on every DRAW; stop at the first failure
   }
 }
 

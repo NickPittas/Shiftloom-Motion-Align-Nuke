@@ -19,7 +19,7 @@ constexpr const char* kEffectName = "Shiftloom Motion Align 2";  // display name
 constexpr const char* kMatchName = "Shiftloom Motion Align 2";   // unique match name (distinct from the shipped effect)
 constexpr const char* kCategory = "Shiftloom";
 constexpr A_u_long kEffectVersion = 525825;                   // PF_VERSION(1, 0, 0, PF_Stage_RELEASE, 1)
-constexpr A_long kOutFlags = 0x02000006;                      // DEEP_COLOR_AWARE | NON_PARAM_VARY | WIDE_TIME_INPUT
+constexpr A_long kOutFlags = 0x02008006;                      // DEEP_COLOR_AWARE | CUSTOM_UI | NON_PARAM_VARY | WIDE_TIME_INPUT
 constexpr A_long kOutFlags2 = 0x08021400;                     // THREADED | AUTOMATIC_WIDE_TIME_INPUT | FLOAT_COLOR_AWARE | SMART_RENDER
 
 // Parameter order (index 0 is the effect's input layer, the generated Source). Indices are never renumbered: they are
