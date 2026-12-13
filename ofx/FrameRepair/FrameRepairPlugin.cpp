@@ -575,17 +575,9 @@ OfxStatus describe(const OfxCommon& common, void* effect) {
   check(setStringAt(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthFloat), "pixel depths");
   check(ofx::setPropInt(g_common, props, kOfxImageEffectPropSupportsTiles, 1), "tiles");
   check(ofx::setPropInt(g_common, props, kOfxImageEffectPropSupportsMultiResolution, 0), "multi-resolution");
-
-  for (const char* clipName : {kSourceClip, kOutputClip}) {
-    OfxPropertySetHandle clip = nullptr;
-    check(ofx::defineClip(g_common, effect, clipName, &clip), "clip definition");
-    check(setStringAt(clip, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA), "components");
-    check(setStringAt(clip, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB), "components");
-  }
-  // Host and effect temporal access: the Source clip is read at the frames the effect declares.
-  OfxPropertySetHandle source = nullptr;
-  check(ofx::defineClip(g_common, effect, kSourceClip, &source), "Source clip");
-  check(ofx::setPropInt(g_common, source, kOfxImageEffectPropTemporalClipAccess, 1), "temporal access");
+  // Effect temporal access: the host asks GetFramesNeeded only when this is true on the effect.
+  check(ofx::setPropInt(g_common, props, kOfxImageEffectPropTemporalClipAccess, 1), "temporal access");
+  // Clip descriptors are defined in DescribeInContext (clipDefine is not valid in Describe).
   return kOfxStatOK;
 }
 
@@ -594,6 +586,19 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
   if (std::strcmp(context, kOfxImageEffectContextFilter) != 0) return kOfxStatReplyDefault;
   OfxParamSetHandle params = nullptr;
   check(ofx::effectParamSet(g_common, effect, &params), "descriptor parameter set");
+
+  // Clip definitions: each clip is defined once here and described through its returned descriptor.
+  OfxPropertySetHandle source = nullptr;
+  check(ofx::defineClip(g_common, effect, kSourceClip, &source), "Source clip definition");
+  check(setStringAt(source, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA), "Source components");
+  check(setStringAt(source, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB), "Source components");
+  // Source temporal access: the host reads the frames GetFramesNeeded declares for this clip.
+  check(ofx::setPropInt(g_common, source, kOfxImageEffectPropTemporalClipAccess, 1), "Source temporal access");
+
+  OfxPropertySetHandle output = nullptr;
+  check(ofx::defineClip(g_common, effect, kOutputClip, &output), "Output clip definition");
+  check(setStringAt(output, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA), "Output components");
+  check(setStringAt(output, kOfxImageEffectPropSupportedComponents, 1, kOfxImageComponentRGB), "Output components");
 
   OfxPropertySetHandle props = nullptr;
   check(ofx::defineParam(g_common, params, kOfxParamTypePushButton, kParamAnalyse, &props), "Analyse");
@@ -693,7 +698,8 @@ OfxStatus mainEntryImpl(const char* action, const void* handle, OfxPropertySetHa
 }  // namespace
 
 // Writes a picture (top-first, placed at `domain`) into the Output clip for the render window.
-// Pixels outside the window are left untouched; the Output domain must equal the Source domain.
+// Pixels outside the window are left untouched. Tiled renders are supported: the output bounds may
+// cover any subregion; the window must lie within both the output bounds and the full picture.
 void writeOutput(void* instance, double time, const OfxRectI& window, const fr::Image& picture,
                  const fr::Placement& domain) {
   OfxImageClipHandle out = nullptr;
@@ -712,9 +718,13 @@ void writeOutput(void* instance, double time, const OfxRectI& window, const fr::
   const int by2 = propInt(props, kOfxImagePropBounds, 3);
   const std::int64_t dx1 = domain.originX;
   const std::int64_t dy1 = domain.originY;
-  if (bx1 != dx1 || by1 != dy1 || bx2 != dx1 + static_cast<std::int64_t>(picture.width) ||
-      by2 != dy1 + static_cast<std::int64_t>(picture.height)) {
-    throw fr::Error(fr::ErrorKind::Input, "Output domain differs from the Source domain (unsupported)");
+  // Tiled output is valid: require the window inside the output bounds and inside the full picture.
+  if (window.x1 < bx1 || window.y1 < by1 || window.x2 > bx2 || window.y2 > by2) {
+    throw fr::Error(fr::ErrorKind::Input, "Render window lies outside the Output bounds (unsupported)");
+  }
+  if (window.x1 < dx1 || window.y1 < dy1 || window.x2 > dx1 + static_cast<std::int64_t>(picture.width) ||
+      window.y2 > dy1 + static_cast<std::int64_t>(picture.height)) {
+    throw fr::Error(fr::ErrorKind::Input, "Render window lies outside the Source picture (unsupported)");
   }
   const std::string depth = propString(props, kOfxImageEffectPropPixelDepth);
   if (depth != kOfxBitDepthFloat) {
