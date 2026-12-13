@@ -31,6 +31,13 @@ constexpr std::size_t kStderrTail = 16 * 1024;
 // Finite budget for the post-stop drain: covers any plausible buffered snapshot,
 // but a continuous writer can never hold up the join past it.
 constexpr std::size_t kStderrDrainBudget = 256 * 1024;
+// Finite elapsed bound for the same drain, so a trickling writer cannot hold the join
+// even while it stays under the byte budget.
+constexpr std::chrono::milliseconds kStderrDrainTime{1000};
+#ifdef _WIN32
+// Bounded cleanup wait: terminate never blocks indefinitely, even when TerminateProcess fails.
+constexpr DWORD kCleanupWaitMs = 5000;
+#endif
 
 #ifdef _WIN32
 using Handle = HANDLE;
@@ -137,28 +144,39 @@ struct Process::State {
   std::mutex tailMutex;
   std::deque<char> tail;
 
-  void kill() {
+  // Requests termination of the owned child only. Returns false when TerminateProcess failed;
+  // the bounded wait in wait() still limits cleanup in that case.
+  bool kill() {
 #ifdef _WIN32
-    if (process != nullptr) TerminateProcess(process, 1);
+    if (process == nullptr) return false;
+    return TerminateProcess(process, 1) != 0;
 #else
+    // An invalidated PID (the host reaped the child) is never signalled.
     if (pid > 0 && !reaped) ::kill(pid, SIGKILL);
+    return true;
 #endif
   }
-  // Waits for the exit and reaps once; true for a clean zero exit.
+  // Waits for the exit and reaps once; true for a clean zero exit. Cleanup never blocks
+  // indefinitely: the Windows wait is bounded, and an invalidated PID is never waited on.
   bool wait() {
 #ifdef _WIN32
     if (process == nullptr) return false;
-    WaitForSingleObject(process, INFINITE);
+    // WAIT_TIMEOUT and WAIT_FAILED both count as not exited cleanly.
+    if (WaitForSingleObject(process, kCleanupWaitMs) != WAIT_OBJECT_0) return false;
     DWORD code = 1;
     GetExitCodeProcess(process, &code);
     return code == 0;
 #else
     if (pid <= 0) return false;
     while (!reaped) {
-      if (waitpid(pid, &status, 0) == pid)
+      if (waitpid(pid, &status, 0) == pid) {
         reaped = true;
-      else if (errno != EINTR)
-        return false;  // the host reaped it
+      } else if (errno == EINTR) {
+        continue;
+      } else {
+        if (errno == ECHILD) pid = -1;  // the host reaped it: this PID is no longer ours
+        return false;
+      }
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
@@ -180,7 +198,10 @@ struct Process::State {
     clean = false;
     return true;
 #else
-    if (pid <= 0) return true;
+    if (pid <= 0) {
+      clean = false;
+      return true;
+    }
     if (reaped) {
       clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
       return true;
@@ -194,8 +215,11 @@ struct Process::State {
       }
       if (r == 0) return false;  // still running
       if (errno == EINTR) continue;  // interrupted; the child may still be running
-      // ECHILD (the host reaped it) or any other error: stop reporting "running"
-      // without ever marking a possibly-live child as reaped.
+      // ECHILD: the host reaped the child, so this PID may be reused. Invalidate ownership
+      // before cleanup so the PID is never signalled or waited on again.
+      if (errno == ECHILD) pid = -1;
+      // Any other error keeps ownership: the child may still be live, so terminate() kills
+      // and reaps it. Either way this reports a terminal failure, never "still running".
       clean = false;
       return true;
     }
@@ -208,8 +232,11 @@ struct Process::State {
       // then finish: inherited pipe handles in other processes can keep stderr open, so
       // EOF alone must not gate the join and a continuous writer must not delay it.
       if (stopDrain.load()) {
+        // Both the byte budget and the elapsed deadline bound this drain, so a trickling
+        // inherited writer cannot hold the join.
+        const auto deadline = std::chrono::steady_clock::now() + kStderrDrainTime;
         std::size_t budget = kStderrDrainBudget;
-        while (budget > 0) {
+        while (budget > 0 && std::chrono::steady_clock::now() < deadline) {
           std::size_t n = 0;
 #ifdef _WIN32
           DWORD available = 0;
@@ -221,9 +248,15 @@ struct Process::State {
 #else
           pollfd fd{err, POLLIN, 0};
           const int r = poll(&fd, 1, 20);
-          if (r <= 0) break;  // nothing readable, hung up or errored: snapshot exhausted
-          n = readSome(err, buffer, sizeof buffer);
-          if (n == 0) break;
+          if (r < 0) {
+            if (errno == EINTR) continue;  // interrupted: retry within the deadline
+            break;
+          }
+          if (r == 0) break;  // nothing readable: snapshot exhausted
+          const ssize_t got = read(err, buffer, sizeof buffer);
+          if (got < 0 && errno == EINTR) continue;  // interrupted: retry within the deadline
+          if (got <= 0) break;  // EOF or error: no EOF dependency beyond this point
+          n = static_cast<std::size_t>(got);
 #endif
           {
             std::lock_guard<std::mutex> lock(tailMutex);
@@ -461,6 +494,8 @@ void Process::terminate() {
   State* s = state_;
   if (s == nullptr) return;
   state_ = nullptr;
+  // Owned child only: kill and wait are bounded and skip an invalidated PID. The drain is
+  // joined before any handle is closed, and each handle is released exactly once.
   s->kill();
   s->wait();
   s->stopDrain = true;
