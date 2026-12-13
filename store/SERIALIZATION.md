@@ -1,0 +1,76 @@
+# Result store serialization and adapter handoff (T12, manifest version 1)
+
+All integers little-endian, fixed width. `str` = u32 byte count + UTF-8 bytes. `list(x)` = u32 count + items.
+`rat` = i64 num, i64 den. `digest` = 32 raw SHA-256 bytes.
+
+## Disk layout
+
+`<root>/<instance-uid>/.staging-<generation-uuid>/<payload>` while a job runs, renamed to
+`<root>/<instance-uid>/<generation-uuid>/` on publication. Both ids are fresh random UUIDv4 per attempt (S-4).
+Published generations are never modified or deleted. A failed attempt may leave an empty `<instance-uid>` folder.
+Scratch: `<OS temp>/shiftloom-job-<generation-uuid>`, removed when the job object is destroyed.
+A killed process can leave its own staging/scratch folder; nothing sweeps them.
+
+## Project parameter
+
+`"SLRS:"` + lowercase hex of:
+
+| field | encoding |
+| --- | --- |
+| magic | `SLRM` |
+| version | u32 = 1 (larger: refused "made by a newer plug-in") |
+| kind | u8: 1 Frame Repair, 2 Motion Align |
+| instance uid, generation uuid | str, str (relative path = `uid/uuid`) |
+| results root at write time | str, absolute |
+| render scale | 4 x i64 = 1,1,1,1 |
+| settings | canonical settings (below) |
+| edits | canonical edits (below) |
+| mask connected | u8 |
+| inputs | list(u8 role: 1 Source, 2 Target, 3 Mask; i64 frame; str view; digest) |
+| files | list(str name; u64 size; digest) |
+| outputs | list(i64 frame; str view; u8 state: 1 Resolved, 2 Unresolved; list(u32 input index); list(u32 file index); list(u8) recipe) |
+| checksum | digest of all preceding bytes |
+
+Canonical settings: list(str name; str value), sorted by name then value, names unique. `settingsRevision()` is the
+SHA-256 of these bytes.
+
+Canonical edits: list(rat marker start), str frames, list(i64 target; i64 source), u8 hold enabled,
+i64 hold frame (0 when disabled). Marker order and values are kept exactly as supplied; marker comments, durations
+and flags have no field.
+
+## Input digests
+
+Source and Target: `shiftloom::ma::FrameIdentity` (MA1E v2), unchanged: full format raster, RGBA32F LE, rows
+bottom-to-top, outside bbox hashed as +0, RGB omits alpha.
+
+Match mask: SHA-256 of record `MA1K` (not MA1E compatible):
+`"MA1K"`, u32 1, str `mask`, i64 frame, rangeFirst, rangeLast, rat time, timeOrigin, fps, par, str view,
+2 x rat proxy (1/1), 4 x i64 format, 4 x i64 bbox (full reported), u8 representation = 1 (float32 alpha),
+u64 pixels, u64 bytes (= 4 x pixels), then the full-format alpha raster (same order as images, outside bbox +0).
+Disconnected mask: `mask connected = 0` and no mask inputs.
+
+## Adapter contract (T16-T19)
+
+Publish: construct `PublishJob(kind, defaultResultsRoot())`; `recordInput` every image the job evaluates;
+`addPayload` every saved picture/sample; build a `Snapshot` (settings, edits, mask state, outputs); call
+`publish`. Any exception or destroying the job keeps the previous manifest. Host undo group and the parameter write
+belong inside `switchManifest`.
+
+* FR outputs: one per requested (frame, view). Resolved ones require `Source(frame)` and both donors.
+  Not-repairable ones are `Unresolved` and render as passthrough.
+* MA outputs: one per (Target frame, view), requiring `Target(frame)`, every donor Source frame and, with a mask,
+  the mask frame(s) used. MA render verifies these for Unresolved records too.
+* At least one output must be `Resolved`, otherwise publication is refused.
+
+Render: `parseManifest` the parameter (on `StoreError` report `renderFailureText(kind, frame, e.reason())`, using
+`Reason::DamagedRecord` when the reason is None), then `verifyForRender`. It reads only the record's `required`
+inputs; `Manifest::find` gives that list in advance for host pre-checkout. It never takes live settings or edits.
+
+Behaviour choices for review:
+* MA: a mask connected or disconnected since Analyse fails as `mask changed`.
+* MA: a Target (frame, view) with no record fails as `Target changed`.
+* FR: a frame requested for another view only fails as `missing file`.
+
+Status: `pendingChanges(active, currentSettings, currentEdits)`; the adapter words the line.
+The store is not thread-safe per `PublishJob`; `Manifest`, `verifyForRender` are safe to call concurrently on a
+const manifest.
