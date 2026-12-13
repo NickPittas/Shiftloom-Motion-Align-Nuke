@@ -1625,32 +1625,60 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
   const std::string text = perf::serializeAnalysis(analysis);
   job.addPayload("analysis.txt", text.data(), text.size());
-  std::vector<std::string> files = {"analysis.txt"};
-  std::uint32_t expectSlot = 0;
+  // Every synthesized slot becomes one payload named with the engine's original slot index (SampledRow::index). The
+  // render resolves a row's payloads by that name, so a sparse per-row file list never shifts a slot.
   for (const auto& kv : slots.slots_) {
-    // Render maps saved file i (after analysis.txt) back to slot i, so the slot keys must be 0..n-1.
-    if (kv.first != expectSlot++) refuse("internal: fractional sample slots are not contiguous");
     const std::string name = "slot-" + std::to_string(kv.first) + ".rgba";
     job.addPayload(name, kv.second.data(), kv.second.size());
-    files.push_back(name);
   }
 
   store::Snapshot snapshot;
   snapshot.settings = settingsOf(opt);
   snapshot.edits = editsOf(opt);
   snapshot.maskConnected = false;
+  if (analysis.sampled && analysis.samples.rows.size() != analysis.recipes.size())
+    refuse("internal: the analysis sample rows do not match the Target rows");
   for (std::size_t i = 0; i < analysis.recipes.size(); ++i) {
     const perf::Recipe& r = analysis.recipes[i];
     store::OutputRecord rec;
     rec.frame = r.targetFrame;
     rec.view = "main";
     rec.state = store::OutputState::Resolved;
-    rec.files = files;
     store::InputKey tkey;
     tkey.role = store::Role::Target;
     tkey.frame = r.targetFrame;
     tkey.view = "main";
     rec.required.push_back(tkey);
+    // The Source frames and saved slots this row's render actually reads (engine/perf/Reconstruction.cpp renderRow):
+    // a fractional row resolves its Hold alias to the active row, Direct reads exactly its one donor, Between reads
+    // both Source proof frames plus its own slot payload. No unrelated donor or slot is declared for this row.
+    std::vector<std::int64_t> donorOrdinals;
+    std::vector<std::uint32_t> rowSlots;
+    if (!analysis.sampled) {
+      const int donors = r.method == 2 ? 2 : 1;
+      for (int d = 0; d < donors; ++d) {
+        if (r.donorIndex[d] >= analysis.donorFrames.size()) refuse("internal: the analysis donor index is out of range");
+        donorOrdinals.push_back(analysis.donorFrames[r.donorIndex[d]]);
+      }
+    } else {
+      perf::SampledRow sample = analysis.samples.rows[i];
+      if (sample.op == perf::SampleOpKind::Hold) {
+        if (sample.index >= analysis.samples.rows.size()) refuse("internal: the analysis hold row is out of range");
+        sample = analysis.samples.rows[sample.index];  // a held row renders its active row's sample
+      }
+      if (sample.op == perf::SampleOpKind::Direct) {
+        if (sample.index >= analysis.donorFrames.size()) refuse("internal: the analysis donor index is out of range");
+        donorOrdinals.push_back(analysis.donorFrames[sample.index]);
+      } else if (sample.op == perf::SampleOpKind::Between) {
+        if (sample.index >= analysis.samples.slots.size()) refuse("internal: the analysis sample index is out of range");
+        const perf::Slot& sampleSlot = analysis.samples.slots[sample.index];
+        donorOrdinals.push_back(sampleSlot.proof[0].graph);
+        donorOrdinals.push_back(sampleSlot.proof[1].graph);
+        rowSlots.push_back(sample.index);
+      } else {
+        refuse("internal: the analysis sample operation is not supported");
+      }
+    }
     // Recipe text: the comp-time interval [start, end) of this Target row, then the Target and donor metadata that
     // the render verifies against. Times are exact "num/den" rationals (comp time).
     const std::int64_t ti = r.targetFrame - tg.k0;
@@ -1660,9 +1688,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     recipe << "start=" << cs.value << "/" << cs.scale << "\n";
     recipe << "end=" << endQ.n << "/" << endQ.d << "\n";
     recipe << "target=" << encodeMeta(frameMeta(tg, r.targetFrame)) << "\n";
-    const int donors = r.method == 2 ? 2 : 1;
-    for (int d = 0; d < donors; ++d) {
-      const std::int64_t ordinal = analysis.donorFrames[r.donorIndex[d]];
+    for (const std::int64_t ordinal : donorOrdinals) {
       const std::int64_t si = frameIndex(sg, ordinal);
       const Q lt = sg.te[static_cast<std::size_t>(si)];
       recipe << "donor=" << ordinal << ";" << qStr(lt) << ";" << qStr(sg.fd) << ";" << encodeMeta(frameMeta(sg, ordinal)) << "\n";
@@ -1670,8 +1696,13 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
       skey.role = store::Role::Source;
       skey.frame = ordinal;
       skey.view = "main";
-      rec.required.push_back(skey);
+      // The store refuses duplicate required inputs; two proof frames may name the same Source frame.
+      if (std::find(rec.required.begin(), rec.required.end(), skey) == rec.required.end()) rec.required.push_back(skey);
     }
+    // This row's payloads: the analysis first, then only the saved slot(s) this row renders from, each under its
+    // original engine slot index. A Direct row (including a held row resolving to one) carries no slot payload.
+    rec.files.push_back("analysis.txt");
+    for (const std::uint32_t slotIndex : rowSlots) rec.files.push_back("slot-" + std::to_string(slotIndex) + ".rgba");
     const std::string rtext = recipe.str();
     rec.recipe.assign(rtext.begin(), rtext.end());
     snapshot.outputs.push_back(rec);
@@ -1782,6 +1813,20 @@ void parseRecipe(const store::OutputRecord& rec, Q& start, Q& end, ma::FrameMeta
   }
 }
 
+// The engine's original slot index from a saved sample payload name ("slot-<index>.rgba"). Refuses anything else.
+std::uint32_t slotIndexFromName(const std::string& name) {
+  if (name.size() < 11 || name.compare(0, 5, "slot-") != 0 || name.compare(name.size() - 5, 5, ".rgba") != 0)
+    refuse("the saved result has a corrupt sample reference");
+  std::uint64_t value = 0;
+  for (std::size_t i = 5; i < name.size() - 5; ++i) {
+    const char c = name[i];
+    if (c < '0' || c > '9') refuse("the saved result has a corrupt sample reference");
+    value = value * 10 + static_cast<std::uint64_t>(c - '0');
+    if (value > 0xFFFFFFFFull) refuse("the saved result has a corrupt sample reference");
+  }
+  return static_cast<std::uint32_t>(value);
+}
+
 PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
   (void)out;
   auto plan = std::make_unique<RenderPlan>();
@@ -1841,6 +1886,8 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
   } else {
     plan->row = *match;
     plan->targetMeta = targetMeta;
+    // Every solved row declares at least one donor; an empty donor list is a corrupt recipe, refused before checkout.
+    if (plan->donors.empty()) refuse("the saved result has a corrupt donor record");
     // Current Target at the current time (checkout id 1), then every solved donor at its layer time (ids 2 and 3).
     PF_RenderRequest treq = x->input->output_request;
     treq.rect = full;
@@ -2036,9 +2083,13 @@ PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
   if (!perf::parseAnalysis(analysisText, analysis, parseError)) refuse("the saved analysis is damaged: " + parseError);
 
   MemorySlots slots;
+  if (verified.files.size() != plan->row.files.size()) refuse("the saved result has a corrupt record");
   for (std::size_t i = 1; i < verified.files.size(); ++i) {
+    // The payload name carries the engine's original slot index, so the sparse per-row list loads each saved sample
+    // under exactly the slot the reconstruction asks for. Anything else is a corrupt reference.
+    const std::uint32_t slot = slotIndexFromName(plan->row.files[i]);
     std::string err;
-    if (!slots.put(static_cast<std::uint32_t>(i - 1), verified.files[i].data(), verified.files[i].size(), err))
+    if (!slots.put(slot, verified.files[i].data(), verified.files[i].size(), err))
       refuse("a saved sample could not be loaded (" + err + ")");
   }
 
