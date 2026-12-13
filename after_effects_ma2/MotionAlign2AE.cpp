@@ -3,7 +3,8 @@
 // Structure of this file
 //   A. host-neutral helpers: exact rationals, SDK suite RAII, handle helpers, pixel conversion
 //   B. transient UI identity (sequence data, captured at the permitted DRAW event) and the hidden manifest callbacks
-//   C. parameter setup, stream visibility, supervised callbacks (no PFInterfaceSuite1 outside DRAW / FRAME_SETUP / RENDER)
+//   C. parameter setup, stream visibility, supervised callbacks and the drawn Status/Results rows
+//      (no PFInterfaceSuite1 outside DRAW / FRAME_SETUP / RENDER)
 //   D. Analyse (UI thread): reacquire the effect from the captured identity, resolve both layers, run the shared engine,
 //      publish through the store, then switch the manifest parameter
 //   E. SmartPreRender / SmartRender: verify the saved result through the store, reconstruct through the shared engine
@@ -35,6 +36,7 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -238,6 +240,17 @@ void diag(const std::string& msg) {
   const std::string line = "[Shiftloom Motion Align 2] " + msg + "\n";
   OutputDebugStringA(line.c_str());
 }
+
+// Runs its function when it leaves scope (balanced cleanup of DRAWBOT resources in the row draw, section C2).
+struct Defer {
+  std::function<void()> fn;
+  explicit Defer(std::function<void()> f) : fn(std::move(f)) {}
+  ~Defer() {
+    if (fn) fn();
+  }
+  Defer(const Defer&) = delete;
+  Defer& operator=(const Defer&) = delete;
+};
 
 // Handle helpers (PF handle suite). Text handles hold the hidden manifest; the state is never typed or keyframed.
 PF_Handle newHandleText(const PF_HandleSuite1* hs, const std::string& text) {
@@ -459,14 +472,16 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.flags = PF_ParamFlag_SUPERVISE;
   add(def, ma2::kParamAnalyze);
 
-  // 3: Status (read-only): legal states only. The detailed refusal text is returned through return_msg.
+  // 3: Status (read-only): legal states only; the row is drawn as text in PF_Event_DRAW (section C2). The detailed
+  //    refusal text is returned through return_msg.
   popup("Status",
         "Not analysed|Analysed|Refused|Analysis cancelled|Changed since Analyse: Analyse again|Analysed: some frames uncertain",
         ma2::kParamStatus, ma2::kStNotAnalysed, true, false, true);
 
-  // 4: Results folder (read-only): the per-user results root as the single choice of a disabled popup.
+  // 4: Results folder (read-only): the per-user results root as the popup's single choice; the row is drawn as text
+  //    in PF_Event_DRAW (section C2), showing the real saved results path.
   g_resultsChoice = store::defaultResultsRoot();
-  popup("Results folder", g_resultsChoice.c_str(), ma2::kParamResults, 1, true, false);
+  popup("Results folder", g_resultsChoice.c_str(), ma2::kParamResults, 1, true, false, true);
 
   checkbox("Detect cuts", ma2::kParamDetectCuts);
   checkbox("Keep whole Source frames", ma2::kParamKeepWhole);
@@ -502,8 +517,8 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
     def.u.arb_d.refconPV = nullptr;
     add(def, ma2::kParamState);
   }
-  // Custom UI for the drawn Status row (PF_PUI_CONTROL): Effect Controls window only. The PF_Cmd_EVENT / PF_Event_DRAW
-  // handler captures the applied instance identity from the Status draw, which supervised Analyse uses to identify the effect.
+  // Custom UI for the drawn Status and Results rows (PF_PUI_CONTROL): Effect Controls window only. The PF_Cmd_EVENT /
+  // PF_Event_DRAW handler captures the applied instance identity from the draw, which supervised Analyse uses to identify the effect.
   PF_CustomUIInfo ui;
   std::memset(&ui, 0, sizeof ui);
   ui.events = PF_CustomEFlag_EFFECT;
@@ -545,11 +560,10 @@ void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
   }
 }
 
-// PF_Cmd_EVENT: the permitted DRAW capture. Stores identifiers only; effect and stream handles are disposed here.
-PF_Err handleEvent(PF_InData* in, PF_OutData* out, void* extra) {
-  (void)out;
-  PF_EventExtra* e = static_cast<PF_EventExtra*>(extra);
-  if (!e || e->e_type != PF_Event_DRAW) return PF_Err_NONE;
+// The section B capture, called from every drawn row's PF_Event_DRAW: stores identifiers only and re-applies the Follow
+// visibility. Effect and stream handles are disposed here; nothing is retained. Silent on failure: the row is still
+// drawn, and supervised Analyse then asks the user to open the effect controls once.
+void captureIdentity(PF_InData* in) {
   SuiteRef<AEGP_PFInterfaceSuite1> pfi(in->pica_basicP, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1);
   SuiteRef<AEGP_LayerSuite9> layer(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   SuiteRef<AEGP_CompSuite13> comp(in->pica_basicP, kAEGPCompSuite, kAEGPCompSuiteVersion13);
@@ -557,20 +571,20 @@ PF_Err handleEvent(PF_InData* in, PF_OutData* out, void* extra) {
   SuiteRef<AEGP_StreamSuite7> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
   SuiteRef<AEGP_EffectSuite5> effect(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
-  if (!pfi || !layer || !comp || !item || !stream || !effect || !hs) return PF_Err_NONE;
+  if (!pfi || !layer || !comp || !item || !stream || !effect || !hs) return;
 
   AEGP_LayerH effLayer = nullptr;
-  if (pfi->AEGP_GetEffectLayer(in->effect_ref, &effLayer) != A_Err_NONE || !effLayer) return PF_Err_NONE;
+  if (pfi->AEGP_GetEffectLayer(in->effect_ref, &effLayer) != A_Err_NONE || !effLayer) return;
   AEGP_LayerIDVal lid = 0;
-  if (layer->AEGP_GetLayerID(effLayer, &lid) != A_Err_NONE) return PF_Err_NONE;
+  if (layer->AEGP_GetLayerID(effLayer, &lid) != A_Err_NONE) return;
   AEGP_CompH parent = nullptr;
-  if (layer->AEGP_GetLayerParentComp(effLayer, &parent) != A_Err_NONE || !parent) return PF_Err_NONE;
+  if (layer->AEGP_GetLayerParentComp(effLayer, &parent) != A_Err_NONE || !parent) return;
   AEGP_ItemH compItem = nullptr;
   A_long cid = 0;
-  if (comp->AEGP_GetItemFromComp(parent, &compItem) != A_Err_NONE || item->AEGP_GetItemID(compItem, &cid) != A_Err_NONE) return PF_Err_NONE;
+  if (comp->AEGP_GetItemFromComp(parent, &compItem) != A_Err_NONE || item->AEGP_GetItemID(compItem, &cid) != A_Err_NONE) return;
 
   AEGP_EffectRefH eff = nullptr;
-  if (pfi->AEGP_GetNewEffectForEffect(g_pluginId, in->effect_ref, &eff) != A_Err_NONE || !eff) return PF_Err_NONE;
+  if (pfi->AEGP_GetNewEffectForEffect(g_pluginId, in->effect_ref, &eff) != A_Err_NONE || !eff) return;
   AEGP_StreamRefH detect = nullptr;
   int32_t uniqueId = 0;
   const bool ok = stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, ma2::kParamDetectCuts, &detect) == A_Err_NONE && detect &&
@@ -586,8 +600,6 @@ PF_Err handleEvent(PF_InData* in, PF_OutData* out, void* extra) {
     writeUi(hs.get(), static_cast<PF_Handle>(in->sequence_data), u);
   }
   effect->AEGP_DisposeEffect(eff);
-  e->evt_out_flags = 0;
-  return PF_Err_NONE;
 }
 
 PF_Err sequenceSetup(PF_InData* in, PF_OutData* out) {
@@ -663,6 +675,183 @@ store::Edits editsOf(const Options& o) {
   e.holdEnabled = o.holdEnabled;
   e.holdFrame = o.holdFrame;
   return e;
+}
+
+// ======================================================================================================================
+// C2. Drawn Status and Results folder rows (read-only custom UI, Effect Controls window). Drawn only in
+//     PF_Cmd_EVENT / PF_Event_DRAW, following the FrameRepairAE.cpp M2 pattern (SDK 27, Windows compile-passing).
+//     Read-only parameter checkout in DRAW is balanced even on refusal; nothing is ever written, no engine runs, and
+//     every DRAWBOT object is released before the draw returns.
+// ======================================================================================================================
+struct SurfaceText {
+  std::string status;
+  std::string results;
+};
+
+// Balanced read-only parameter checkout in DRAW (FrameRepair M2 pattern): the guard checks every checked-out parameter
+// back in, even when a refusal unwinds the stack.
+struct DrawCheckout {
+  PF_InData* in;
+  PF_ParamDef* defs;
+  int n = 0;
+  DrawCheckout(PF_InData* i, PF_ParamDef* d) : in(i), defs(d) {}
+  ~DrawCheckout() {
+    for (int i = 0; i < n; ++i) PF_CHECKIN_PARAM(in, &defs[i]);
+  }
+  DrawCheckout(const DrawCheckout&) = delete;
+};
+
+// The saved Status popup value as row text. The popup itself is not drawn; its value stays the authoritative state.
+std::string statusLabel(A_long v) {
+  switch (v) {
+    case ma2::kStAnalysed: return "Analysed";
+    case ma2::kStRefused: return "Refused";
+    case ma2::kStCancelled: return "Analysis cancelled";
+    case ma2::kStPending: return "Changed since Analyse: Analyse again";
+    case ma2::kStUncertain: return "Analysed: some frames uncertain";
+    default: return "Not analysed. Pick a Target layer, then press Analyse.";
+  }
+}
+
+A_long statusValueForDraw(PF_InData* in) {
+  PF_ParamDef def;
+  std::memset(&def, 0, sizeof def);
+  DrawCheckout g(in, &def);
+  const PF_Err e = PF_CHECKOUT_PARAM(in, ma2::kParamStatus, in->current_time, in->time_step, in->time_scale, &def);
+  if (e != PF_Err_NONE) refuse("the Status value could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
+  g.n = 1;
+  return def.u.pd.value;
+}
+
+std::string stateTextForDraw(PF_InData* in) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) refuse("the PF Handle Suite is unavailable");
+  PF_ParamDef def;
+  std::memset(&def, 0, sizeof def);
+  DrawCheckout g(in, &def);
+  const PF_Err e = PF_CHECKOUT_PARAM(in, ma2::kParamState, in->current_time, in->time_step, in->time_scale, &def);
+  if (e != PF_Err_NONE) refuse("the saved result could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
+  g.n = 1;
+  return readHandleText(hs.get(), def.u.arb_d.value);
+}
+
+// The current settings and edits for the pending comparison, read read-only from the contiguous parameters 5..35.
+Options drawOptions(PF_InData* in) {
+  constexpr int kCount = ma2::kParamHoldFrame - ma2::kParamDetectCuts + 1;
+  PF_ParamDef defs[kCount];
+  std::memset(defs, 0, sizeof defs);
+  DrawCheckout g(in, defs);
+  for (int i = 0; i < kCount; ++i) {
+    const PF_Err e = PF_CHECKOUT_PARAM(in, ma2::kParamDetectCuts + i, in->current_time, in->time_step, in->time_scale, &defs[i]);
+    if (e != PF_Err_NONE)
+      refuse("the current settings could not be read for the Status line (host error " + std::to_string(static_cast<int>(e)) + ")");
+    g.n = i + 1;
+  }
+  PF_ParamDef* ptrs[ma2::kParamCount] = {};
+  for (int i = 0; i < kCount; ++i) ptrs[ma2::kParamDetectCuts + i] = &defs[i];
+  return readOptions(ptrs);
+}
+
+// The text of the two read-only rows: the saved status with its recorded uncertain decisions and named errors, pending
+// edits through store::pendingChanges, and the real results path.
+SurfaceText surfaceText(PF_InData* in) {
+  SurfaceText r;
+  r.results = store::defaultResultsRoot();
+  r.status = statusLabel(statusValueForDraw(in));
+  const std::string text = stateTextForDraw(in);
+  if (text.empty()) return r;  // no saved result: the state label alone is the whole story
+  try {
+    const store::Manifest m = store::parseManifest(text);
+    std::int64_t solved = 0;
+    std::vector<std::int64_t> uncertain;
+    for (const store::OutputRecord& o : m.snapshot.outputs) {
+      if (o.state == store::OutputState::Resolved)
+        ++solved;
+      else
+        uncertain.push_back(o.frame);
+    }
+    if (!m.root.empty()) r.results = m.root + "/" + m.relativeGeneration();
+    std::string detail = std::to_string(solved) + (solved == 1 ? " Target frame solved" : " Target frames solved");
+    if (!uncertain.empty()) {
+      detail += ". Uncertain frames:";
+      for (std::size_t i = 0; i < uncertain.size(); ++i) detail += (i ? " " : "") + std::to_string(uncertain[i]);
+    }
+    const Options o = drawOptions(in);
+    const store::Pending p = store::pendingChanges(m, settingsOf(o), editsOf(o));
+    if (p.edits || p.settings) detail += ". Changed since Analyse: Analyse again";
+    r.status += ". " + detail;
+  } catch (const store::StoreError& e) {
+    r.status = e.what();  // a named store error (damaged or newer manifest) replaces the state label
+  }
+  return r;
+}
+
+std::wstring utf8ToWide(const std::string& s) {
+  if (s.empty()) return std::wstring(1, L'\0');
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) refuse("the text could not be converted for drawing");
+  std::wstring w(static_cast<std::size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+  w.push_back(L'\0');  // DRAWBOT expects a terminated string
+  return w;
+}
+
+// Draws one line of text into the row (window coordinates from PF_EffectWindowInfo). Every DRAWBOT object is released.
+void drawSurfaceText(PF_InData* in, const PF_EventExtra* ev, const std::string& text) {
+  SuiteRef<PF_EffectCustomUISuite2> cui(in->pica_basicP, kPFEffectCustomUISuite, kPFEffectCustomUISuiteVersion2);
+  SuiteRef<DRAWBOT_DrawbotSuite1> db(in->pica_basicP, kDRAWBOT_DrawSuite, kDRAWBOT_DrawSuite_Version1);
+  SuiteRef<DRAWBOT_SupplierSuite1> sup(in->pica_basicP, kDRAWBOT_SupplierSuite, kDRAWBOT_SupplierSuite_Version1);
+  SuiteRef<DRAWBOT_SurfaceSuite2> surf(in->pica_basicP, kDRAWBOT_SurfaceSuite, kDRAWBOT_SurfaceSuite_Version2);
+  if (!cui || !db || !sup || !surf) refuse("the custom UI drawing suites are unavailable in this After Effects build");
+
+  DRAWBOT_DrawRef dr = nullptr;
+  if (cui->PF_GetDrawingReference(ev->contextH, &dr) != PF_Err_NONE || !dr) refuse("no drawing reference for the Motion Align 2 row");
+  DRAWBOT_SupplierRef supRef = nullptr;
+  DRAWBOT_SurfaceRef surfRef = nullptr;
+  if (db->GetSupplier(dr, &supRef) != 0 || db->GetSurface(dr, &surfRef) != 0) refuse("DRAWBOT supplier or surface is unavailable");
+
+  float fontSize = 12.0f;
+  if (sup->GetDefaultFontSize(supRef, &fontSize) != 0) refuse("DRAWBOT default font size is unavailable");
+  DRAWBOT_ColorRGBA color{0.92f, 0.92f, 0.92f, 1.0f};
+  DRAWBOT_BrushRef brush = nullptr;
+  if (sup->NewBrush(supRef, &color, &brush) != 0 || !brush) refuse("DRAWBOT brush is unavailable");
+  Defer dBrush([&] { sup->ReleaseObject(reinterpret_cast<DRAWBOT_ObjectRef>(brush)); });
+  DRAWBOT_FontRef font = nullptr;
+  if (sup->NewDefaultFont(supRef, fontSize, &font) != 0 || !font) refuse("DRAWBOT font is unavailable");
+  Defer dFont([&] { sup->ReleaseObject(reinterpret_cast<DRAWBOT_ObjectRef>(font)); });
+
+  const PF_UnionableRect& r = ev->effect_win.current_frame;
+  const float width = static_cast<float>(r.right - r.left) - 12.0f;
+  if (width <= 0.0f) return;
+  DRAWBOT_PointF32 origin{static_cast<float>(r.left) + 6.0f, static_cast<float>(r.top) + fontSize + 4.0f};
+  const std::wstring w = utf8ToWide(text);
+  if (surf->DrawString(surfRef, brush, font, reinterpret_cast<const A_UTF16Char*>(w.c_str()), &origin, kDRAWBOT_TextAlignment_Left,
+                       kDRAWBOT_TextTruncation_PathEllipsis, width) != 0)
+    refuse("DRAWBOT could not draw the Motion Align 2 row");
+}
+
+// PF_Cmd_EVENT. Only PF_Event_DRAW on the Status and Results rows is handled; errors are shown in the row, never thrown
+// to the host.
+PF_Err handleEvent(PF_InData* in, PF_OutData* out, void* extra) {
+  (void)out;
+  PF_EventExtra* e = static_cast<PF_EventExtra*>(extra);
+  if (!e || e->e_type != PF_Event_DRAW) return PF_Err_NONE;
+  const A_long index = e->effect_win.index;
+  if (index != ma2::kParamStatus && index != ma2::kParamResults) return PF_Err_NONE;
+  captureIdentity(in);  // section B: identifiers and Follow visibility, disposed before the draw
+  try {
+    const SurfaceText t = surfaceText(in);
+    drawSurfaceText(in, e, index == ma2::kParamStatus ? t.status : t.results);
+    e->evt_out_flags |= PF_EO_HANDLED_EVENT;
+  } catch (const std::exception& ex) {
+    try {
+      drawSurfaceText(in, e, std::string("Motion Align 2: ") + ex.what());
+      e->evt_out_flags |= PF_EO_HANDLED_EVENT;
+    } catch (...) {
+    }
+  } catch (...) {
+  }
+  return PF_Err_NONE;
 }
 
 // ======================================================================================================================
