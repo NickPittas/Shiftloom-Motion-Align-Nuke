@@ -6,8 +6,11 @@
 // (store/ResultStore.h). Render reads only the saved snapshot, verifies every input it needs, and reconstructs with
 // engine/perf/Reconstruction.h. Render never writes parameters and never runs a new analysis.
 //
-// Refused by name in this build (no fake success, no fallback): Follow Performance (the face runtime and the app's
-// tools folder are not located by this bundle) and RIFE sampling (needs the RIFE client and slot storage).
+// Follow Performance and RIFE sampling are connected. The face worker and the RIFE worker come from the bundle's
+// Contents/Resources/tools folder; the RIFE client uses the app's data folder; synthesized samples are staged in the
+// publication job and read back from the verified generation at render. A missing resource is refused by name, with no
+// fallback.
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -15,17 +18,31 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <map>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include "OfxCommon.h"
 #include "engine/perf/Analysis.h"
 #include "engine/perf/Dispatch.h"
+#include "engine/perf/Face.h"
 #include "engine/perf/Reconstruction.h"
+#include "engine/perf/RifeBinding.h"
+#include "framerepair/Rife.h"
 #include "store/ResultStore.h"
 
 namespace ofx = shiftloom::ofx;
@@ -119,8 +136,7 @@ std::int64_t parseInteger(const std::string& text, const char* what) {
 }
 
 // Pairs: one `target:source` per line, unbounded. Empty lines are ignored.
-void parsePairs(const std::string& text, std::vector<perf::Anchor>& anchors,
-                std::vector<std::pair<std::int64_t, std::int64_t>>& normalised) {
+void parsePairs(const std::string& text, std::vector<perf::Anchor>& anchors) {
   std::size_t start = 0;
   int line = 0;
   while (start <= text.size()) {
@@ -136,10 +152,31 @@ void parsePairs(const std::string& text, std::vector<perf::Anchor>& anchors,
       const std::int64_t t = parseInteger(row.substr(0, colon), "Pairs target");
       const std::int64_t s = parseInteger(row.substr(colon + 1), "Pairs source");
       anchors.push_back(perf::Anchor{t, s});
-      normalised.emplace_back(t, s);
     }
     if (end == text.size()) break;
     start = end + 1;
+  }
+}
+
+// Same rules as the engine's anchor resolution (engine/perf/Timing.cpp): sorted by Target, identical duplicates collapsed,
+// conflicting duplicates and a decreasing Source refused with the app's wording. Used for both the solve and the identity.
+void normalisePairs(const std::vector<perf::Anchor>& raw, std::vector<perf::Anchor>& out) {
+  std::vector<perf::Anchor> sorted = raw;
+  std::stable_sort(sorted.begin(), sorted.end(), [](const perf::Anchor& a, const perf::Anchor& b) { return a.target < b.target; });
+  out.clear();
+  for (const perf::Anchor& pin : sorted) {
+    if (!out.empty() && out.back().target == pin.target) {
+      if (out.back().source != pin.source) {
+        fail("conflicting anchors on Target frame " + std::to_string(pin.target) + ": " + std::to_string(out.back().source) +
+             " and " + std::to_string(pin.source));
+      }
+      continue;
+    }
+    if (!out.empty() && pin.source < out.back().source) {
+      fail("anchors decrease on Source: frame " + std::to_string(pin.target) + " follows frame " +
+           std::to_string(out.back().target));
+    }
+    out.push_back(pin);
   }
 }
 
@@ -217,7 +254,10 @@ SnapshotInputs snapshotInputs(const Controls& raw) {
     ctl.holdFrame = 0;
   }
   SnapshotInputs out;
-  parsePairs(ctl.pairsText, out.anchors, out.edits.pairs);
+  std::vector<perf::Anchor> parsed;
+  parsePairs(ctl.pairsText, parsed);
+  normalisePairs(parsed, out.anchors);
+  for (const perf::Anchor& a : out.anchors) out.edits.pairs.emplace_back(a.target, a.source);
   out.edits.holdEnabled = ctl.holdEnabled;
   out.edits.holdFrame = ctl.holdEnabled ? ctl.holdFrame : 0;
   out.holdEnabled = ctl.holdEnabled;
@@ -560,29 +600,148 @@ class HostReader final : public perf::FrameReader {
   Host& h_;
 };
 
-// Analysis-time identity: records each evaluated input into the publication job.
+// Analysis-time identity: records each evaluated input into the publication job. verify() re-checks a later read of the
+// same input against the digest recorded here (the sampling stage refuses a Source frame that changed since staging).
 class RecordingIdentity final : public perf::InputIdentity {
  public:
   RecordingIdentity(Host& h, store::PublishJob& job) : h_(h), job_(job) {}
   bool record(perf::Role role, std::int64_t frame, const perf::Picture& picture, std::string& error) override {
     try {
       const store::InputKey key{toStoreRole(role), frame, kViewName};
-      job_.recordInput(key, pictureReader(h_, picture, role, frame));
+      recorded_[{static_cast<int>(role), frame}] = job_.recordInput(key, pictureReader(h_, picture, role, frame));
       return true;
     } catch (const std::exception& e) {
       error = e.what();
       return false;
     }
   }
-  bool verify(perf::Role, std::int64_t, const perf::Picture&) override {
-    // Analysis never verifies; render uses RenderIdentity.
-    return false;
+  bool verify(perf::Role role, std::int64_t frame, const perf::Picture& picture) override {
+    const auto known = recorded_.find({static_cast<int>(role), frame});
+    if (known == recorded_.end()) return false;
+    const store::InputKey key{toStoreRole(role), frame, kViewName};
+    return store::digestInput(key, pictureReader(h_, picture, role, frame)) == known->second;
   }
 
  private:
   Host& h_;
   store::PublishJob& job_;
+  std::map<std::pair<int, std::int64_t>, store::Digest> recorded_;
 };
+
+// Name of the payload that holds one synthesized sample. Slot indices are the engine's (SampledRow::index).
+std::string slotName(std::uint32_t slot) { return "slot-" + std::to_string(slot) + ".bin"; }
+
+// Analysis-time sample storage: each synthesized picture becomes a payload of the publication job. reserve() checks the
+// bytes against the free space of the results root before the RIFE worker opens. Reads are not used during analysis.
+class PublishSlots final : public perf::SlotStore {
+ public:
+  PublishSlots(store::PublishJob& job, const std::string& root) : job_(job), root_(root) {}
+  bool reserve(std::uint64_t bytes, std::string& error) override {
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::u8path(root_);
+    while (!std::filesystem::exists(p, ec) && p.has_parent_path() && p.parent_path() != p) p = p.parent_path();
+    if (ec) {
+      error = "unavailable";
+      return false;
+    }
+    const std::filesystem::space_info info = std::filesystem::space(p, ec);
+    if (ec) {
+      error = "unavailable";
+      return false;
+    }
+    if (info.available < bytes) {
+      error = "insufficient";
+      return false;
+    }
+    return true;
+  }
+  bool put(std::uint32_t slot, const std::uint8_t* bytes, std::size_t size, std::string& error) override {
+    try {
+      job_.addPayload(slotName(slot), bytes, size);
+      return true;
+    } catch (const std::exception& e) {
+      error = e.what();
+      return false;
+    }
+  }
+  bool get(std::uint32_t, std::vector<std::uint8_t>&, std::string& error) override {
+    error = "analysis storage is write-only";
+    return false;
+  }
+
+ private:
+  store::PublishJob& job_;
+  std::string root_;
+};
+
+// Render-time sample storage: the saved sample payloads of the one output being rendered, already verified against
+// the manifest by verifyForRender. Read-only; render never writes.
+class RecordedSlots final : public perf::SlotStore {
+ public:
+  RecordedSlots(const store::OutputRecord& record, const std::vector<std::vector<std::uint8_t>>& files)
+      : record_(record), files_(files) {}
+  bool reserve(std::uint64_t, std::string& error) override {
+    error = "read-only";
+    return false;
+  }
+  bool put(std::uint32_t, const std::uint8_t*, std::size_t, std::string& error) override {
+    error = "read-only";
+    return false;
+  }
+  bool get(std::uint32_t slot, std::vector<std::uint8_t>& bytes, std::string& error) override {
+    const std::string name = slotName(slot);
+    for (std::size_t i = 0; i < record_.files.size() && i < files_.size(); ++i) {
+      if (record_.files[i] == name) {
+        bytes = files_[i];
+        return true;
+      }
+    }
+    error = "saved sample is not part of this result";
+    return false;
+  }
+
+ private:
+  const store::OutputRecord& record_;
+  const std::vector<std::vector<std::uint8_t>>& files_;
+};
+
+// Resolves the packaged tools folder: <bundle>/Contents/Resources/tools, the same layout Frame Repair uses. The address
+// of this function identifies the module, so the lookup does not depend on the working directory or the host program.
+// Empty when the bundle cannot be located.
+std::string bundleToolsFolder() {
+  std::filesystem::path binary;
+#ifdef _WIN32
+  HMODULE handle = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&bundleToolsFolder), &handle) != 0) {
+    constexpr DWORD kCapacity = 32768;
+    std::wstring buffer(kCapacity, L'\0');
+    const DWORD length = GetModuleFileNameW(handle, buffer.data(), kCapacity);
+    // A length at capacity means the module path was truncated: the bundle is not located.
+    if (length > 0 && length < kCapacity) binary = std::filesystem::path(std::wstring(buffer.data(), length));
+  }
+#else
+  Dl_info info{};
+  if (dladdr(reinterpret_cast<void*>(&bundleToolsFolder), &info) != 0 && info.dli_fname != nullptr) {
+    binary = std::filesystem::path(info.dli_fname);
+  }
+#endif
+  if (binary.empty()) return std::string();
+  return (binary.parent_path().parent_path() / "Resources" / "tools").u8string();
+}
+
+// A required packaged file. Refuses by name when the tools folder or the file is missing: there is no fallback.
+std::string requiredTool(const std::string& tools, const char* name) {
+  std::error_code ec;
+  const std::filesystem::path p = std::filesystem::u8path(tools) / name;
+  if (tools.empty() || !std::filesystem::is_regular_file(p, ec)) {
+    fail(std::string("Shiftloom Motion Align: ") + name + " is missing from the bundle's Resources/tools folder.");
+  }
+  return p.u8string();
+}
+
+// The app's per-user data folder (SHIFTLOOM_DATA_DIR, else the app default). Holds the RIFE profiles and face runtime.
+std::string dataDirectory() { return shiftloom::fr::defaultDataDir().u8string(); }
 
 // Render-time identity: the full frame must still match the digest recorded in the active manifest.
 class RenderIdentity final : public perf::InputIdentity {
@@ -684,23 +843,53 @@ perf::Timeline buildTimeline(const Clip& clip, perf::Role role) {
   return t;
 }
 
+// One output per Target row. Each output lists exactly what its render reads (mirrors engine/perf/Reconstruction.cpp
+// renderRow): the Target, the Match mask when connected, the donor Source frames, and for a synthesized sample its
+// saved payload. The analysis payload is always first.
 std::vector<store::OutputRecord> outputsFor(const perf::Analysis& an, bool mask) {
+  if (an.sampled && an.samples.rows.size() != an.recipes.size()) fail("analysis sample rows do not match the Target rows");
   std::vector<store::OutputRecord> outputs;
   outputs.reserve(an.recipes.size());
-  for (const perf::Recipe& recipe : an.recipes) {
+  for (std::size_t row = 0; row < an.recipes.size(); ++row) {
+    const perf::Recipe& recipe = an.recipes[row];
     store::OutputRecord rec;
     rec.frame = recipe.targetFrame;
     rec.view = kViewName;
     rec.state = store::OutputState::Resolved;
     rec.required.push_back(store::InputKey{store::Role::Target, recipe.targetFrame, kViewName});
-    const std::size_t donorCount = recipe.method == 2 ? 2 : 1;
-    for (std::size_t k = 0; k < donorCount; ++k) {
-      const std::uint32_t idx = recipe.donorIndex[k];
-      if (idx >= an.donorFrames.size()) fail("analysis donor index out of range");
-      rec.required.push_back(store::InputKey{store::Role::Source, an.donorFrames[idx], kViewName});
+    const auto needSource = [&rec](std::int64_t frame) {
+      const store::InputKey key{store::Role::Source, frame, kViewName};
+      if (std::find(rec.required.begin(), rec.required.end(), key) == rec.required.end()) rec.required.push_back(key);
+    };
+    if (!an.sampled) {
+      const std::size_t donorCount = recipe.method == 2 ? 2 : 1;
+      for (std::size_t k = 0; k < donorCount; ++k) {
+        const std::uint32_t idx = recipe.donorIndex[k];
+        if (idx >= an.donorFrames.size()) fail("analysis donor index out of range");
+        needSource(an.donorFrames[idx]);
+      }
+    } else {
+      // A held row renders its active row's sample (renderRow).
+      perf::SampledRow sample = an.samples.rows[row];
+      if (sample.op == perf::SampleOpKind::Hold) {
+        if (sample.index >= an.samples.rows.size()) fail("analysis hold row is out of range");
+        sample = an.samples.rows[sample.index];
+      }
+      if (sample.op == perf::SampleOpKind::Direct) {
+        if (sample.index >= an.donorFrames.size()) fail("analysis donor index out of range");
+        needSource(an.donorFrames[sample.index]);
+      } else if (sample.op == perf::SampleOpKind::Between) {
+        if (sample.index >= an.samples.slots.size()) fail("analysis sample index out of range");
+        const perf::Slot& slot = an.samples.slots[sample.index];
+        needSource(slot.proof[0].graph);
+        needSource(slot.proof[1].graph);
+        rec.files.push_back(slotName(sample.index));
+      } else {
+        fail("analysis sample operation is not supported");
+      }
     }
     if (mask) rec.required.push_back(store::InputKey{store::Role::Mask, recipe.targetFrame, kViewName});
-    rec.files.push_back(kAnalysisFile);
+    rec.files.insert(rec.files.begin(), kAnalysisFile);
     outputs.push_back(std::move(rec));
   }
   return outputs;
@@ -782,10 +971,6 @@ std::string resultsRoot(const std::string& folder) {
 
 void runAnalyse(const ofx::OfxCommon& c, void* instance) {
   const Controls ctl = readControls(c, instance);
-  if (ctl.followPerformance) {
-    setStatus(c, instance, "Follow Performance is not available in this build: its face runtime and the app's tools folder are not located by this bundle. Turn Follow Performance off.");
-    return;
-  }
   std::atomic<bool> cancelled{false};
   std::atomic<float> fraction{0.0f};
   ofx::ProgressScope progress;
@@ -807,24 +992,43 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
 
     const SnapshotInputs in = snapshotInputs(ctl);
     const bool maskConnected = h.mask.connected;
+    const bool fractional = ctl.followPerformance && ctl.sampling != 0;
+    std::string toolsDir;
+    if (ctl.followPerformance) {
+      toolsDir = bundleToolsFolder();
+      if (toolsDir.empty()) fail("Shiftloom Motion Align: the bundle's Resources/tools folder could not be located.");
+    }
     perf::Request request;
-    request.settings.followPerformance = false;
+    request.settings.followPerformance = ctl.followPerformance;
     request.settings.detectCuts = ctl.detectCuts;
     request.settings.wholeFrames = ctl.wholeFrames;
     request.settings.matchMask = maskConnected;
     request.settings.performance.priority = ctl.priority == 1 ? perf::Priority::Lips : perf::Priority::Face;
     request.settings.performance.anchors = in.anchors;
     if (in.holdEnabled) request.settings.performance.holdAfter = in.holdFrame;
-    request.settings.performance.sampling = perf::Sampling::Whole;
+    request.settings.performance.sampling =
+        !fractional ? perf::Sampling::Whole : ctl.sampling == 2 ? perf::Sampling::RifeCuda : perf::Sampling::RifeCpu;
     request.target = buildTimeline(h.target, perf::Role::Target);
     request.source = buildTimeline(h.source, perf::Role::Source);
 
-    store::PublishJob job(store::Kind::MotionAlign, resultsRoot(ctl.resultsFolder));
+    const std::string root = resultsRoot(ctl.resultsFolder);
+    store::PublishJob job(store::Kind::MotionAlign, root);
     HostReader reader(h);
     RecordingIdentity identity(h, job);
+    PublishSlots slots(job, root);
     perf::Hooks hooks;
     hooks.reader = &reader;
     hooks.identity = &identity;
+    hooks.slots = &slots;
+    if (ctl.followPerformance) {
+      // Face worker and its provisioning are resolved here; the engine verifies the runtime and refuses by name.
+      request.face = perf::appFaceProvision(dataDirectory(), toolsDir, job.scratchDirectory());
+      requiredTool(toolsDir, "motion_align_face.py");
+      requiredTool(toolsDir, "motion-align-face-lock.txt");
+    }
+    if (fractional) {
+      hooks.rife = perf::makeRifeFactory(dataDirectory(), requiredTool(toolsDir, "rife_worker.py"));
+    }
     hooks.cancelled = [&cancelled]() { return cancelled.load(); };
     hooks.progress = [&fraction](perf::Stage, float f) { fraction.store(f); };
 
@@ -942,10 +1146,11 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
         fail(store::renderFailureText(store::Kind::MotionAlign, frame, store::Reason::DamagedRecord));
       }
       RenderIdentity identity(h, m);
+      RecordedSlots slots(*rr.record, rr.files);
       perf::RenderSources sources;
       sources.reader = &reader;
       sources.identity = &identity;
-      sources.slots = nullptr;
+      sources.slots = &slots;
       sources.cancelled = [&cancelled]() { return cancelled.load(); };
       perf::Failure failure;
       const perf::Status st = perf::render(analysis, frame, sources, picture, failure);
