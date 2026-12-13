@@ -709,35 +709,26 @@ OfxStatus classifyChange(const OfxCommon& common, OfxPropertySetHandle inArgs,
 
   out = ChangeInfo();
 
+  // Every required read is checked: any non-OK status, including
+  // kOfxStatErrUnknown for a missing property, is propagated before any
+  // callback runs. Only successfully read values are classified.
   std::string type;
   status = getPropString(common, inArgs, kOfxPropType, type);
-  if (status != kOfxStatOK) {
-    // A missing type property stays a non-parameter change; a real failure
-    // propagates instead of being silently swallowed.
-    if (status != kOfxStatErrUnknown) return status;
-  } else {
-    out.isParameter = type == kOfxTypeParameter ||
-                      type == kOfxTypeParameterInstance;
-  }
+  if (status != kOfxStatOK) return status;
+  out.isParameter = type == kOfxTypeParameter ||
+                    type == kOfxTypeParameterInstance;
 
-  // Name is optional; absence leaves it empty.
   std::string name;
-  if (getPropString(common, inArgs, kOfxPropName, name) == kOfxStatOK) {
-    out.name = name;
-  }
+  status = getPropString(common, inArgs, kOfxPropName, name);
+  if (status != kOfxStatOK) return status;
+  out.name = name;
 
   std::string reason;
   status = getPropString(common, inArgs, kOfxPropChangeReason, reason);
-  if (status != kOfxStatOK) {
-    // Unknown reason leaves every flag false: an unknown or missing reason is
-    // not a positively identified user edit and is never forwarded. A real
-    // failure propagates.
-    if (status != kOfxStatErrUnknown) return status;
-  } else {
-    out.userEdited = reason == kOfxChangeUserEdited;
-    out.pluginEdited = reason == kOfxChangePluginEdited;
-    out.timeChanged = reason == kOfxChangeTime;
-  }
+  if (status != kOfxStatOK) return status;
+  out.userEdited = reason == kOfxChangeUserEdited;
+  out.pluginEdited = reason == kOfxChangePluginEdited;
+  out.timeChanged = reason == kOfxChangeTime;
   return kOfxStatOK;
 }
 
@@ -769,14 +760,13 @@ OfxStatus dispatchAction(OfxCommon& common, const EffectCallbacks& cb,
     if (cb.describeInContext == nullptr) return kOfxStatReplyDefault;
     // The context being described arrives on inArgs as
     // kOfxImageEffectPropContext.
-    // The context property is required: a read failure propagates rather
-    // than describing blind with an empty context.
+    // The context property is required and always read with a checked call:
+    // a null inArgs (kOfxStatErrBadHandle) or a missing/invalid property
+    // propagates before the callback runs, never describing blind.
     std::string context;
-    if (inArgs != nullptr) {
-      const OfxStatus contextStatus =
-          getPropString(common, inArgs, kOfxImageEffectPropContext, context);
-      if (contextStatus != kOfxStatOK) return contextStatus;
-    }
+    const OfxStatus contextStatus =
+        getPropString(common, inArgs, kOfxImageEffectPropContext, context);
+    if (contextStatus != kOfxStatOK) return contextStatus;
     return cb.describeInContext(common, const_cast<void*>(handle), context.c_str());
   }
   if (std::strcmp(action, kOfxActionCreateInstance) == 0) {
