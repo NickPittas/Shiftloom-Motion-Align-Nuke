@@ -14,6 +14,11 @@ std::string canonicalEdits(const Edits& edits);
 bool validPayloadName(const std::string& name);
 bool validUuid(const std::string& value);
 
+// Product-specific structural rules for one output record (F-4/M-3 evidence floor), shared by
+// publication (checkSnapshot) and restore (parseManifest) so incomplete evidence can never succeed.
+// nullptr = structurally complete; otherwise the reason. See SERIALIZATION.md.
+const char* outputStructureError(Kind kind, bool maskConnected, const OutputRecord& o);
+
 inline std::filesystem::path fromUtf8(const std::string& s) { return std::filesystem::u8path(s); }
 
 std::string newUuid();

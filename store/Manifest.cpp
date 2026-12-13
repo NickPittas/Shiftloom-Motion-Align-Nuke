@@ -2,7 +2,9 @@
 #include "store/Internal.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
+#include <set>
 
 namespace shiftloom::store {
 namespace {
@@ -133,9 +135,63 @@ std::string canonicalEdits(const Edits& edits) {
 
 bool validPayloadName(const std::string& name) {
   if (name.empty() || name.size() > 200 || name.front() == '.' || name.back() == '.') return false;
-  return std::all_of(name.begin(), name.end(), [](char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-  });
+  if (!std::all_of(name.begin(), name.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+      }))
+    return false;
+  // Windows reserved device basenames are refused case-insensitively, with or without extension
+  // (CON.bin, COM1.dat, NUL ...). Trailing spaces are stripped first: Win32 name resolution ignores them.
+  std::string base = name;
+  while (!base.empty() && base.back() == ' ') base.pop_back();
+  const std::size_t dot = base.find('.');
+  if (dot != std::string::npos) base.erase(dot);
+  std::string upper;
+  upper.reserve(base.size());
+  for (char c : base) upper += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  if (upper == "CON" || upper == "PRN" || upper == "AUX" || upper == "NUL" || upper == "CONOUT$" || upper == "CONIN$")
+    return false;
+  if (upper.size() == 4 && (upper.compare(0, 3, "COM") == 0 || upper.compare(0, 3, "LPT") == 0)) {
+    const char digit = upper[3];
+    if (digit >= '0' && digit <= '9') return false;
+  }
+  return true;
+}
+
+const char* outputStructureError(Kind kind, bool maskConnected, const OutputRecord& o) {
+  for (const InputKey& key : o.required) {
+    if (key.view != o.view) return "required input view does not match the output view";
+    if (kind == Kind::FrameRepair) {
+      if (key.role != Role::Source) return "Frame Repair requires only Source inputs";
+    } else if (key.role == Role::Mask && !maskConnected) {
+      return "mask input recorded without a mask";
+    }
+  }
+  for (std::size_t i = 0; i < o.required.size(); ++i)
+    for (std::size_t j = i + 1; j < o.required.size(); ++j)
+      if (o.required[i] == o.required[j]) return "duplicate required input";
+  const auto has = [&](Role role, std::int64_t frame) {
+    return std::any_of(o.required.begin(), o.required.end(),
+                       [&](const InputKey& k) { return k.role == role && k.frame == frame; });
+  };
+  if (kind == Kind::FrameRepair) {
+    // An unrepairable frame stays a legitimate passthrough: no donors or payload are required.
+    if (o.state != OutputState::Resolved) return nullptr;
+    if (!has(Role::Source, o.frame)) return "a repaired frame must require its own Source frame";
+    std::set<std::int64_t> donors;
+    for (const InputKey& key : o.required)
+      if (key.role == Role::Source && key.frame != o.frame) donors.insert(key.frame);
+    if (donors.size() < 2) return "a repaired frame must require two distinct bracketing Source donors";
+    if (o.files.empty()) return "a repaired frame must carry its saved payload";
+  } else {
+    if (!has(Role::Target, o.frame)) return "a Motion Align frame must require its own Target frame";
+    if (maskConnected && !std::any_of(o.required.begin(), o.required.end(),
+                                      [](const InputKey& k) { return k.role == Role::Mask; }))
+      return "a masked Motion Align frame must require its mask";
+    if (o.state == OutputState::Resolved &&
+        !std::any_of(o.required.begin(), o.required.end(), [](const InputKey& k) { return k.role == Role::Source; }))
+      return "a resolved Motion Align frame must require at least one Source donor";
+  }
+  return nullptr;
 }
 
 bool validUuid(const std::string& v) {
@@ -297,6 +353,7 @@ Manifest parseManifest(const std::string& text) {
     if (!detail::validPayloadName(f.name)) damaged();
     m.files.push_back(std::move(f));
   }
+  std::set<std::pair<std::int64_t, std::string>> seen;
   for (std::size_t n = r.count(25); n > 0; --n) {
     OutputRecord o;
     o.frame = r.i64();
@@ -317,6 +374,11 @@ Manifest parseManifest(const std::string& text) {
     const std::size_t size = r.count(1);
     const auto* p = reinterpret_cast<const std::uint8_t*>(r.take(size));
     o.recipe.assign(p, p + size);
+    // Restore enforces the same structural floor as publication: incomplete evidence never succeeds.
+    if (!seen.emplace(o.frame, o.view).second)
+      throw StoreError(Code::DamagedManifest, "result store: damaged saved record: duplicate output frame");
+    if (const char* why = detail::outputStructureError(m.kind, m.snapshot.maskConnected, o))
+      throw StoreError(Code::DamagedManifest, std::string("result store: damaged saved record: ") + why);
     m.snapshot.outputs.push_back(std::move(o));
   }
   if (r.at != r.end) damaged();

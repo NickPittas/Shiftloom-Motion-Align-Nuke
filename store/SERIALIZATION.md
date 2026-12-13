@@ -62,6 +62,14 @@ belong inside `switchManifest`.
   the mask frame(s) used. MA render verifies these for Unresolved records too.
 * At least one output must be `Resolved`, otherwise publication is refused.
 
+Structural enforcement (publication and restore both refuse otherwise): a resolved FR record must require its own
+`Source(frame)`, at least two distinct donor Source frames of the same view and at least one saved payload; a
+resolved MA record must require its own `Target(frame)` and at least one donor Source; with a mask connected, MA
+records must require their mask. Required inputs always share the output view, FR accepts only Source inputs,
+required keys are never duplicated, and (frame, view) outputs are unique. Unresolved FR records stay legitimate
+passthrough without donors or payload. Payload names additionally refuse Windows reserved device basenames
+(CON, PRN, AUX, NUL, CONOUT$, CONIN$, COM0–COM9, LPT0–LPT9), case-insensitive, with or without extension.
+
 Render: `parseManifest` the parameter (on `StoreError` report `renderFailureText(kind, frame, e.reason())`, using
 `Reason::DamagedRecord` when the reason is None), then `verifyForRender`. It reads only the record's `required`
 inputs; `Manifest::find` gives that list in advance for host pre-checkout. It never takes live settings or edits.

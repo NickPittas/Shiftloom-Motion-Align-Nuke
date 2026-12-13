@@ -176,24 +176,10 @@ void checkSnapshot(const Snapshot& s, const Manifest& m) {
   for (const OutputRecord& o : s.outputs) {
     if (!seen.emplace(o.frame, o.view).second) invalid("duplicate output frame");
     if (o.state != OutputState::Resolved && o.state != OutputState::Unresolved) invalid("unknown output state");
-    for (const InputKey& key : o.required) {
+    for (const InputKey& key : o.required)
       if (!findInput(m.inputs, key)) invalid("required input was not recorded");
-      if (key.role == Role::Mask && !s.maskConnected) invalid("mask input recorded as required without a mask");
-    }
-    const auto requires_ = [&](Role role) {
-      return std::any_of(o.required.begin(), o.required.end(),
-                         [&](const InputKey& k) { return k.role == role && k.view == o.view; });
-    };
-    if (m.kind == Kind::FrameRepair) {
-      const InputKey self{Role::Source, o.frame, o.view};
-      if (o.state == OutputState::Resolved && std::find(o.required.begin(), o.required.end(), self) == o.required.end())
-        invalid("a repaired frame must require its own Source frame");
-    } else {
-      const InputKey self{Role::Target, o.frame, o.view};
-      if (std::find(o.required.begin(), o.required.end(), self) == o.required.end())
-        invalid("a Motion Align frame must require its own Target frame");
-      if (s.maskConnected && !requires_(Role::Mask)) invalid("a masked Motion Align frame must require its mask");
-    }
+    // The same structural floor parseManifest enforces: incomplete evidence never reaches publication.
+    if (const char* why = detail::outputStructureError(m.kind, s.maskConnected, o)) invalid(why);
   }
 }
 
@@ -342,10 +328,16 @@ Manifest PublishJob::publish(const Snapshot& snapshot, const PublishCallbacks& c
 
   const fs::path staging = detail::fromUtf8(staging_);
   detail::flushDirectory(staging);
+  // Cancellation is rechecked immediately before the durable rename: cancelling here removes only this
+  // job's own staging folder and keeps the previous manifest active.
+  checkCancel();
   used_ = true;
   // From the rename on, the generation is immutable and is never removed, whatever fails afterwards.
   detail::renameDurable(staging, detail::fromUtf8(instanceDir_) / next.generationUuid, published_);
 
+  // After the rename a cancellation leaves the new generation unreferenced and the previous manifest
+  // active; the cancellation is still reported.
+  checkCancel();
   bool switched = false;
   std::string why;
   try {
