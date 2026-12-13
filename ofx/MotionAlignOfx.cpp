@@ -570,6 +570,9 @@ store::InputReader hostInputReader(Host& h) {
     const perf::Role role = toPerf(key.role);
     perf::Picture pic;
     pollHost(h);
+    // A cached cancellation stops the read immediately: an aborted host is never hashed or fed, so the
+    // store's own cancelled contract reports the abort instead of a hashing or InputsChanged outcome.
+    if (h.cancelled->load()) throw store::StoreError(store::Code::Cancelled, "result store: cancelled");
     readPicture(h, role, key.frame, pic);
     feedPicture(h, role, key.frame, pic, consumer);
   };
@@ -592,6 +595,12 @@ class HostReader final : public perf::FrameReader {
   bool read(perf::Role role, std::int64_t frame, perf::Picture& out, std::string& error) override {
     try {
       pollHost(h_);
+      // A cached cancellation stops the read before the host is touched. The engine classifies a failed
+      // read through its own cancelled hook, so this stays a cancellation, never a genuine failure.
+      if (h_.cancelled->load()) {
+        error = "cancelled";
+        return false;
+      }
       readPicture(h_, role, frame, out);
       return true;
     } catch (const std::exception& e) {
