@@ -4,6 +4,7 @@
 # Windows x64 / MSVC only. The Adobe SDK is never copied into git: it is consumed only from the explicit
 # -DSHIFTLOOM_AE_SDK_DIR=<...>/AfterEffectsSDK directory (the one that contains Examples/). No global SDK search.
 # The effect links the shared Motion Align performance port, the Frame Repair core (RIFE client) and the result store.
+# Worker-script staging (plan R3.1 T21): see cmake/AfterEffectsResources.cmake and SHIFTLOOM_AE_TOOLS_DIR.
 
 if(NOT SHIFTLOOM_BUILD_AE_MOTION_ALIGN2)
   message(WARNING "cmake/AfterEffectsMotionAlign2.cmake was included while SHIFTLOOM_BUILD_AE_MOTION_ALIGN2 is OFF")
@@ -79,3 +80,16 @@ unset(_ma2_gen)
 unset(_ma2_rr)
 unset(_ma2_rrc)
 unset(_ma2_rc)
+
+# Packaged layout (plan R3.1 T21): the .aex lands in one staging directory under the build tree (outside git), shared
+# with Frame Repair when that target is also enabled. Motion Align 2 resolves its worker scripts under tools/ beside
+# the .aex (tools/rife_worker.py, tools/motion_align_face.py, tools/motion-align-face-lock.txt); MotionAlign2AE.cpp
+# is owned by a separate writer that removes the SHIFTLOOM_TOOLS_DIR environment dependency and resolves the same
+# tools/ location module-relatively. No runtime dependency on the build directory: wherever the .aex is installed,
+# the tools/ directory must travel with it (SHIFTLOOM_AE_TOOLS_DIR empty = compile-only build with a warning).
+set(_ma2_ae_staging_dir "${CMAKE_BINARY_DIR}/staging/AfterEffects")
+include(${CMAKE_CURRENT_LIST_DIR}/AfterEffectsResources.cmake)
+shiftloom_ae_set_output_dirs(ShiftloomMotionAlign2AE "${_ma2_ae_staging_dir}")
+shiftloom_ae_stage_tools(ShiftloomMotionAlign2AE "${_ma2_ae_staging_dir}"
+  tools/rife_worker.py tools/motion_align_face.py tools/motion-align-face-lock.txt)
+unset(_ma2_ae_staging_dir)

@@ -6,6 +6,7 @@
 #
 # The Adobe SDK is never copied into git. It is consumed only from the explicit -DSHIFTLOOM_AE_SDK_DIR=<...>/AfterEffectsSDK
 # directory (the one that contains Examples/). No global SDK search is performed.
+# Worker-script staging (plan R3.1 T21): see cmake/AfterEffectsResources.cmake and SHIFTLOOM_AE_TOOLS_DIR.
 
 if(NOT SHIFTLOOM_BUILD_AE_FRAME_REPAIR)
   message(WARNING "cmake/AfterEffectsFrameRepair.cmake was included while SHIFTLOOM_BUILD_AE_FRAME_REPAIR is OFF")
@@ -86,3 +87,14 @@ unset(_fr_ae_gen)
 unset(_fr_ae_rr)
 unset(_fr_ae_rrc)
 unset(_fr_ae_rc)
+
+# Packaged layout (plan R3.1 T21): the .aex lands in one staging directory under the build tree (outside git), shared
+# with Motion Align 2 when that target is also enabled. FrameRepairAE.cpp rifeWorkerPath() resolves the worker beside
+# the module itself: <aex dir>/rife_worker.py, so the script is staged flat beside the .aex. No runtime dependency on
+# the build directory: wherever the .aex is installed, the worker must travel with it (SHIFTLOOM_AE_TOOLS_DIR empty
+# = compile-only build with a warning).
+set(_fr_ae_staging_dir "${CMAKE_BINARY_DIR}/staging/AfterEffects")
+include(${CMAKE_CURRENT_LIST_DIR}/AfterEffectsResources.cmake)
+shiftloom_ae_set_output_dirs(ShiftloomFrameRepairAE "${_fr_ae_staging_dir}")
+shiftloom_ae_stage_tools(ShiftloomFrameRepairAE "${_fr_ae_staging_dir}" rife_worker.py)
+unset(_fr_ae_staging_dir)
