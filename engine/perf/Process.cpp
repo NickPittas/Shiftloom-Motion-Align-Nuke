@@ -253,7 +253,9 @@ struct Process::State {
             break;
           }
           if (r == 0) break;  // nothing readable: snapshot exhausted
-          const ssize_t got = read(err, buffer, sizeof buffer);
+          // Never request more than the remaining budget, so the final read cannot overshoot it.
+          const std::size_t want = std::min<std::size_t>(sizeof buffer, budget);
+          const ssize_t got = read(err, buffer, want);
           if (got < 0 && errno == EINTR) continue;  // interrupted: retry within the deadline
           if (got <= 0) break;  // EOF or error: no EOF dependency beyond this point
           n = static_cast<std::size_t>(got);
