@@ -1,13 +1,50 @@
-# Nuke OFX Frame Repair (plan R3.1 T9 stub; body owned by T18).
+# Nuke OFX Frame Repair bundle (plan R3.1 T18).
 #
-# Included from CMakeLists.txt only when SHIFTLOOM_BUILD_OFX_FRAME_REPAIR=ON (default OFF).
-# Linux and Windows OFX module (T18): it will link shiftloom_fr_core, shiftloom_store and
-# the shared OFX plumbing from cmake/OFX.cmake (T14). No sources, targets, artifacts or
-# host discovery live here.
+# Included from CMakeLists.txt only when SHIFTLOOM_BUILD_OFX_FRAME_REPAIR=ON (default OFF). It needs the
+# shared OpenFX plumbing (shiftloom_ofx_common, SHIFTLOOM_BUILD_OFX), the Frame Repair core
+# (shiftloom_fr_core, SHIFTLOOM_BUILD_FR_CORE) and the result store (shiftloom_store, SHIFTLOOM_BUILD_STORE).
+#
+# Output: ShiftloomFrameRepair.ofx.bundle/Contents/<arch>/ShiftloomFrameRepair.ofx, with <arch> Linux-x86-64
+# or Win64. The packaged RIFE worker is expected at Contents/Resources/tools/rife_worker.py (packaging step).
 
 if(NOT SHIFTLOOM_BUILD_OFX_FRAME_REPAIR)
   message(WARNING "cmake/OFXFrameRepair.cmake was included while SHIFTLOOM_BUILD_OFX_FRAME_REPAIR is OFF")
   return()
 endif()
 
-message(STATUS "OFX Frame Repair: T9 placeholder; T18 fills ofx/FrameRepair* in this file")
+foreach(_shiftloom_fr_required IN ITEMS shiftloom_ofx_common shiftloom_fr_core shiftloom_store)
+  if(NOT TARGET ${_shiftloom_fr_required})
+    message(FATAL_ERROR
+      "SHIFTLOOM_BUILD_OFX_FRAME_REPAIR=ON requires SHIFTLOOM_BUILD_OFX, SHIFTLOOM_BUILD_FR_CORE and "
+      "SHIFTLOOM_BUILD_STORE (missing target ${_shiftloom_fr_required}).")
+  endif()
+endforeach()
+
+if(WIN32)
+  set(_shiftloom_ofx_arch "Win64")
+else()
+  set(_shiftloom_ofx_arch "Linux-x86-64")
+endif()
+set(_shiftloom_ofx_bundle_dir
+  "${CMAKE_BINARY_DIR}/ShiftloomFrameRepair.ofx.bundle/Contents/${_shiftloom_ofx_arch}")
+
+add_library(shiftloom_ofx_frame_repair MODULE
+  ofx/FrameRepair/FrameRepairClips.cpp
+  ofx/FrameRepair/FrameRepairPlugin.cpp)
+
+set_target_properties(shiftloom_ofx_frame_repair PROPERTIES
+  PREFIX ""
+  SUFFIX ".ofx"
+  OUTPUT_NAME "ShiftloomFrameRepair"
+  POSITION_INDEPENDENT_CODE ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  LIBRARY_OUTPUT_DIRECTORY "${_shiftloom_ofx_bundle_dir}"
+  RUNTIME_OUTPUT_DIRECTORY "${_shiftloom_ofx_bundle_dir}")
+
+target_link_libraries(shiftloom_ofx_frame_repair PRIVATE
+  shiftloom_ofx_common
+  shiftloom_fr_core
+  shiftloom_store
+  ${CMAKE_DL_LIBS})
+shiftloom_ma_apply_policy(shiftloom_ofx_frame_repair)
