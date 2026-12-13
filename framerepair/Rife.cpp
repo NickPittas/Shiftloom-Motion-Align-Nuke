@@ -13,6 +13,7 @@
 #include <deque>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <set>
@@ -106,12 +107,212 @@ std::string errorText(const Json& event) {
   return "RIFE worker error [" + code + "]: " + message;
 }
 
-Clock::duration seconds(double s) {
-  return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
+// Exact port of Rust's Duration::try_from_secs_f64 (library/core/src/time.rs,
+// the try_from_secs! macro for f64): nearest nanosecond with ties-to-even, so
+// e.g. 0.00000000075 s is one nanosecond and 1e-20 s is zero. Returns false
+// for negative, NaN, infinity and anything at or beyond 2^64 seconds — the
+// inputs Rust refuses. The 128-bit products are kept as (high, low) 64-bit
+// halves so the code builds everywhere, MSVC included.
+void mul128(std::uint64_t a, std::uint64_t b, std::uint64_t& hi, std::uint64_t& lo) {
+  constexpr std::uint64_t kMask32 = 0xFFFFFFFFull;
+  const std::uint64_t a0 = a & kMask32, a1 = a >> 32, b0 = b & kMask32, b1 = b >> 32;
+  const std::uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+  const std::uint64_t mid = (p00 >> 32) + (p01 & kMask32) + (p10 & kMask32);
+  lo = (p00 & kMask32) | (mid << 32);
+  hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+bool secondsFromFloat(double s, std::uint64_t& secsOut, std::uint32_t& nanosOut) {
+  if (s < 0.0) return false;
+  std::uint64_t bits;
+  std::memcpy(&bits, &s, sizeof bits);
+  constexpr std::uint64_t kMantMask = (1ull << 52) - 1;
+  constexpr std::uint64_t kExpMask = (1ull << 11) - 1;
+  const std::uint64_t mant = (bits & kMantMask) | (1ull << 52);
+  const int exp = static_cast<int>((bits >> 52) & kExpMask) - 1023;
+  if (exp >= 64) return false;  // overflow, infinity or NaN
+  if (exp < -31) {  // below one nanosecond: cannot round up to it
+    secsOut = 0;
+    nanosOut = 0;
+    return true;
+  }
+  std::uint64_t hi = 0, lo = 0;
+  if (exp < 0) {
+    // Under one second: exact nanoseconds are 1e9 * mant * 2^(exp - 52).
+    mul128(mant, 1000000000ull, hi, lo);
+    const int k = 44 + exp;  // Rust's offset + exp; exact in 128 bits
+    hi = (hi << k) | (lo >> (64 - k));
+    lo <<= k;
+    std::uint64_t nanos = hi >> 32;  // the part above the 96-bit remainder
+    const bool msb = (hi >> 31) & 1;  // the remainder's half-ns bit
+    const bool tie = lo == 0 && (hi & 0x7FFFFFFFull) == 0 && msb;
+    if (msb && !(nanos % 2 == 0 && tie)) ++nanos;  // ties-to-even
+    if (nanos == 1000000000ull) {
+      secsOut = 1;
+      nanosOut = 0;
+    } else {
+      secsOut = 0;
+      nanosOut = static_cast<std::uint32_t>(nanos);
+    }
+    return true;
+  }
+  if (exp < 52) {
+    // Whole seconds plus a fraction; t is the mantissa's low (52 - exp) bits.
+    secsOut = mant >> (52 - exp);
+    const std::uint64_t t = (mant & ((1ull << (52 - exp)) - 1)) << exp;
+    mul128(t, 1000000000ull, hi, lo);
+    std::uint64_t nanos = (hi << 12) | (lo >> 52);  // the part above 2^52
+    const bool msb = (lo >> 51) & 1;
+    const bool tie = (lo & ((1ull << 52) - 1)) == (1ull << 51);
+    if (msb && !(nanos % 2 == 0 && tie)) ++nanos;
+    if (nanos == 1000000000ull) {
+      secsOut += 1;
+      nanosOut = 0;
+    } else {
+      nanosOut = static_cast<std::uint32_t>(nanos);
+    }
+    return true;
+  }
+  secsOut = mant << (exp - 52);  // no fractional part
+  nanosOut = 0;
+  return true;
+}
+
+// Total nanoseconds of a deadline given in seconds. Checked before any signed
+// narrowing: false for negative, non-finite or unrepresentable input, and for a
+// total above INT64_MAX ns (9223372036.9 s is refused, not narrowed). Shared by
+// the profile validation and every use, so a deadline is applied as validated.
+bool nanosFromSecs(double s, std::uint64_t& total) {
+  constexpr std::uint64_t kMaxInt64 = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  std::uint64_t secs = 0;
+  std::uint32_t nanos = 0;
+  if (!secondsFromFloat(s, secs, nanos) || secs > kMaxInt64 / 1000000000ull) return false;
+  total = secs * 1000000000ull + nanos;  // secs is at most kMaxInt64 / 1e9, so this cannot wrap
+  return total <= kMaxInt64;
+}
+
+// The phase deadline from ONE fresh instant: `now + secs`, with the addition
+// checked against that same instant before it is made. False when the value is
+// not a deadline or the sum is not representable from now.
+bool phaseDeadline(double secs, Clock::time_point& out) {
+  std::uint64_t total = 0;
+  if (!nanosFromSecs(secs, total) || total == 0) return false;
+  const Clock::duration d =
+      std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(total)));
+  if (d.count() <= 0) return false;  // zero after rounding to the clock's tick
+  const Clock::time_point now = Clock::now();
+  if (d > Clock::time_point::max() - now) return false;
+  out = now + d;
+  return true;
+}
+
+// A schema-2 unsigned field's literal as read from the raw record.
+struct UnsignedLiteral {
+  bool seen = false;
+  std::uint64_t value = 0;
+  std::size_t start = 0, end = 0;  // the literal's range, for substitution
+};
+
+// The name a raw JSON string token spells, decoded by the shared reader. False
+// when the token is not a valid string; the full parse refuses it later.
+bool memberName(const std::string& raw, std::string& name) {
+  try {
+    const Json s = Json::parse(raw);
+    if (s.type() != Json::Type::String) return false;
+    name = s.asString();
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+// Finds the top-level member `key` and reads its value as an exact unsigned
+// integer literal. The shared JSON layer holds signed 64-bit integers only,
+// so a literal above int64 max never reaches the parsed tree; `seen` marks
+// the literals this file must carry itself, and the range lets the caller
+// substitute them in the copy the shared parser sees. Nothing else is
+// touched: negative, fractional, exponent, string, boolean, null, array and
+// object values are left to the shared parser and the checks below, which
+// refuse them exactly as the app refuses them. A literal above u64 max, or one
+// with a leading zero, is refused here. Member names are decoded by the shared
+// JSON reader, so an escaped spelling of a key matches the same key.
+void findUnsignedMember(const std::string& t, const char* key, UnsignedLiteral& out) {
+  const std::string k(key);
+  const auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+  std::size_t i = 0;
+  int depth = 0;
+  while (i < t.size()) {
+    if (t[i] != '"') {
+      if (t[i] == '{' || t[i] == '[') ++depth;
+      else if (t[i] == '}' || t[i] == ']') --depth;
+      ++i;
+      continue;
+    }
+    std::size_t j = i + 1;
+    while (j < t.size() && t[j] != '"') {
+      if (t[j] == '\\') ++j;
+      ++j;
+    }
+    if (j >= t.size()) return;  // unterminated string: the parser refuses it
+    std::size_t b = i;
+    while (b > 0 && ws(t[b - 1])) --b;
+    const bool isKey = depth == 1 && b > 0 && (t[b - 1] == '{' || t[b - 1] == ',');
+    std::string name;
+    if (isKey && memberName(t.substr(i, j - i + 1), name) && name == k) {
+      std::size_t v = j + 1;
+      while (v < t.size() && ws(t[v])) ++v;
+      if (v >= t.size() || t[v] != ':') return;  // malformed: the parser refuses it
+      ++v;
+      while (v < t.size() && ws(t[v])) ++v;
+      if (v >= t.size() || t[v] < '0' || t[v] > '9') return;  // not a plain integer
+      // A token is "0" or starts with 1-9: a leading zero is refused before any substitution.
+      if (t[v] == '0' && v + 1 < t.size() && t[v + 1] >= '0' && t[v + 1] <= '9')
+        throw std::runtime_error("malformed record: leading zero in " + k);
+      std::size_t e = v;
+      std::uint64_t value = 0;
+      while (e < t.size() && t[e] >= '0' && t[e] <= '9') {
+        if (value > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(t[e] - '0')) / 10)
+          throw std::runtime_error("malformed record: number out of range");
+        value = value * 10 + static_cast<std::uint64_t>(t[e] - '0');
+        ++e;
+      }
+      // The token must end at a JSON delimiter; a fraction, exponent or other
+      // character is left to the parser, which refuses it, and is not substituted.
+      if (e < t.size() && !(ws(t[e]) || t[e] == ',' || t[e] == '}')) return;
+      out.seen = true;
+      out.value = value;
+      out.start = v;
+      out.end = e;
+      return;
+    }
+    i = j + 1;
+  }
 }
 
 RifeProfile parseProfile(const std::string& bytes, Backend backend) {
-  const Json r = Json::parse(bytes);
+  // Schema 2 declares grid and reserve as unsigned 64-bit. The shared JSON
+  // layer holds signed 64-bit integers only, so a literal above int64 max is
+  // read here from the raw record and substituted with 1 in the copy the
+  // shared parser sees; the parser still enforces the record's shape,
+  // duplicate keys, unknown fields and every other field's type, and the
+  // exact value comes from the raw scan.
+  UnsignedLiteral grid{}, reserve{};
+  findUnsignedMember(bytes, "max_padded_grid", grid);
+  findUnsignedMember(bytes, "reserve_bytes", reserve);
+  constexpr std::uint64_t kInt64Max = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+  std::string doctored;
+  const std::string* text = &bytes;
+  if ((grid.seen && grid.value > kInt64Max) || (reserve.seen && reserve.value > kInt64Max)) {
+    doctored = bytes;
+    // Substitute from the end backwards so the earlier range stays valid.
+    const UnsignedLiteral* first = &grid;
+    const UnsignedLiteral* second = &reserve;
+    if (first->start < second->start) std::swap(first, second);
+    for (const UnsignedLiteral* lit : {first, second})
+      if (lit->seen && lit->value > kInt64Max) doctored.replace(lit->start, lit->end - lit->start, "1");
+    text = &doctored;
+  }
+  const Json r = Json::parse(*text);
   static const std::set<std::string> fields = {
       "schema", "protocol", "adapter", "backend", "worker_sha256", "source_tree_sha256", "flownet_sha256",
       "runtime_lock_sha256", "manifest_sha256", "max_padded_grid", "open_deadline_secs", "request_deadline_secs",
@@ -129,18 +330,19 @@ RifeProfile parseProfile(const std::string& bytes, Backend backend) {
 
   RifeProfile p;
   p.backend = backend;
-  // Schema 2 declares grid and reserve as unsigned 64-bit. The shared JSON
-  // layer holds non-negative integers only (larger literals are refused at
-  // parse), so a non-negative integer is taken as-is without any signed
-  // narrowing; anything else is a malformed record.
-  auto positive = [&](const char* key) {
+  // Schema 2 declares grid and reserve as unsigned 64-bit. The exact value
+  // comes from the raw record when the literal was above int64 max; otherwise
+  // the parsed integer is taken as-is without any signed narrowing. Zero,
+  // negative and every non-integer are refused, as the app refuses them.
+  auto positive = [&](const char* key, const UnsignedLiteral& raw) {
+    if (raw.seen && raw.value > kInt64Max) return raw.value;
     const Json& v = r.at(key);
-    if (v.type() != Json::Type::Int || v.asInt() < 0)
+    if (v.type() != Json::Type::Int || v.asInt() <= 0)
       throw std::runtime_error("max_padded_grid and reserve_bytes must be above zero");
     return static_cast<std::uint64_t>(v.asInt());
   };
-  p.maxPaddedGrid = positive("max_padded_grid");
-  p.reserveBytes = positive("reserve_bytes");
+  p.maxPaddedGrid = positive("max_padded_grid", grid);
+  p.reserveBytes = positive("reserve_bytes", reserve);
   auto digest = [&](const char* key, Digest& out) {
     if (!parseDigest(r.find(key), out)) throw std::runtime_error(std::string(key) + " is not a 32-byte hex digest");
   };
@@ -150,22 +352,21 @@ RifeProfile parseProfile(const std::string& bytes, Backend backend) {
   digest("runtime_lock_sha256", p.runtimeLockSha256);
   digest("manifest_sha256", p.manifestSha256);
   // The app refuses zero, negative, non-finite and unrepresentable deadlines
-  // (Duration::try_from_secs_f64, is_zero, Instant::checked_add). The baseline
-  // is now and the only ceiling is representability from there — no arbitrary
-  // fraction of the clock.
+  // (Duration::try_from_secs_f64, is_zero, Instant::now().checked_add). The
+  // conversion is the app's own — nearest nanosecond, ties-to-even — so e.g.
+  // 0.00000000075 s is one nanosecond, not zero; the baseline is now and the
+  // only ceiling is representability from there, no arbitrary fraction.
   const Clock::duration room = Clock::time_point::max() - Clock::now();
-  const long double maxSecs = static_cast<long double>(Clock::duration::max().count()) *
-                              static_cast<long double>(Clock::duration::period::num) /
-                              static_cast<long double>(Clock::duration::period::den);
   auto deadline = [&](const char* key) {
     const double s = r.at(key).asNumber();
-    if (!std::isfinite(s) || s <= 0.0)
+    std::uint64_t total = 0;
+    // The same checked conversion every use applies; the total is bounded
+    // before any narrowing, so 9223372036.9 s is refused, not wrapped.
+    if (!nanosFromSecs(s, total) || total == 0)
       throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
-    if (static_cast<long double>(s) > maxSecs)
-      throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
-    const Clock::duration d = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(s));
-    if (d.count() <= 0 || d > room)
-      throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
+    const Clock::duration d =
+        std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(static_cast<std::int64_t>(total)));
+    if (d.count() <= 0 || d > room) throw std::runtime_error(std::string(key) + " must be a finite deadline above zero");
     return s;
   };
   p.openDeadlineSecs = deadline("open_deadline_secs");
@@ -626,7 +827,9 @@ struct RifeSession::Impl {
       }
     }
 
-    const auto deadline = Clock::now() + seconds(profile.requestDeadlineSecs);
+    Clock::time_point deadline{};
+    if (!phaseDeadline(profile.requestDeadlineSecs, deadline))
+      throw engine("the RIFE request deadline is not representable from now");
     worker->beginWrite(std::move(wire));
     std::vector<std::uint8_t> frame;
     Json result;
@@ -738,8 +941,10 @@ std::unique_ptr<RifeSession> RifeSession::open(const RifeConfig& config, Backend
   op.set("backend", Json::string(backendLabel(backend)));
   impl->worker->send(op);
   const std::uint64_t openId = impl->worker->lastId();
-  impl->verifyReady(config.workerScript, scriptSha, openId, cancel,
-                    Clock::now() + seconds(impl->profile.openDeadlineSecs));
+  Clock::time_point openDeadline{};
+  if (!phaseDeadline(impl->profile.openDeadlineSecs, openDeadline))
+    throw engine("the RIFE open deadline is not representable from now");
+  impl->verifyReady(config.workerScript, scriptSha, openId, cancel, openDeadline);
   requireReserve(impl->profile);  // R2
   return std::unique_ptr<RifeSession>(new RifeSession(std::move(impl)));
 }
@@ -765,7 +970,9 @@ void RifeSession::shutdownChecked(const CancelFn& cancel) {
   };
   if (cancel()) throw fail(cancelledError());
   if (s.worker->writing()) throw fail(engine("the strict RIFE session has a request in flight"));
-  const auto deadline = Clock::now() + seconds(s.profile.cleanupDeadlineSecs);
+  Clock::time_point deadline{};
+  if (!phaseDeadline(s.profile.cleanupDeadlineSecs, deadline))
+    throw fail(engine("the RIFE cleanup deadline is not representable from now"));
   try {
     Json op = Json::object();
     op.set("op", Json::string("close"));
