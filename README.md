@@ -1,10 +1,12 @@
 # Shiftloom Motion Align for Nuke and After Effects
 
-## Prerelease: Nuke 17.1 OFX builds (dev 4429407)
+## Nuke 17.1 Linux OFX candidate d368c4d
 
-> **Warning — Linux dev 4429407: do not install this Linux build.** After a checksum-verified installation of `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip`, neither OFX node appeared in Tab search in a live Linux Nuke 17.1 session. Recorded environment: the user's Linux host carries OpenCV `.501` in ldconfig; the build container carried `.412`. The Linux Nuke 17.1v1 cache recorded both binaries without plugin descriptors, and neither node appeared in Tab. The exact loader diagnosis was not logged; no fix and no working Linux install are claimed. Do not work around it by aliasing `.501` or `.412` libraries, populating `/opt/ma-opencv/lib64`, or making any other system changes. The Windows package is separate: this evidence does not change it, and it remains unverified in a Nuke window. The Linux install commands in [docs/INSTALL.md](docs/INSTALL.md) are reference only, for a future corrected package, and loading is not guaranteed.
+Use `Shiftloom-Nuke-17.1-Linux-x86-64-dev-d368c4d.zip` with the [Linux installation and controls guide](docs/INSTALL.md). Both bundles carry their own OpenCV 4.12 libraries. Nuke 17.1v1 on Linux displayed both Properties panels, ran Motion Align with whole Source frames and cuts off, and detected and repaired a repeated frame with FFmpeg. These checks cover one pair of 64-frame clips. Windows, Follow Performance and RIFE remain unverified.
 
-A prerelease development build ships the two Nuke plug-ins as OpenFX bundles — **Shiftloom Frame Repair** and **Shiftloom Motion Align** — for Nuke 17.1 on Linux x86-64 and Windows x64. These builds were compiled and packaged from source. The live Linux Nuke 17.1 session recorded above showed neither node loaded; no successful load is verified in a Nuke window on any platform yet.
+## Earlier OFX prerelease 4429407
+
+**Do not install the Linux 4429407 ZIP.** It omitted the OpenCV runtime. Nuke recorded the binaries without registering their descriptors. The Windows ZIP predates the control fixes.
 
 - Release: [nuke-ofx-17.1-dev-4429407](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/tag/nuke-ofx-17.1-dev-4429407)
 - `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip` — SHA-256 `2f0044e7a63d2d1dc499f90630a3dfa38f323bad194be17f53e1afe5e830381b`
@@ -13,7 +15,7 @@ A prerelease development build ships the two Nuke plug-ins as OpenFX bundles —
 
 Install guides: [Linux](docs/INSTALL.md) · [Windows](docs/INSTALL-Nuke-Windows.md). The earlier native-module packages stay documented in the same guides under clearly marked legacy sections.
 
-## Current downloads
+## Legacy native downloads
 
 [Latest release](https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/latest). Each file below is also kept in this repository's `downloads/` folder.
 

@@ -1,84 +1,49 @@
-# Install Shiftloom plug-ins for Nuke 17.1 on Linux
+# Nuke 17.1 on Linux x86-64
 
-This page covers the prerelease OFX packages (dev 4429407) and, in the legacy section, the earlier native-module packages. Linux x86-64 only; for Windows see [docs/INSTALL-Nuke-Windows.md](INSTALL-Nuke-Windows.md) and for downloads the [repository README](../README.md).
+## OpenFX candidate d368c4d
 
-## Prerelease OFX packages (dev 4429407)
+Use `Shiftloom-Nuke-17.1-Linux-x86-64-dev-d368c4d.zip`. Avoid Linux 4429407, which omitted the required OpenCV libraries. Keep the new bundles intact. Each contains the three OpenCV 4.12 libraries alongside the plug-in, worker scripts and license notices.
 
-> **Warning — do not install this Linux build (dev 4429407).** After a checksum-verified installation of `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip`, neither OFX node appeared in Tab search in a live Linux Nuke 17.1 session. Recorded environment: the user's Linux host carries OpenCV `.501` in ldconfig; the build container carried `.412`. The Linux Nuke 17.1v1 cache recorded both binaries without plugin descriptors, and neither node appeared in Tab. The exact loader diagnosis was not logged; no fix and no working Linux install are claimed. Do not work around it by aliasing `.501` or `.412` libraries, populating `/opt/ma-opencv/lib64`, or making any other system changes. The Windows package is documented separately and is unaffected by this Linux evidence. Every install command below is reference only, for a future corrected package, and loading is not guaranteed.
+### Install or replace both bundles
 
-These are prerelease development builds of two OpenFX plug-ins for Nuke 17.1 on Linux x86-64: **Shiftloom Frame Repair** and **Shiftloom Motion Align**, shipped as OFX bundles instead of the native module described below. They were compiled and packaged from source. The live Linux Nuke 17.1 session recorded in the warning above showed neither node loaded; no successful load is verified in a Nuke window yet.
-
-- Release page: <https://github.com/NickPittas/Shiftloom-Motion-Align-Nuke/releases/tag/nuke-ofx-17.1-dev-4429407>
-- File: `Shiftloom-Nuke-17.1-Linux-x86-64-dev-4429407.zip` (SHA-256 `2f0044e7a63d2d1dc499f90630a3dfa38f323bad194be17f53e1afe5e830381b`; compare against the release page)
-- ZIP root contents: `ShiftloomFrameRepair.ofx.bundle/`, `ShiftloomMotionAlign.ofx.bundle/` and `SHA256SUMS`
-
-### Install
-
-**Reference only.** These commands are written for a future corrected package; do not run them against the affected Linux ZIP (dev 4429407) described in the warning above. No corrected package exists yet that is verified to load; even for a corrected package, loading in Nuke is not guaranteed.
-
-Finish or cancel every running job, render and analysis in Nuke first. Never restart Nuke while any task is running.
-
-1. Extract the corrected-package ZIP and check every member. Replace `corrected-package.zip` with the actual corrected-package filename from the release page, and check the ZIP's SHA-256 against the release page:
-
-   ```sh
-   unzip /path/to/corrected-package.zip -d corrected-package
-   cd corrected-package
-   sha256sum -c SHA256SUMS
-   ```
-
-   Every line must end in `OK`. Stop and re-download on any mismatch.
-
-2. Copy the two bundles intact into Nuke's system plug-in folder, preserving the executable bits (`cp -a` keeps them):
-
-   ```sh
-   sudo mkdir -p /usr/OFX/Nuke
-   sudo cp -a ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle /usr/OFX/Nuke/
-   ```
-
-   Nuke loads OFX plug-ins from its plug-in paths; see Foundry's [Loading OFX plug-ins](https://learn.foundry.com/nuke/current/content/comp_environment/configuring_nuke/loading_ofx_plugins.html).
-
-3. Restart Nuke (all jobs finished, per the note above). Whether the nodes load is not guaranteed and is unverified for any corrected package.
-
-### Load for one session without installing
-
-Point `OFX_PLUGIN_PATH` at the extracted corrected-package folder before starting Nuke; if the bundles load, they load for that session only. If `OFX_PLUGIN_PATH` already has a value, prepend this folder to the existing entries instead of replacing them. The command below sets the variable for that single Nuke launch only and keeps any existing entries:
+Finish all Nuke jobs, save your work and exit Nuke before replacing the installed files. In the directory containing the ZIP, run this block in Bash or Zsh. It checks the archive and all 22 files, then moves any previous Shiftloom bundles outside the OFX search path before copying the new ones.
 
 ```sh
-OFX_PLUGIN_PATH="/path/to/corrected-package${OFX_PLUGIN_PATH:+:$OFX_PLUGIN_PATH}" nuke
+(
+  set -eu
+  zip=Shiftloom-Nuke-17.1-Linux-x86-64-dev-d368c4d.zip
+  echo "4285daf19543785aae6202134891410be9d6b7a914d2c573da2ce29656652f75  $zip" | sha256sum -c -
+  stage=$(mktemp -d)
+  unzip -q "$zip" -d "$stage"
+  cd "$stage"
+  sha256sum -c SHA256SUMS
+  dest=/usr/OFX/Nuke
+  sudo mkdir -p "$dest"
+  backup=$(sudo mktemp -d /var/backups/shiftloom-ofx.XXXXXXXX)
+  echo "Previous bundles go in $backup"
+  for bundle in ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle; do
+    if [ -e "$dest/$bundle" ]; then sudo mv "$dest/$bundle" "$backup/"; fi
+    sudo cp -a "$bundle" "$dest/"
+  done
+  (cd "$dest" && sha256sum -c "$stage/SHA256SUMS")
+)
+```
+
+Start Nuke normally. Avoid loading duplicate copies via `OFX_PLUGIN_PATH`. For a one-session trial on a machine without an existing copy, point the search path at the extracted folder containing both bundles.
+
+```sh
+OFX_PLUGIN_PATH="/path/to/extracted-folder${OFX_PLUGIN_PATH:+:$OFX_PLUGIN_PATH}" /opt/Nuke17.1v1/Nuke17.1
 ```
 
 ### Find the nodes
 
-Press **Tab** in the Node Graph and type `ShiftloomFrameRepair` or `ShiftloomMotionAlign`. No `init.py` or `menu.py` change is required. Both plug-ins request the **Shiftloom** grouping, so they should appear under a Shiftloom group; the exact placement and menu naming inside the host are unverified for this prerelease.
-
-Optional custom toolbar entry: create each node separately via Tab search, select it, and run in Nuke's Python Script Editor to print its class. Do this for Frame Repair and Motion Align one at a time; the two class names are not known in advance:
-
-```python
-print(nuke.selectedNode().Class())
-```
-
-Use the printed class names in a backed-up copy of your Nuke `menu.py` (on Linux `~/.nuke/menu.py`; on Windows the Nuke user folder that holds your `init.py`/`menu.py`). Back the file up before editing it:
-
-```python
-import nuke
-
-nuke.menu("Nodes").addCommand(
-    "Shiftloom OFX/Frame Repair",
-    lambda: nuke.createNode("REPLACE-WITH-PRINTED-CLASS"),
-)
-nuke.menu("Nodes").addCommand(
-    "Shiftloom OFX/Motion Align",
-    lambda: nuke.createNode("REPLACE-WITH-PRINTED-CLASS"),
-)
-```
-
-Do not guess the class names: replace `REPLACE-WITH-PRINTED-CLASS` in each `addCommand` with exactly the class `Class()` printed for that node. This substitution and the resulting menu entries are unverified for this prerelease. Restart Nuke after editing `menu.py`.
+Open **Shiftloom** on the Nodes toolbar or press **Tab** over the Node Graph and search for `ShiftloomMotionAlign` or `ShiftloomFrameRepair`. Double-click the node to open Properties. No startup script is required. The Nuke classes are `OFXcom.shiftloom.MotionAlign_v1` and `OFXcom.shiftloom.FrameRepair_v1`.
 
 ### First use
 
-- **Motion Align**: connect the generated footage to **Source** and the original footage to **Target**. Leave **Follow Performance** off (its default) for first use and press **Analyse**. **Detect cuts**, **Keep whole Source frames** and the optional **Match mask** input behave as described in the legacy section below.
-- **Frame Repair**: a single-view filter with one **Source** input. Press **Analyse** to find repeated frames (they are added to **Frames**), then **Generate**. The default **FFmpeg** engine needs `ffmpeg` on your PATH with the `minterpolate` filter.
-- Both effects are single-view; the supported setup is full-resolution, directly connected Reads with correct input colorspaces (as in the legacy section below).
+1. **Motion Align** — Connect generated footage to Source and the original to Target. For the verified workflow, enable **Keep whole Source frames**, leave **Detect cuts** and **Follow Performance** off, then click **Analyse**. Watch Nuke’s Progress panel and wait for **Result ready** in Status before viewing the result. Follow Performance enables Priority, Sampling, Pairs and Hold controls.
+2. **Frame Repair** — Connect Source and press **Analyse**. The editable **Frames** field lists new repeated frames. If there are none, Status says so. Choose **FFmpeg** and press **Generate** to repair the listed frames. The Nuke process needs `ffmpeg` on PATH with the `minterpolate` filter. Check the repaired frame in the Viewer. Standard premultiplied RGBA input is supported.
+3. Use full resolution, single view and the correct input colorspaces. Keep the stored result folders available when moving a script.
 
 **Engine provisioning.** The bundles include the worker scripts only; they install or download nothing themselves.
 
