@@ -26,3 +26,9 @@ set_target_properties(shiftloom_ma_perf PROPERTIES
 target_include_directories(shiftloom_ma_perf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(shiftloom_ma_perf PUBLIC shiftloom_ma_engine Threads::Threads)
 shiftloom_ma_apply_policy(shiftloom_ma_perf)
+
+# Fractional sampling uses the shared strict RIFE client (included before this file when enabled).
+if(SHIFTLOOM_BUILD_FR_CORE)
+  target_sources(shiftloom_ma_perf PRIVATE engine/perf/RifeBinding.cpp)
+  target_link_libraries(shiftloom_ma_perf PUBLIC shiftloom_fr_core)
+endif()
