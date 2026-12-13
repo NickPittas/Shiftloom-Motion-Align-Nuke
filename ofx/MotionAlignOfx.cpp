@@ -969,6 +969,15 @@ std::string resultsRoot(const std::string& folder) {
 // Analyse (user button action) and Render
 // ---------------------------------------------------------------------------
 
+// The host's temporal clip access (kOfxImageEffectPropTemporalClipAccess on the host property set). Required for any
+// frame other than the current one: Analyse reads every frame, and render reads saved donor frames.
+bool hostTemporalAccess(const ofx::OfxCommon& c) {
+  const OfxHost* host = c.host();
+  if (host == nullptr || host->host == nullptr) return false;
+  int supported = 0;
+  return propInt(c.suites(), host->host, kOfxImageEffectPropTemporalClipAccess, 0, &supported) && supported != 0;
+}
+
 void runAnalyse(const ofx::OfxCommon& c, void* instance) {
   const Controls ctl = readControls(c, instance);
   std::atomic<bool> cancelled{false};
@@ -985,6 +994,9 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     h.target = loadClip(h, kTargetClip);
     h.mask = loadClip(h, kMaskClip);
     if (!h.source.connected || !h.target.connected) fail("connect Source and Target before Analyse");
+    if (!hostTemporalAccess(c)) {
+      fail("the host does not provide temporal clip access, which Motion Align Analyse needs to read every frame");
+    }
     if (progress.start(c, instance, "Analysing Motion Align") != kOfxStatOK) {
       setStatus(c, instance, "Progress is unavailable on this host; Analyse was not run.");
       return;
@@ -1111,7 +1123,15 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
     OfxParamHandle manifestParam = requireParam(c, instance, "manifest");
     std::string text;
     if (ofx::getParamStringAtTime(c, manifestParam, static_cast<OfxTime>(time), text) != kOfxStatOK) fail("saved result unreadable");
-    if (text.empty()) fail("Shiftloom Motion Align: no saved result. Press Analyse.");
+    if (text.empty()) {
+      // Genuinely absent result (no Analyse has published): the current Source picture passes through unchanged.
+      HostReader passthrough(h);
+      perf::Picture source;
+      std::string error;
+      if (!passthrough.read(perf::Role::Source, frame, source, error)) fail(error);
+      writeOutput(h, time, source);
+      return kOfxStatOK;
+    }
 
     store::Manifest m;
     try {
@@ -1167,15 +1187,6 @@ OfxStatus renderAction(const void* handle, OfxPropertySetHandle inArgs) {
 // ---------------------------------------------------------------------------
 // Frames needed (kOfxImageEffectActionGetFramesNeeded)
 // ---------------------------------------------------------------------------
-
-// The host's temporal clip access (kOfxImageEffectPropTemporalClipAccess on the host property set). Required only when
-// a frame other than the current one is needed.
-bool hostTemporalAccess(const ofx::OfxCommon& c) {
-  const OfxHost* host = c.host();
-  if (host == nullptr || host->host == nullptr) return false;
-  int supported = 0;
-  return propInt(c.suites(), host->host, kOfxImageEffectPropTemporalClipAccess, 0, &supported) && supported != 0;
-}
 
 struct ClipSpan {
   bool connected = false;
@@ -1260,7 +1271,14 @@ OfxStatus framesNeededAction(const void* handle, OfxPropertySetHandle inArgs, Of
     if (ofx::getParamStringAtTime(c, manifestParam, static_cast<OfxTime>(time), text) != kOfxStatOK) {
       fail("saved result unreadable");
     }
-    if (text.empty()) fail("Shiftloom Motion Align: no saved result. Press Analyse.");
+    if (text.empty()) {
+      // Genuinely absent result (no Analyse has published): render passes the current Source picture through, so only
+      // that frame is needed.
+      const ClipSpan absentSource = clipSpan(c, instance, kSourceClip);
+      requireFrame(absentSource, kSourceClip, frame);
+      writeFramesNeeded(c, outArgs, kSourceClip, std::vector<std::int64_t>{frame});
+      return kOfxStatOK;
+    }
 
     store::Manifest m;
     try {
@@ -1419,11 +1437,9 @@ OfxStatus describeInContext(const ofx::OfxCommon& c, void* effect, const char* c
     ofx::setPropString(c, clip, kOfxPropLabel, d.label);
     ofx::setPropString(c, clip, kOfxImageEffectPropSupportedComponents, d.components);
     ofx::setPropInt(c, clip, kOfxImageClipPropOptional, d.optional ? 1 : 0);
-    // Only Source is read at frames other than the current one (saved donors and Hold dependencies).
-    if (std::strcmp(d.name, kSourceClip) == 0 &&
-        ofx::setPropInt(c, clip, kOfxImageEffectPropTemporalClipAccess, 1) != kOfxStatOK) {
-      return kOfxStatFailed;
-    }
+    // Analyse reads every frame of Source, Target and the Match mask, so each input needs temporal access. Render's
+    // declared dependencies stay current-frame Target and mask (GetFramesNeeded).
+    if (ofx::setPropInt(c, clip, kOfxImageEffectPropTemporalClipAccess, 1) != kOfxStatOK) return kOfxStatFailed;
   }
   OfxPropertySetHandle output = nullptr;
   if (ofx::defineClip(c, effect, kOutputClip, &output) != kOfxStatOK || output == nullptr) return kOfxStatFailed;
