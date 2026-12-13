@@ -960,8 +960,10 @@ Timing parseMetaRecipe(const std::vector<std::uint8_t>& bytes) {
   if (std::sscanf(text.c_str(), "shiftloom-fr-meta v2 count=%lld k0=%lld in=%lld/%lld out=%lld/%lld fdur=%lld/%lld par=%lld/%lld", &count, &k0,
                   &inN, &inD, &outN, &outD, &fdN, &fdD, &parN, &parD) != 10)
     refuse(damaged);
-  // Denominators, positivity and ranges.
-  if (count <= 0 || inD <= 0 || outD <= 0 || fdD <= 0 || parD <= 0 || fdN <= 0 || parN <= 0) refuse(damaged);
+  // Denominators, positivity and ranges. The layer in-point and the first native frame number are never negative: a
+  // saved negative in or k0 is damage - readTiming refuses layers that start before their source - and it is refused
+  // here, before any native grid arithmetic runs on it.
+  if (count <= 0 || inN < 0 || k0 < 0 || inD <= 0 || outD <= 0 || fdD <= 0 || parD <= 0 || fdN <= 0 || parN <= 0) refuse(damaged);
   Timing tm;
   tm.count = count;
   tm.k0 = k0;
@@ -1546,23 +1548,10 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
       snap.outputs.push_back(r);
     }
   }
-  // T20 finding 3: marker starts outside the layer range are retained separately and reported alongside successful
-  // results: their native frame numbers become Unresolved passthrough records (the store's legitimate passthrough for
-  // requested-but-not-repairable frames). A native that already has a record - an eligible marker or a blocked group -
-  // keeps that record, so an outside start never suppresses it.
-  {
-    std::set<std::int64_t> taken;
-    for (const st::OutputRecord& r : snap.outputs) taken.insert(r.frame);
-    for (const A_Time& at : outside) {
-      const std::int64_t native = nativeOf(tm, qFromTime(at));
-      if (!taken.insert(native).second) continue;
-      st::OutputRecord r;
-      r.frame = native;
-      r.view = kAeView;
-      r.state = st::OutputState::Unresolved;
-      snap.outputs.push_back(r);
-    }
-  }
+  // T20 review: an outside marker start is not a repair request and never becomes an output record - not even an
+  // Unresolved one, whose native number could be shared with an eligible marker or a blocked group. The exact outside
+  // starts remain in the snapshot's edit identity (edits.markerStarts carries every start) and the Status row reports
+  // them, classified by the snapshot's own v2 timing. The Unresolved rows above are only the core's blocked groups.
   // The separate fresh publication re-read (store S-3): at publish time every captured input is re-evaluated
   // through the same source path and compared with the digest recorded at read time. Inputs are never recorded
   // from this later re-read.
@@ -1595,13 +1584,15 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
 }
 
 // ======================================================================================================================
-// M. SmartFX render. Pre-render declares the own frame and the two donors (distinct checkout IDs); render verifies every
-//    input against the active snapshot, restores the original alpha and writes the saved picture. Render never writes a
-//    parameter and never runs an engine.
+// M. SmartFX render. Pre-render declares the own frame at the host's current time, the two donors and - for a resolved
+//    record - a distinct full-frame own checkout at the native capture time (distinct checkout IDs); render verifies
+//    every input against the active snapshot, restores the original alpha and writes the saved picture. Render never
+//    writes a parameter and never runs an engine.
 // ======================================================================================================================
 constexpr A_long kIdOwn = 1;
 constexpr A_long kIdDonorA = 2;
 constexpr A_long kIdDonorB = 3;
+constexpr A_long kIdOwnNative = 4;  // distinct: the own frame at its exact native capture time, verification only
 
 struct RenderPlan {
   st::Manifest manifest;
@@ -1632,9 +1623,10 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) 
   if (!text.empty()) plan->manifest = st::parseManifest(text);  // throws on newer or damaged text; reported by the guard
   // T20 finding 3: the current host time maps to its native frame number by the stored timing of the active snapshot -
   // the same in-point, out-point and frame duration Generate read for the Source. A time outside the layer's active
-  // range never has a saved repair. The own checkout below stays at the host's current time, which can differ from the
-  // native capture time within the frame interval; verification is keyed by the native frame number, never by assuming
-  // the two times are equal. A snapshot with no Resolved record renders passthrough and needs no timing.
+  // range never has a saved repair. The own checkout below stays at the host's current time for the passthrough and
+  // the restored alpha; a resolved record additionally gets a distinct full-frame own checkout at the frame's exact
+  // native capture time, because verification is keyed by the native frame number and the two times can differ within
+  // the frame interval. A snapshot with no Resolved record renders passthrough and needs no timing.
   const st::OutputRecord* anyResolved = nullptr;
   for (const st::OutputRecord& o : plan->manifest.snapshot.outputs)
     if (o.state == st::OutputState::Resolved) {
@@ -1666,6 +1658,18 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) 
     plan->tm = parseMetaRecipe(rec->recipe);
     plan->donorA = rec->required[1].frame;
     plan->donorB = rec->required[2].frame;
+    // T20 review: the own frame for verification is checked out separately, full frame, at its exact native capture
+    // time on the native frame duration step - the same conversion Generate uses (native = k0 + ordinal, captureTime,
+    // frameDur) - because the host's current time can sit inside the frame interval at a different time. Only these
+    // pixels carry the own frame's digest; a non-representable time refuses instead of being floored.
+    PF_RenderRequest nreq = x->input->output_request;
+    nreq.rect = own.max_result_rect;  // full own frame: the core verifies full frames
+    PF_CheckoutResult nown;
+    std::memset(&nown, 0, sizeof nown);
+    const Q ownAt = captureTime(plan->tm, plan->frame);
+    const CoTime oct = makeCoTime(ownAt, plan->tm.frameDur);
+    e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, kIdOwnNative, &nreq, oct.time, oct.step, oct.scale, &nown);
+    if (e != PF_Err_NONE) return e;
     const A_long ids[2] = {kIdDonorA, kIdDonorB};
     const std::int64_t frames[2] = {plan->donorA, plan->donorB};
     for (int d = 0; d < 2; ++d) {
@@ -1785,10 +1789,13 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
     return PF_Err_NONE;
   }
 
+  LayerPix ownNative(in, x->cb, kIdOwnNative);
   LayerPix dA(in, x->cb, kIdDonorA);
   LayerPix dB(in, x->cb, kIdDonorB);
+  ownNative.get();
   dA.get();
   dB.get();
+  const WorldFmt fn = worldFormat(ws.get(), ownNative.w);
   const WorldFmt fa = worldFormat(ws.get(), dA.w);
   const WorldFmt fb = worldFormat(ws.get(), dB.w);
   const fr::Frame ownFrame = [&] {
@@ -1804,7 +1811,8 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
   const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
     fr::Frame f;
     if (k.frame == plan->frame) {
-      f = ownFrame;
+      f.image = worldToImage(*ownNative.w, fn);  // the distinct native-time checkout: only these pixels carry this frame's digest
+      f.alpha = fr::AlphaState::Premultiplied;
     } else if (k.frame == plan->donorA) {
       f.image = worldToImage(*dA.w, fa);
       f.alpha = fr::AlphaState::Premultiplied;
@@ -1944,6 +1952,26 @@ SurfaceText surfaceText(PF_InData* in, bool withPending) {
     if (!refused.empty()) {
       r.status += ". Not repairable: ";
       for (std::size_t i = 0; i < refused.size(); ++i) r.status += (i ? ", " : "") + std::to_string(refused[i]);
+    }
+    // T20 review: outside marker starts are not output records; this row reports them exactly, from the snapshot's own
+    // edit identity and v2 timing. Every outside start shows its exact time and its native frame number, including
+    // when an eligible marker or a blocked group shares that native number.
+    const st::OutputRecord* firstResolved = nullptr;
+    for (const st::OutputRecord& o : m.snapshot.outputs)
+      if (o.state == st::OutputState::Resolved) {
+        firstResolved = &o;
+        break;
+      }
+    if (firstResolved) {
+      const Timing tmStatus = parseMetaRecipe(firstResolved->recipe);
+      std::string note;
+      for (const ma::Rational& mr : m.snapshot.edits.markerStarts) {
+        const Q t{mr.num, mr.den};
+        if (inActiveRange(tmStatus, t)) continue;
+        if (!note.empty()) note += ",";
+        note += " " + std::to_string(t.n) + "/" + std::to_string(t.d) + " s (native " + std::to_string(nativeOf(tmStatus, t)) + ")";
+      }
+      if (!note.empty()) r.status += ". Marker starts outside the layer range are not repaired:" + note;
     }
     if (!m.root.empty()) r.results = m.root + "/" + m.instanceUid;
     if (withPending) {
