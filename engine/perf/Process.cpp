@@ -160,21 +160,55 @@ struct Process::State {
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
   }
+  // Non-blocking exit check; once the child has exited and been reaped, returns true and
+  // sets `clean` for a zero exit. The caller polls this so cancellation can interrupt shutdown.
+  bool exited(bool& clean) {
+#ifdef _WIN32
+    if (process == nullptr) return true;
+    if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) return false;
+    DWORD code = 1;
+    GetExitCodeProcess(process, &code);
+    clean = code == 0;
+    return true;
+#else
+    if (pid <= 0) return true;
+    if (reaped) {
+      clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+      return true;
+    }
+    const int r = waitpid(pid, &status, WNOHANG);
+    if (r == 0) return false;
+    reaped = true;
+    if (r < 0) return true;  // the host reaped it
+    clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    return true;
+#endif
+  }
   void drainLoop() {
     std::uint8_t buffer[4096];
     for (;;) {
-      if (stopDrain.load()) break;
+      // Once stopped, drain whatever is already buffered, then finish: inherited pipe
+      // handles in other processes can keep stderr open, so EOF alone must not gate the join.
+      const bool stopped = stopDrain.load();
 #ifdef _WIN32
       DWORD available = 0;
       if (!PeekNamedPipe(err, nullptr, 0, nullptr, &available, nullptr)) break;
       if (available == 0) {
+        if (stopped) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         continue;
       }
 #else
       pollfd fd{err, POLLIN, 0};
       const int r = poll(&fd, 1, 20);
-      if (r == 0 || (r < 0 && errno == EINTR)) continue;
+      if (r == 0) {
+        if (stopped) break;
+        continue;
+      }
+      if (r < 0 && errno == EINTR) {
+        if (stopped) break;
+        continue;
+      }
       if (r < 0) break;
 #endif
       const std::size_t n = readSome(err, buffer, sizeof buffer);
@@ -182,6 +216,7 @@ struct Process::State {
       std::lock_guard<std::mutex> lock(tailMutex);
       tail.insert(tail.end(), buffer, buffer + n);
       while (tail.size() > kStderrTail) tail.pop_front();
+      if (stopped) break;
     }
   }
 };
@@ -365,13 +400,16 @@ Status Process::finish(const CancelFn& cancelled, std::string& error) {
   }
   State* s = state_;
   closeHandle(s->in);
-  if (isCancelled(cancelled)) s->kill();
-  const bool clean = s->wait();
-  if (isCancelled(cancelled)) {
-    terminate();
-    return Status::Cancelled;
+  bool clean = false;
+  for (;;) {
+    if (isCancelled(cancelled)) {
+      terminate();  // kills and reaps only the owned worker, then finishes the drain
+      return Status::Cancelled;
+    }
+    if (s->exited(clean)) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  s->stopDrain = false;
+  s->stopDrain = true;  // finish the drain even when inherited handles keep stderr open
   if (s->drain.joinable()) s->drain.join();
   if (!clean) error = errorTail();
   terminate();
