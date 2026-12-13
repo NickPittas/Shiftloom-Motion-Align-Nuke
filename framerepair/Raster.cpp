@@ -274,7 +274,7 @@ Image resample(const Image& src, std::uint32_t w, std::uint32_t h) {
 }
 
 Signature signature(const Image& img) {
-  constexpr std::size_t bins = 4;
+  static constexpr std::size_t bins = 4;
   constexpr std::uint32_t thumbSide = 96;
   Signature out;
   out.hist.assign(bins * bins * bins, 0.f);
