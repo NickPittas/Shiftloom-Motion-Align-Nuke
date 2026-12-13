@@ -268,7 +268,7 @@ bool hostAborted(const OfxCommon& common, void* instance);
 // Diagnostics
 // ---------------------------------------------------------------------------
 
-// Error diagnostics: Message V2 setPersistentMessage where available, else V1
+// Error diagnostics: transient Message V2 where available, else V1
 // message. Stable plugin message id; diagnostic text is passed as data via
 // "%s", never as format. Non-OK when no usable message capability exists.
 OfxStatus reportError(const OfxCommon& common, void* handle,

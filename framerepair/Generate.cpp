@@ -151,7 +151,7 @@ Summary run(Source& source, const Requests& requests, const GenerateOptions& opt
 
   AnalyseOptions analyseOptions;
   analyseOptions.analysisWidth = options.analysisWidth;
-  summary.cuts = analyse(source, job, analyseOptions).cuts;
+  if (options.protectCuts) summary.cuts = analyse(source, job, analyseOptions).cuts;
 
   auto number = [&](std::size_t ordinal) {
     return std::to_string(options.firstNumber + static_cast<std::int64_t>(ordinal));

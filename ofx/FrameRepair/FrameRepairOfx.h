@@ -50,7 +50,7 @@ std::string workerScriptPath();
 // Writes `picture` (top-first, placed at `domain`) into the Output clip for the render window at `time`.
 // Pixels outside the window stay untouched. Tiled renders are supported: the Output domain may cover
 // any subregion; the window must lie within both the Output bounds and the full picture.
-void writeOutput(void* instance, double time, const OfxRectI& window, const fr::Image& picture,
+void writeOutput(OfxPropertySetHandle props, const OfxRectI& window, const fr::Image& picture,
                  const fr::Placement& domain);
 
 // The Source clip of one action. Opened fresh by every action; each image handle lives only for the
@@ -75,9 +75,6 @@ class SourceClip {
   // Identity metadata for a frame read by read(): single view, full format, full bbox.
   store::FrameMeta meta(std::int64_t frameNumber, const fr::Frame& frame) const;
 
-  // Bottom-to-top little-endian RGBA32F rows, the identity layout of ma::FrameIdentity.
-  static std::vector<std::uint8_t> identityPixels(const fr::Frame& frame);
-
  private:
   const ofx::OfxCommon& common_;
   void* effect_;
@@ -89,7 +86,7 @@ class SourceClip {
 
 // Input reader for the store (publication and render verification). Reads a fresh Source frame on every
 // call; any key other than a Source frame of kViewId is refused.
-store::InputReader makeInputReader(const SourceClip& clip);
+store::InputReader makeInputReader(const SourceClip& clip, const fr::Frame* own = nullptr, std::int64_t current = 0);
 
 // Adapter the Frame Repair core reads through.
 class SourceAdapter final : public fr::Source {

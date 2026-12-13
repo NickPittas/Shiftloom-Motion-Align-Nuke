@@ -89,6 +89,7 @@ struct GenerateOptions {
   Engine engine = Engine::Ffmpeg;
   std::int64_t firstNumber = 0;  // displayed number of ordinal 0, for messages
   std::uint32_t analysisWidth = 480;
+  bool protectCuts = true;
   RifeConfig rife;  // used by the RIFE engines only
 };
 

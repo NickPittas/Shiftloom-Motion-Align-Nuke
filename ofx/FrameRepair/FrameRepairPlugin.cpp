@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "FrameRepairOfx.h"
+#include "PanelPreview.h"
+#include "InputBounds.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -89,7 +91,7 @@ bool wholeNumber(double value, std::int64_t* out) {
 
 // Reports a failure text as a host message. Writes no parameters.
 void reportFailure(void* handle, const std::string& text) {
-  if (handle == nullptr) return;
+  if (handle == nullptr || ofx::hostAborted(g_common, handle)) return;
   (void)ofx::reportError(g_common, handle, kErrorMessageId, text.c_str());
 }
 
@@ -101,6 +103,7 @@ struct Params {
   OfxParamHandle frames = nullptr;
   OfxParamHandle engine = nullptr;
   OfxParamHandle status = nullptr;
+  OfxParamHandle folder = nullptr, protect = nullptr;
   OfxParamHandle manifest = nullptr;
 };
 
@@ -113,6 +116,8 @@ Params fetchParams(void* instance) {
   check(ofx::getParamHandle(g_common, p.set, kParamEngine, &p.engine), "Engine parameter");
   check(ofx::getParamHandle(g_common, p.set, kParamStatus, &p.status), "Status parameter");
   check(ofx::getParamHandle(g_common, p.set, kParamManifest, &p.manifest), "manifest parameter");
+  check(ofx::getParamHandle(g_common, p.set, kParamResultsFolder, &p.folder), "Results folder");
+  check(ofx::getParamHandle(g_common, p.set, "protectCuts", &p.protect), "Protect cuts");
   return p;
 }
 
@@ -139,9 +144,17 @@ fr::Engine readEngine(const Params& p) {
 }
 
 // Output-affecting settings (S-2). Values are formatted deterministically.
-store::Settings settingsFor(fr::Engine engine) {
+bool protectCuts(const Params& p) {
+  bool enabled = true;
+  check(ofx::getParamBool(g_common, p.protect, &enabled), "Protect cuts");
+  return enabled;
+}
+
+store::Settings settingsFor(fr::Engine engine, bool protect) {
   const fr::GenerateOptions defaults;
-  return {{"engine", fr::engineLabel(engine)}, {"analysisWidth", std::to_string(defaults.analysisWidth)}};
+  store::Settings settings{{"engine", fr::engineLabel(engine)}, {"analysisWidth", std::to_string(defaults.analysisWidth)}};
+  if (!protect) settings.emplace_back("protectCuts", "off");
+  return settings;
 }
 
 // Frames edit identity: the normalised Frames text for the clip's current range.
@@ -159,7 +172,7 @@ store::Edits currentEdits(void* instance) {
 
 store::Settings currentSettings(void* instance) {
   const Params p = fetchParams(instance);
-  return settingsFor(readEngine(p));
+  return settingsFor(readEngine(p), protectCuts(p));
 }
 
 void setStatus(const Params& p, const std::string& text) {
@@ -179,19 +192,25 @@ std::vector<std::uint8_t> encodeRecipe(std::uint32_t width, std::uint32_t height
 // Progress and cancellation seen by the core. Cancel is a host reply (kOfxStatReplyNo) or host abort.
 class HostJob final : public fr::Job {
  public:
-  HostJob(void* instance, ofx::ProgressScope& progress) : instance_(instance), progress_(progress) {}
+  HostJob(void* instance, ofx::ProgressScope& progress, bool generating = false) : instance_(instance), progress_(progress), generating_(generating) {}
   bool cancelled() override { return cancelled_ || ofx::hostAborted(g_common, instance_); }
   void progress(const char* stage, std::size_t done, std::size_t total) override {
     (void)stage;
     if (cancelled_ || !progress_.active()) return;
     const double fraction = total == 0 ? 1.0 : static_cast<double>(done) / static_cast<double>(total);
-    if (progress_.update(fraction) == kOfxStatReplyNo) cancelled_ = true;
+    double overall = fraction;
+    if (generating_) {
+      if (std::strcmp(stage, "analysing") == 0) overall *= 0.30;
+      else if (std::strcmp(stage, "publishing") == 0) overall = 0.80 + 0.20 * fraction;
+      else overall = 0.30 + 0.50 * fraction;
+    }
+    if (progress_.update(overall) == kOfxStatReplyNo) cancelled_ = true;
   }
 
  private:
   void* instance_;
   ofx::ProgressScope& progress_;
-  bool cancelled_ = false;
+  bool generating_, cancelled_ = false;
 };
 
 // One staged repair picture, recorded when the core stages it.
@@ -248,15 +267,8 @@ class RecordingSource final : public fr::Source {
     key.role = store::Role::Source;
     key.frame = clip_.first() + static_cast<std::int64_t>(ordinal);
     key.view = kViewId;
-    // The pixel vector stays alive until the synchronous consumer.pixels call completes.
-    const std::vector<std::uint8_t> pixels = SourceClip::identityPixels(frame);
-    store::InputReader reader = [this, &frame, &pixels](const store::InputKey& request,
-                                                        store::FrameConsumer& consumer) {
-      consumer.image(clip_.meta(request.frame, frame));
-      consumer.pixels(pixels.data(), static_cast<std::size_t>(frame.image.width) * frame.image.height);
-    };
     try {
-      publish_.recordInput(key, reader);
+      publish_.recordInput(key, makeInputReader(clip_, &frame, key.frame));
     } catch (const std::exception& e) {
       throw fr::Error(fr::ErrorKind::Sink,
                       std::string("Frame Repair could not record the evaluated input: ") + e.what());
@@ -435,15 +447,17 @@ OfxStatus runGenerate(void* instance) {
     return kOfxStatOK;
   }
 
-  store::PublishJob publish(store::Kind::FrameRepair, store::defaultResultsRoot());
+  const auto folder = readText(p.folder);
+  store::PublishJob publish(store::Kind::FrameRepair, folder.empty() ? store::defaultResultsRoot() : folder);
   ofx::ProgressScope progress;
   check(progress.start(g_common, instance, "Generating frame repairs"), "progress start");
-  HostJob job(instance, progress);
+  HostJob job(instance, progress, true);
   RepairSink sink(publish);
   RecordingSource source(adapter, clip, publish);
 
   fr::GenerateOptions options;
   options.engine = engine;
+  options.protectCuts = protectCuts(p);
   options.firstNumber = clip.first();
   options.rife.workerScript = workerScriptPath();
 
@@ -460,7 +474,6 @@ OfxStatus runGenerate(void* instance) {
     }
     return kOfxStatOK;
   }
-  progress.end();
 
   if (!summary.publish || summary.repaired.empty()) {
     setStatus(p, summary.status);
@@ -469,7 +482,7 @@ OfxStatus runGenerate(void* instance) {
 
   // Snapshot of the normalised requests and settings used for this generation.
   store::Snapshot snapshot;
-  snapshot.settings = settingsFor(engine);
+  snapshot.settings = settingsFor(engine, options.protectCuts);
   snapshot.edits = editsFor(framesText, clip);
 
   store::InputReader reader = makeInputReader(clip);
@@ -508,7 +521,11 @@ OfxStatus runGenerate(void* instance) {
   callbacks.settings = [instance]() { return currentSettings(instance); };
   callbacks.edits = [instance]() { return currentEdits(instance); };
   callbacks.maskConnected = []() { return false; };
-  callbacks.cancelled = [&job]() { return job.cancelled(); };
+  std::size_t verified = 0;
+  callbacks.cancelled = [&]() {
+    job.progress("publishing", std::min(verified++, clip.count()), clip.count());
+    return job.cancelled();
+  };
   SwitchOutcome outcome = SwitchOutcome::OldConfirmed;
   callbacks.switchManifest = [instance, statusLine, &outcome](const std::string& text) {
     return switchManifest(instance, text, statusLine, outcome);
@@ -535,16 +552,94 @@ void refreshPendingLine(void* instance) {
     if (manifestText.empty()) return;
     const store::Manifest active = store::parseManifest(manifestText);
     const SourceClip clip(g_common, instance);
-    const store::Pending pending = store::pendingChanges(active, settingsFor(readEngine(p)), currentEdits(instance));
+    const store::Pending pending = store::pendingChanges(active, settingsFor(readEngine(p), protectCuts(p)), currentEdits(instance));
     if (pending.edits) {
       setStatus(p, "Frames changed since Generate");
     } else if (pending.settings) {
       setStatus(p, "Settings changed since Generate");
+    } else {
+      setStatus(p, "Saved repairs active");
     }
     (void)clip;
   } catch (const std::exception&) {
     // A pending line is advisory: an unreadable state leaves the Status line unchanged.
   }
+}
+
+fr::Frame evaluate(const SourceClip& clip, const std::string& manifestText, std::int64_t frame, bool original) {
+  fr::Frame own = clip.read(frame);
+  if (original) return own;
+
+  // The manifest outlives the result: RenderResult::record points into it.
+  store::RenderResult result;
+  store::Manifest active;
+  if (!manifestText.empty()) {
+    try {
+      active = store::parseManifest(manifestText);
+    } catch (const store::StoreError& e) {
+      throw std::runtime_error(store::renderFailureText(store::Kind::FrameRepair, frame,
+                                                       e.reason() == store::Reason::None ? store::Reason::DamagedRecord
+                                                                                         : e.reason()));
+    }
+    try {
+      result = store::verifyForRender(active, frame, kViewId, false, makeInputReader(clip, &own, frame));
+    } catch (const store::StoreError& e) {
+      throw std::runtime_error(store::renderFailureText(store::Kind::FrameRepair, frame,
+                                                       e.reason() == store::Reason::None ? store::Reason::DamagedRecord
+                                                                                         : e.reason()));
+    }
+  } else {
+    result.passthrough = true;
+  }
+
+  const bool repaired = !result.passthrough && result.record != nullptr &&
+                        result.record->state == store::OutputState::Resolved;
+  if (!repaired) {
+    // Unrequested, unresolved or no-result frames render the Source unchanged.
+    return own;
+  }
+
+  // Recipe: width, height, blend, engine. The verified payload is raw RGBA float32, top-first.
+  const std::vector<std::uint8_t>& recipe = result.record->recipe;
+  if (recipe.size() != 13 || result.files.size() != 1) {
+    throw std::runtime_error(store::renderFailureText(store::Kind::FrameRepair, frame, store::Reason::DamagedRecord));
+  }
+  std::uint32_t width = 0;
+  std::uint32_t height = 0;
+  float blend = 1.0f;
+  std::memcpy(&width, recipe.data(), 4);
+  std::memcpy(&height, recipe.data() + 4, 4);
+  std::memcpy(&blend, recipe.data() + 8, 4);
+  const std::vector<std::uint8_t>& bytes = result.files[0];
+  if (width != own.image.width || height != own.image.height ||
+      bytes.size() != static_cast<std::size_t>(width) * height * sizeof(std::array<float, 4>)) {
+    throw std::runtime_error(store::renderFailureText(store::Kind::FrameRepair, frame, store::Reason::DamagedRecord));
+  }
+  fr::Image solved(width, height);
+  std::memcpy(solved.data.data(), bytes.data(), bytes.size());
+  own.image = fr::restoreAlpha(own, solved, blend);
+  return own;
+}
+
+OfxStatus identity(void* instance, OfxPropertySetHandle inArgs, OfxPropertySetHandle outArgs) {
+  const double time = propDouble(inArgs, kOfxPropTime, 0);
+  std::int64_t frame;
+  if (!wholeNumber(time, &frame)) return kOfxStatReplyDefault;
+  const SourceClip clip(g_common, instance);
+  if (frame < clip.first() || frame - clip.first() >= static_cast<std::int64_t>(clip.count()))
+    return kOfxStatReplyDefault;
+  std::string text;
+  check(ofx::getParamStringAtTime(g_common, fetchParams(instance).manifest, time, text), "manifest");
+  if (!text.empty()) {
+    const auto active = store::parseManifest(text);
+    if (active.kind != store::Kind::FrameRepair) return kOfxStatReplyDefault;
+    const auto* row = active.find(frame, kViewId);
+    if (row && row->state == store::OutputState::Resolved) return kOfxStatReplyDefault;
+  }
+  check(ofx::setPropString(g_common, outArgs, kOfxPropName, kSourceClip), "identity Source");
+  check(setDoubleAt(outArgs, kOfxPropTime, 0, time), "identity time");
+  ofx::clearError(g_common, instance);
+  return kOfxStatOK;
 }
 
 // Render: uses only the active saved snapshot. Never runs an engine, regenerates or writes a parameter.
@@ -571,62 +666,15 @@ OfxStatus runRender(void* instance, OfxPropertySetHandle inArgs) {
   std::string manifestText;
   check(ofx::getParamStringAtTime(g_common, p.manifest, time, manifestText), "manifest at time");
   const SourceClip clip(g_common, instance);
-  const fr::Frame own = clip.read(frame);
-
-  // The manifest outlives the result: RenderResult::record points into it.
-  store::RenderResult result;
-  store::Manifest active;
-  if (!manifestText.empty()) {
-    try {
-      active = store::parseManifest(manifestText);
-    } catch (const store::StoreError& e) {
-      reportFailure(instance, store::renderFailureText(store::Kind::FrameRepair, frame,
-                                                       e.reason() == store::Reason::None ? store::Reason::DamagedRecord
-                                                                                         : e.reason()));
-      return kOfxStatFailed;
-    }
-    try {
-      result = store::verifyForRender(active, frame, kViewId, false, makeInputReader(clip));
-    } catch (const store::StoreError& e) {
-      reportFailure(instance, store::renderFailureText(store::Kind::FrameRepair, frame,
-                                                       e.reason() == store::Reason::None ? store::Reason::DamagedRecord
-                                                                                         : e.reason()));
-      return kOfxStatFailed;
-    }
-  } else {
-    result.passthrough = true;
-  }
-
-  const bool repaired = !result.passthrough && result.record != nullptr &&
-                        result.record->state == store::OutputState::Resolved;
-  if (!repaired) {
-    // Unrequested, unresolved or no-result frames render the Source unchanged.
-    writeOutput(instance, time, window, own.image, own.placement);
-    return kOfxStatOK;
-  }
-
-  // Recipe: width, height, blend, engine. The verified payload is raw RGBA float32, top-first.
-  const std::vector<std::uint8_t>& recipe = result.record->recipe;
-  if (recipe.size() != 13 || result.files.size() != 1) {
-    reportFailure(instance, store::renderFailureText(store::Kind::FrameRepair, frame, store::Reason::DamagedRecord));
-    return kOfxStatFailed;
-  }
-  std::uint32_t width = 0;
-  std::uint32_t height = 0;
-  float blend = 1.0f;
-  std::memcpy(&width, recipe.data(), 4);
-  std::memcpy(&height, recipe.data() + 4, 4);
-  std::memcpy(&blend, recipe.data() + 8, 4);
-  const std::vector<std::uint8_t>& bytes = result.files[0];
-  if (width != own.image.width || height != own.image.height ||
-      bytes.size() != static_cast<std::size_t>(width) * height * sizeof(std::array<float, 4>)) {
-    reportFailure(instance, store::renderFailureText(store::Kind::FrameRepair, frame, store::Reason::DamagedRecord));
-    return kOfxStatFailed;
-  }
-  fr::Image solved(width, height);
-  std::memcpy(solved.data.data(), bytes.data(), bytes.size());
-  const fr::Image restored = fr::restoreAlpha(own, solved, blend);
-  writeOutput(instance, time, window, restored, own.placement);
+  OfxImageClipHandle out = nullptr;
+  check(ofx::getClipHandle(g_common, instance, kOutputClip, &out), "Output clip handle");
+  // ponytail: nullptr region asks the host for its default tiled region (at least the effect's ROI,
+  // clipped to the Output RoD) per ofxImageEffect.h clipGetImage; no full-domain query needed.
+  OfxPropertySetHandle imageHandle = nullptr;
+  check(g_common.suites().imageEffect->clipGetImage(out, time, nullptr, &imageHandle), "Output image");
+  ImageGuard guard(g_common, imageHandle);
+  const auto result = evaluate(clip, manifestText, frame, false);
+  writeOutput(guard.get(), window, result.image, result.placement);
   return kOfxStatOK;
 }
 
@@ -699,6 +747,8 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
   check(setStringAt(output, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA), "Output components");
 
   OfxPropertySetHandle props = nullptr;
+  definePreview(g_common, params);
+  ofx::defineBounds(g_common, params, false);
   check(ofx::defineParam(g_common, params, kOfxParamTypePushButton, kParamAnalyse, &props), "Analyse");
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Analyse"), "Analyse label");
 
@@ -729,9 +779,15 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
 
   check(ofx::defineParam(g_common, params, kOfxParamTypeString, kParamResultsFolder, &props), "Results folder");
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Results folder"), "Results label");
-  check(ofx::setParamLabelModeOnSet(g_common, props, true), "Results label mode");
+  check(ofx::setParamCanUndoOnSet(g_common, props, true), "Results undo");
+  check(ofx::setPropInt(g_common, props, kOfxParamPropEvaluateOnChange, 0), "Results destination");
   check(ofx::setPropString(g_common, props, kOfxParamPropDefault, store::defaultResultsRoot().c_str()),
         "Results default");
+
+  check(ofx::defineParam(g_common, params, kOfxParamTypeBoolean, "protectCuts", &props), "Protect cuts");
+  check(ofx::setPropString(g_common, props, kOfxPropLabel, "Protect cuts"), "Protect cuts label");
+  check(ofx::setPropInt(g_common, props, kOfxParamPropDefault, 1), "Protect cuts default");
+  check(ofx::setPropInt(g_common, props, kOfxParamPropAnimates, 0), "Protect cuts animation");
 
   // Hidden, persistent and undoable: the active snapshot manifest.
   check(ofx::defineParam(g_common, params, kOfxParamTypeString, kParamManifest, &props), "manifest");
@@ -744,7 +800,7 @@ OfxStatus describeInContext(const OfxCommon& common, void* effect, const char* c
   check(ofx::defineParam(g_common, params, kOfxParamTypePage, "frameRepairPage", &props), "Frame Repair page");
   check(ofx::setPropString(g_common, props, kOfxPropLabel, "Frame Repair"), "Frame Repair page label");
   int index = 0;
-  for (const char* name : {kParamAnalyse, kParamFrames, kParamEngine, kParamGenerate, kParamStatus, kParamResultsFolder})
+  for (const char* name : {kParamAnalyse, kParamFrames, kParamEngine, "protectCuts", kParamGenerate, kParamStatus, kParamResultsFolder})
     check(setStringAt(props, kOfxParamPropPageChild, index++, name), "Frame Repair page control");
   return kOfxStatOK;
 }
@@ -771,6 +827,14 @@ OfxStatus instanceChanged(const OfxCommon& common, void* instance, OfxPropertySe
   (void)outArgs;
   std::string name;
   check(ofx::getPropString(g_common, inArgs, kOfxPropName, name), "changed parameter name");
+  if (name == "shiftloomPreview") return previewAction([&](Preview& request) {
+    const SourceClip clip(g_common, instance);
+    const auto frame = evaluate(clip, request.role == 2 ? readText(fetchParams(instance).manifest) : "",
+                                request.frame, request.role != 2);
+    request.sample(frame.image.width, frame.image.height, [&](int x, int y) {
+      return frame.image.data[std::size_t(y) * frame.image.width + x].data();
+    });
+  });
   if (name == kParamAnalyse || name == kParamGenerate) {
     const Params p = fetchParams(instance);
     try {
@@ -781,7 +845,7 @@ OfxStatus instanceChanged(const OfxCommon& common, void* instance, OfxPropertySe
       return kOfxStatFailed;
     }
   }
-  if (name == kParamFrames || name == kParamEngine) {
+  if (name == kParamFrames || name == kParamEngine || name == "protectCuts") {
     refreshPendingLine(instance);
     return kOfxStatOK;
   }
@@ -796,7 +860,12 @@ OfxStatus mainEntryImpl(const char* action, const void* handle, OfxPropertySetHa
   void* instance = const_cast<void*>(handle);
   try {
     if (action == nullptr) return kOfxStatErrBadHandle;
-    if (std::strcmp(action, kOfxImageEffectActionRender) == 0) return runRender(instance, inArgs);
+    if (std::strcmp(action, kOfxImageEffectActionIsIdentity) == 0) return identity(instance, inArgs, outArgs);
+    if (std::strcmp(action, kOfxImageEffectActionRender) == 0) {
+      const auto status = runRender(instance, inArgs);
+      if (status == kOfxStatOK) ofx::clearError(g_common, instance);
+      return status;
+    }
     if (std::strcmp(action, kOfxImageEffectActionGetFramesNeeded) == 0) {
       return runFramesNeeded(instance, inArgs, outArgs);
     }
@@ -814,17 +883,8 @@ OfxStatus mainEntryImpl(const char* action, const void* handle, OfxPropertySetHa
 // Writes a picture (top-first, placed at `domain`) into the Output clip for the render window.
 // Pixels outside the window are left untouched. Tiled renders are supported: the output bounds may
 // cover any subregion; the window must lie within both the output bounds and the full picture.
-void writeOutput(void* instance, double time, const OfxRectI& window, const fr::Image& picture,
+void writeOutput(OfxPropertySetHandle props, const OfxRectI& window, const fr::Image& picture,
                  const fr::Placement& domain) {
-  OfxImageClipHandle out = nullptr;
-  check(ofx::getClipHandle(g_common, instance, kOutputClip, &out), "Output clip handle");
-  // ponytail: nullptr region asks the host for its default tiled region (at least the effect's ROI,
-  // clipped to the Output RoD) per ofxImageEffect.h clipGetImage; no full-domain query needed.
-  OfxPropertySetHandle imageHandle = nullptr;
-  check(g_common.suites().imageEffect->clipGetImage(out, time, nullptr, &imageHandle), "Output image");
-  ImageGuard guard(g_common, imageHandle);
-  const OfxPropertySetHandle props = guard.get();
-
   const int bx1 = propInt(props, kOfxImagePropBounds, 0);
   const int by1 = propInt(props, kOfxImagePropBounds, 1);
   const int bx2 = propInt(props, kOfxImagePropBounds, 2);

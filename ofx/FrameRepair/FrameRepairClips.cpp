@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "FrameRepairOfx.h"
+#include "InputBounds.h"
 
 namespace shiftloom::ofxfr {
 namespace {
@@ -85,7 +86,8 @@ SourceClip::SourceClip(const OfxCommon& common, void* effect) : common_(common),
   const double hi = propDouble(common_, clipProps, kOfxImageEffectPropFrameRange, 1);
   std::int64_t firstFrame = 0;
   std::int64_t lastFrame = 0;
-  if (!wholeNumber(lo, &firstFrame) || !wholeNumber(hi, &lastFrame)) {
+  if (!ofx::connectedBounds(common_, effect_, false, firstFrame, lastFrame) &&
+      (!wholeNumber(lo, &firstFrame) || !wholeNumber(hi, &lastFrame))) {
     throw fr::Error(fr::ErrorKind::Input,
                     "Source clip frame range is not whole native frames (unsupported timing)");
   }
@@ -222,27 +224,30 @@ store::FrameMeta SourceClip::meta(std::int64_t frameNumber, const fr::Frame& fra
   return m;
 }
 
-std::vector<std::uint8_t> SourceClip::identityPixels(const fr::Frame& frame) {
+// The store and engine accept incremental rows, bottom first.
+template<class Consume>
+static void identityRows(const fr::Frame& frame, Consume consume) {
   const std::size_t w = frame.image.width;
-  const std::size_t h = frame.image.height;
-  const std::size_t rowBytes = w * sizeof(std::array<float, 4>);
-  std::vector<std::uint8_t> out(rowBytes * h);
-  for (std::size_t y = 0; y < h; ++y) {
-    // Bottom-to-top output row y comes from top-first picture row h-1-y.
-    std::memcpy(out.data() + y * rowBytes, frame.image.data.data() + (h - 1 - y) * w, rowBytes);
+  for (std::size_t y = frame.image.height; y > 0; --y) {
+    const auto* row = frame.image.data.data() + (y - 1) * w;
+    consume(reinterpret_cast<const std::uint8_t*>(row), w);
   }
-  return out;
 }
 
-store::InputReader makeInputReader(const SourceClip& clip) {
-  return [&clip](const store::InputKey& key, store::FrameConsumer& consumer) {
+store::InputReader makeInputReader(const SourceClip& clip, const fr::Frame* own, std::int64_t current) {
+  return [&clip, own, current](const store::InputKey& key, store::FrameConsumer& consumer) {
     if (key.role != store::Role::Source || key.view != kViewId) {
       throw fr::Error(fr::ErrorKind::Input, "Frame Repair reads only the Source input");
     }
-    const fr::Frame frame = clip.read(key.frame);
+    fr::Frame fetched;
+    const fr::Frame* picture = own;
+    if (!own || key.frame != current) {
+      fetched = clip.read(key.frame);
+      picture = &fetched;
+    }
+    const auto& frame = *picture;
     consumer.image(clip.meta(key.frame, frame));
-    const std::vector<std::uint8_t> pixels = SourceClip::identityPixels(frame);
-    consumer.pixels(pixels.data(), static_cast<std::size_t>(frame.image.width) * frame.image.height);
+    identityRows(frame, [&](const auto* row, std::size_t width) { consumer.pixels(row, width); });
   };
 }
 
@@ -254,8 +259,7 @@ fr::Frame SourceAdapter::read(std::size_t ordinal) {
 
 fr::Digest SourceAdapter::digest(std::size_t ordinal, const fr::Frame& frame) {
   ma::FrameIdentity identity(clip_.meta(clip_.first() + static_cast<std::int64_t>(ordinal), frame));
-  const std::vector<std::uint8_t> pixels = SourceClip::identityPixels(frame);
-  identity.addPixels(pixels.data(), static_cast<std::size_t>(frame.image.width) * frame.image.height);
+  identityRows(frame, [&](const auto* row, std::size_t width) { identity.addPixels(row, width); });
   return identity.finish();
 }
 

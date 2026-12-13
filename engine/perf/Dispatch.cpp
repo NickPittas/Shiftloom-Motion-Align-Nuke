@@ -193,6 +193,8 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   if (result.recipes.size() != nT) broke("the solver returned an incomplete recipe");
   const bool tiers = result.timing.size() == nT;
 
+  // Fast mode pins exact pairs without changing the solved recipes at other frames.
+  std::vector<bool> pinned(nT, false);
   out.donorFrames = donors;
   for (std::size_t i = 0; i < nT; ++i) {
     const FastRecipe& r = result.recipes[i];
@@ -211,6 +213,27 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       o.held = result.timing[i].held;
     }
     out.recipes.push_back(o);
+  }
+  for (const auto& pin : request.settings.performance.anchors) {
+    auto donor = std::lower_bound(donors.begin(), donors.end(), pin.source);
+    if (pin.target < target.start || pin.target > out.recipes.back().targetFrame ||
+        donor == donors.end() || *donor != pin.source) refuse("Manual match outside the input ranges");
+    const auto t = static_cast<std::size_t>(pin.target - target.start);
+    const auto d = static_cast<std::uint32_t>(donor - donors.begin());
+    if (options.detectCuts) {
+      bool within = false;
+      for (std::size_t i = 0; i < result.targetShots.size(); ++i) {
+        const auto& ts = result.targetShots[i];
+        const auto& ss = result.sourceShots.at(i);
+        if (t >= ts.begin && t < ts.end && d >= ss.begin && d < ss.end) within = true;
+      }
+      if (!within) refuse("Manual match crosses a detected cut");
+    }
+    Recipe exact;
+    exact.targetFrame = pin.target;
+    exact.donorIndex[0] = d;
+    out.recipes[t] = exact;
+    pinned[t] = true;
   }
   if (!fractional) return;
   if (!tiers) broke("the solver returned no retime phases");
@@ -235,7 +258,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       sample.phase = donor;
       sample.op.a = donor;
       sample.reason = SampleReason::Strict;
-      if (phase >= previous && phase < s.end - 1) {
+      if (!pinned[i] && phase >= previous && phase < s.end - 1 && phase != std::floor(phase)) {
         const auto lo = static_cast<std::uint32_t>(phase);
         sample.phase = phase;
         sample.op = {SampleOpKind::Between, lo, lo + 1, phase - lo};

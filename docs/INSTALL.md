@@ -4,22 +4,22 @@
 2. Download **Shiftloom-Nuke-Linux.run**. Open a terminal in the folder containing it and run this one command. Enter your Linux password if prompted.
 
    ```sh
-   bash Shiftloom-Nuke-Linux.run
+   bash Shiftloom-Nuke-Linux.run --panel
    ```
 
-3. When you see **Installed and verified**, open Nuke. Press **Tab** in the Node Graph and type **Shiftloom**.
+3. After installation, open Nuke. Press **Tab** in the Node Graph and type **Shiftloom**.
 
 Use the same command for updates. The installer checks the new files, replaces both Shiftloom bundles in `/usr/OFX/Nuke` and keeps no backups. It leaves other plug-ins, scripts and saved results alone. No extraction, toolbar setup or library installation is required.
 
-This Linux x86-64 installer contains build `d368c4d`. Skip the old Linux `4429407` ZIP.
+The panel installs in `~/.nuke/Shiftloom` and registers one line in `~/.nuke/menu.py`. Select one node and choose **Shiftloom → Open selected node panel**. Use `--remove-panel` to remove that registration and the panel files, or `--ofx-only` to update only the bundles.
 
 ### Find the nodes
 
-Open **Shiftloom** on the Nodes toolbar or press **Tab** over the Node Graph and search for `ShiftloomMotionAlign` or `ShiftloomFrameRepair`. Double-click the node to open Properties. No startup script is required. The Nuke classes are `OFXcom.shiftloom.MotionAlign_v1` and `OFXcom.shiftloom.FrameRepair_v1`.
+Open **Shiftloom** on the Nodes toolbar or press **Tab** over the Node Graph and search for `ShiftloomMotionAlign` or `ShiftloomFrameRepair`. Double-click the node to open Properties. No startup script is required. With the panel installed, the Shiftloom toolbar creates a Motion Align group containing the solver and a native Retime. Choose **Source**, **Target** or **User Defined** under **Output range**. The underlying OFX classes are `OFXcom.shiftloom.MotionAlign_v1` and `OFXcom.shiftloom.FrameRepair_v1`.
 
 ### First use
 
-1. **Motion Align** — Connect generated footage to Source and the original to Target. Set **Retime method** to **Whole Frames**, leave **Detect cuts** and **Follow Performance** off, then click **Analyse**. Watch Nuke’s Progress panel and wait for **Result ready** in Status before viewing the result. Choose **RIFE CPU** or **RIFE CUDA** for fractional timing and click **Analyse** again. Follow Performance is optional and enables Priority, Pairs and Hold controls.
+1. **Motion Align** — Connect generated footage to Source and the original to Target. Set **Retime method** to **Whole Frames**, leave **Detect cuts** and **Follow Performance** off, then click **Analyse**. Watch Nuke’s Progress panel and wait for **Result ready** in Status before viewing the result. Choose **RIFE CPU** or **RIFE CUDA** for fractional timing and click **Analyse** again. Use Match frames for manual pairs. Follow Performance enables Priority and Hold controls.
 2. **Frame Repair** — Connect Source and press **Analyse**. The editable **Frames** field lists new repeated frames. If there are none, Status says so. Choose **FFmpeg** and press **Generate** to repair the listed frames. The Nuke process needs `ffmpeg` on PATH with the `minterpolate` filter. Check the repaired frame in the Viewer. Standard premultiplied RGBA input is supported.
 3. Use full resolution, single view and the correct input colorspaces. Keep the stored result folders available when moving a script.
 
