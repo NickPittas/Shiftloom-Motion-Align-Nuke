@@ -19,6 +19,8 @@ foreach(_shiftloom_required IN ITEMS shiftloom_ofx_common shiftloom_ma_perf shif
   endif()
 endforeach()
 
+include(${CMAKE_CURRENT_LIST_DIR}/OFXResources.cmake)
+
 add_library(shiftloom_ofx_motion_align MODULE ofx/MotionAlignOfx.cpp)
 set_target_properties(shiftloom_ofx_motion_align PROPERTIES
   OUTPUT_NAME "ShiftloomMotionAlign"
@@ -38,9 +40,8 @@ else()
   set(_shiftloom_ofx_arch "Linux-x86-64")
 endif()
 set(_shiftloom_ofx_bundle_dir "${CMAKE_BINARY_DIR}/ShiftloomMotionAlign.ofx.bundle/Contents/${_shiftloom_ofx_arch}")
-set_target_properties(shiftloom_ofx_motion_align PROPERTIES
-  LIBRARY_OUTPUT_DIRECTORY "${_shiftloom_ofx_bundle_dir}"
-  RUNTIME_OUTPUT_DIRECTORY "${_shiftloom_ofx_bundle_dir}")
+# Per-configuration output dirs: the .ofx lands directly in Contents/<arch> for every configuration, with no Release/.
+shiftloom_ofx_set_config_output_dirs(shiftloom_ofx_motion_align "${_shiftloom_ofx_bundle_dir}")
 
 target_link_libraries(shiftloom_ofx_motion_align PRIVATE
   shiftloom_ofx_common
@@ -49,3 +50,8 @@ target_link_libraries(shiftloom_ofx_motion_align PRIVATE
   shiftloom_store)
 
 shiftloom_ma_apply_policy(shiftloom_ofx_motion_align)
+
+# Runtime scripts: rife_worker.py (FrameRepairPlugin workerScriptPath), and the face worker plus its wheel lock
+# (engine/perf/Face.cpp appFaceProvision reads them from the tools directory).
+shiftloom_ofx_stage_tools(shiftloom_ofx_motion_align "${_shiftloom_ofx_bundle_dir}"
+  rife_worker.py motion_align_face.py motion-align-face-lock.txt)

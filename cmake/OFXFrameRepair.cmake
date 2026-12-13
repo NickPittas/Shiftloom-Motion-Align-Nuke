@@ -32,15 +32,17 @@ add_library(shiftloom_ofx_frame_repair MODULE
   ofx/FrameRepair/FrameRepairClips.cpp
   ofx/FrameRepair/FrameRepairPlugin.cpp)
 
+include(${CMAKE_CURRENT_LIST_DIR}/OFXResources.cmake)
+
 set_target_properties(shiftloom_ofx_frame_repair PROPERTIES
   PREFIX ""
   SUFFIX ".ofx"
   OUTPUT_NAME "ShiftloomFrameRepair"
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
-  VISIBILITY_INLINES_HIDDEN ON
-  LIBRARY_OUTPUT_DIRECTORY "${_shiftloom_ofx_bundle_dir}"
-  RUNTIME_OUTPUT_DIRECTORY "${_shiftloom_ofx_bundle_dir}")
+  VISIBILITY_INLINES_HIDDEN ON)
+# Per-configuration output dirs: the .ofx lands directly in Contents/<arch> for every configuration, with no Release/.
+shiftloom_ofx_set_config_output_dirs(shiftloom_ofx_frame_repair "${_shiftloom_ofx_bundle_dir}")
 
 target_link_libraries(shiftloom_ofx_frame_repair PRIVATE
   shiftloom_ofx_common
@@ -48,3 +50,6 @@ target_link_libraries(shiftloom_ofx_frame_repair PRIVATE
   shiftloom_store
   ${CMAKE_DL_LIBS})
 shiftloom_ma_apply_policy(shiftloom_ofx_frame_repair)
+
+# Runtime script read by FrameRepairPlugin workerScriptPath(): <bundle>/Contents/Resources/tools/rife_worker.py.
+shiftloom_ofx_stage_tools(shiftloom_ofx_frame_repair "${_shiftloom_ofx_bundle_dir}" rife_worker.py)
