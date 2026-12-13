@@ -41,10 +41,20 @@ Finish or cancel every running job, render and analysis in Nuke first. Never res
 
 ### Load for one session without installing
 
-Point `OFX_PLUGIN_PATH` at the extracted folder, then start Nuke from that same session; the bundles load for that session only. If `OFX_PLUGIN_PATH` already has a value in this session, keep it and add this folder to the existing entries instead of replacing them:
+Point `OFX_PLUGIN_PATH` at the extracted folder, then start Nuke from that same session; if the bundles load, they load for that session only. If `OFX_PLUGIN_PATH` already has a value in this session, prepend this folder to the existing entries instead of replacing them. The block below sets the variable for that single Nuke launch only and restores the previous value afterward; when the variable was unset before, the restore leaves it unset:
 
 ```powershell
-$env:OFX_PLUGIN_PATH = 'C:\path\to\extracted-folder'
+$prev = $env:OFX_PLUGIN_PATH
+try {
+    if ($prev) {
+        $env:OFX_PLUGIN_PATH = "C:\path\to\extracted-folder;$prev"
+    } else {
+        $env:OFX_PLUGIN_PATH = 'C:\path\to\extracted-folder'
+    }
+    nuke
+} finally {
+    $env:OFX_PLUGIN_PATH = $prev
+}
 ```
 
 ### Find the nodes

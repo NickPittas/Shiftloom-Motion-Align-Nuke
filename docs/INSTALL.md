@@ -41,10 +41,10 @@ Finish or cancel every running job, render and analysis in Nuke first. Never res
 
 ### Load for one session without installing
 
-Point `OFX_PLUGIN_PATH` at the extracted corrected-package folder before starting Nuke; the bundles load for that session only. If `OFX_PLUGIN_PATH` already has a value, keep it and add this folder to the existing entries instead of replacing them:
+Point `OFX_PLUGIN_PATH` at the extracted corrected-package folder before starting Nuke; if the bundles load, they load for that session only. If `OFX_PLUGIN_PATH` already has a value, prepend this folder to the existing entries instead of replacing them. The command below sets the variable for that single Nuke launch only and keeps any existing entries:
 
 ```sh
-OFX_PLUGIN_PATH=/path/to/corrected-package nuke
+OFX_PLUGIN_PATH="/path/to/corrected-package${OFX_PLUGIN_PATH:+:$OFX_PLUGIN_PATH}" nuke
 ```
 
 ### Find the nodes
