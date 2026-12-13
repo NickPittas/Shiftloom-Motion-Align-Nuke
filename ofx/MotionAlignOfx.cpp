@@ -351,17 +351,21 @@ Clip loadClip(const Host& h, const char* name) {
   return clip;
 }
 
+// Synchronous host poll, only on the thread that owns the action. A host abort or a progress ReplyNo is a
+// user cancellation: it caches the existing cancel flag and returns normally, so the pure hooks.cancelled
+// atomic observes it and the dispatcher reports Status::Cancelled. It never throws a cancellation. A
+// genuine progress failure throws and propagates distinctly as a failure.
 void pollHost(Host& h) {
-  if (h.cancelled->load()) fail("cancelled");
+  if (h.cancelled->load()) return;  // cancellation already cached: nothing left to poll
   if (ofx::hostAborted(*h.common, h.instance)) {
     h.cancelled->store(true);
-    fail("cancelled");
+    return;
   }
   if (h.progress != nullptr && h.progress->active() && h.fraction != nullptr) {
     const OfxStatus s = h.progress->update(static_cast<double>(h.fraction->load()));
     if (s == kOfxStatReplyNo) {
       h.cancelled->store(true);
-      fail("cancelled");
+      return;
     }
     if (s != kOfxStatOK) fail("progress update failed");
   }
@@ -902,9 +906,12 @@ void setStatus(const ofx::OfxCommon& c, void* instance, const std::string& text)
   }
 }
 
+// Checked read (T20): a failed manifest read throws instead of reporting a false "no result yet".
 std::string manifestText(const ofx::OfxCommon& c, void* instance) {
   std::string text;
-  ofx::getParamString(c, requireParam(c, instance, "manifest"), text);
+  if (ofx::getParamString(c, requireParam(c, instance, "manifest"), text) != kOfxStatOK) {
+    fail("the saved manifest could not be read");
+  }
   return text;
 }
 
@@ -936,12 +943,22 @@ bool switchManifest(const ofx::OfxCommon& c, void* instance, const std::string& 
     return false;
   }
   std::string previous;
-  const OfxStatus snapshotted = ofx::getParamString(c, p, previous);
+  if (ofx::getParamString(c, p, previous) != kOfxStatOK) {
+    // Refuse the publication before any edit when the old value cannot be snapshotted: nothing is
+    // written, so the previous manifest is untouched and the kept claim stays true. The reason is
+    // thrown through the store's callback-exception path so the status names it.
+    result.state = SwitchState::PreviousKept;
+    result.hostError = "the previous manifest value could not be snapshotted; the switch was refused before any edit";
+    throw std::runtime_error(result.hostError);
+  }
   ofx::ParamEditGroup group;
   if (group.begin(c, set, "Motion Align analysis") != kOfxStatOK) {
     result.state = SwitchState::PreviousKept;  // the group never opened; nothing was written
     return false;
   }
+  // Indeterminate from the first mutation on and retained until an outcome is confirmed: an exception
+  // anywhere after this point leaves the unconfirmed state, suppressing the "previous is kept" claim.
+  result.state = SwitchState::Indeterminate;
   const OfxStatus wrote = ofx::setParamString(c, p, text.c_str());
   const OfxStatus ended = group.end();  // balanced exactly once; the destructor is a no-op afterwards
   if (wrote == kOfxStatOK && ended == kOfxStatOK) {
@@ -950,13 +967,9 @@ bool switchManifest(const ofx::OfxCommon& c, void* instance, const std::string& 
   }
   result.hostError = wrote != kOfxStatOK ? "manifest write failed (" + std::to_string(wrote) + ")"
                                          : "manifest undo group failed (" + std::to_string(ended) + ")";
-  if (snapshotted == kOfxStatOK) {
-    const OfxStatus restored = ofx::setParamString(c, p, previous.c_str());
-    if (restored != kOfxStatOK)
-      result.rollbackError = "restoring the previous manifest failed (" + std::to_string(restored) + ")";
-  } else {
-    result.rollbackError = "the previous manifest value could not be snapshotted";
-  }
+  const OfxStatus restored = ofx::setParamString(c, p, previous.c_str());
+  if (restored != kOfxStatOK)
+    result.rollbackError = "restoring the previous manifest failed (" + std::to_string(restored) + ")";
   std::string current;
   if (ofx::getParamString(c, p, current) != kOfxStatOK) {
     result.state = SwitchState::Indeterminate;  // the readback reported no definite state
@@ -966,7 +979,7 @@ bool switchManifest(const ofx::OfxCommon& c, void* instance, const std::string& 
     result.state = SwitchState::Applied;  // the new value is active despite the host error
     return true;
   }
-  if (snapshotted == kOfxStatOK && current == previous) {
+  if (current == previous) {
     result.state = SwitchState::PreviousKept;  // the previous value is confirmed active
     return false;
   }
@@ -976,7 +989,13 @@ bool switchManifest(const ofx::OfxCommon& c, void* instance, const std::string& 
 
 // Status is a pure function of the saved manifest and the current controls (S-2a). Never writes the manifest.
 void refreshStatus(const ofx::OfxCommon& c, void* instance) {
-  const std::string text = manifestText(c, instance);
+  std::string text;
+  try {
+    text = manifestText(c, instance);
+  } catch (const std::exception&) {
+    setStatus(c, instance, "The saved manifest could not be read.");
+    return;
+  }
   if (text.empty()) {
     setStatus(c, instance, kNoResult);
     return;
@@ -1083,7 +1102,9 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
       fail("the host does not provide temporal clip access, which Motion Align Analyse needs to read every frame");
     }
     if (progress.start(c, instance, "Analysing Motion Align") != kOfxStatOK) {
-      setStatus(c, instance, "Progress is unavailable on this host; Analyse was not run.");
+      // Route through the retained status: a previous result may still be active; never claim no result.
+      setStatus(c, instance,
+                retainedStatus(c, instance, "Progress is unavailable on this host; Analyse was not run."));
       return;
     }
 
@@ -1126,8 +1147,13 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     if (fractional) {
       hooks.rife = perf::makeRifeFactory(dataDirectory(), requiredTool(toolsDir, "rife_worker.py"));
     }
+    // Cancellation and progress hooks stay pure atomics: solver threads may call them and they never
+    // touch the host. Host polling runs only through the callerCheckpoint, invoked synchronously on
+    // the thread that entered analyse(); the dispatcher retains any thrown checkpoint exception, signals
+    // stop across the solver lanes and surfaces Status::Failed before any result is interpreted.
     hooks.cancelled = [&cancelled]() { return cancelled.load(); };
     hooks.progress = [&fraction](perf::Stage, float f) { fraction.store(f); };
+    hooks.callerCheckpoint = [&h]() { pollHost(h); };
 
     perf::Analysis analysis;
     perf::Failure failure;
@@ -1142,8 +1168,13 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     }
 
     // The engine ran synchronously; poll the host now so an abort or progress refusal cancels before
-    // serialization and any publication work start.
+    // serialization and any publication work start. A user cancellation caches and returns normally;
+    // the cached flag is checked here. A genuine progress failure throws out of this scope.
     pollHost(h);
+    if (cancelled.load()) {
+      setStatus(c, instance, retainedStatus(c, instance, "Analyse cancelled."));
+      return;
+    }
 
     const std::string text = perf::serializeAnalysis(analysis);
     job.addPayload(kAnalysisFile, text.data(), text.size());
@@ -1160,16 +1191,12 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
     callbacks.edits = [&c, instance]() { return snapshotInputs(readControls(c, instance)).edits; };
     callbacks.maskConnected = [&c, instance]() { return clipConnected(c, instance, kMaskClip); };
     // Every store cancellation check polls the host (including the final checks before the durable
-    // rename and before the manifest switch): a host abort or progress ReplyNo is a cancellation,
-    // cached before it is reported; a non-cancellation progress failure propagates by name instead.
+    // rename and before the manifest switch): a host abort or progress ReplyNo caches the cancellation
+    // and returns normally, and the cached flag is the answer; a genuine progress failure throws and
+    // propagates by name instead.
     callbacks.cancelled = [&h, &cancelled]() {
-      try {
-        pollHost(h);
-      } catch (const std::exception&) {
-        if (cancelled.load()) return true;
-        throw;
-      }
-      return false;
+      pollHost(h);
+      return cancelled.load();
     };
     callbacks.switchManifest = [&c, instance, &switchResult](const std::string& manifest) {
       return switchManifest(c, instance, manifest, switchResult);
@@ -1190,9 +1217,10 @@ void runAnalyse(const ofx::OfxCommon& c, void* instance) {
       setStatus(c, instance, retainedStatus(c, instance, "Analyse cancelled."));
     } else if (e.code() == store::Code::InputsChanged) {
       setStatus(c, instance, retainedStatus(c, instance, "Inputs or settings changed during Analyse; press again."));
-    } else if (e.code() == store::Code::ManifestSwitchFailed && switchResult.state == SwitchState::Indeterminate) {
-      // The store's "previous result is kept" claim is not established: neither the write nor the
-      // readback reported a definite state. Report the indeterminate result instead of the claim.
+    } else if (e.code() == store::Code::ManifestSwitchFailed && switchResult.state != SwitchState::PreviousKept) {
+      // No confirmed outcome: neither the write nor the readback confirmed the previous manifest is
+      // active. This covers every unconfirmed state, including an exception raised mid-switch, so the
+      // store's "previous result is kept" claim is never made here. Report the unknown result instead.
       setStatus(c, instance,
                 "Analyse failed: the manifest switch result is unknown; neither the previous nor the new "
                 "result is confirmed. Check the saved manifest before relying on a result.");
