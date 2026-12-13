@@ -18,8 +18,10 @@
 //
 // UNVERIFIED SDK assumptions: every call marked "UNVERIFIED" uses a name or argument order taken from the T4 evidence
 // (build/r31-evidence) or from memory and must be confirmed against the SDK 27 headers on the Windows build host.
-// Frame times are derived from the parent comp frame duration and the layer in-point; interpreted footage rates, display
-// origins and proxies are refused or unverified as listed in the report.
+// Frame times are the source item's own native frame model (T20 finding 3): the footage interpretation rate (conform,
+// else native) or the source composition's own frame duration, with the layer's exact in-point and an exclusive
+// out-point; the parent comp frame duration is never used. Interpreted footage, pulldown, loops, proxies, stills,
+// solids, non-video sources and placeholders are refused.
 
 #include "AEConfig.h"
 #include "AE_EffectVers.h"
@@ -52,6 +54,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -138,6 +141,7 @@ struct Suites {
   SuiteRef<AEGP_EffectSuite5> effect;
   SuiteRef<AEGP_StreamSuite7> stream;
   SuiteRef<AEGP_KeyframeSuite5> keyframe;  // UNVERIFIED: marker streams are read and written through the keyframe suite
+  SuiteRef<AEGP_FootageSuite5> footage;    // source footage interpretation (SDK 27; kAEGPFootageSuiteVersion5 frozen AE 10.0)
   SuiteRef<AEGP_UtilitySuite6> util;
   SuiteRef<AEGP_LayerRenderOptionsSuite2> lro;  // AEGP_NewFromUpstreamOfEffect, SetTime, SetWorldType, Dispose (SDK 27)
   SuiteRef<AEGP_RenderSuite5> render;           // AEGP_RenderAndCheckoutLayerFrame, AEGP_GetReceiptWorld, AEGP_CheckinFrame (SDK 27)
@@ -155,6 +159,7 @@ struct Suites {
         effect(b, kAEGPEffectSuite, kAEGPEffectSuiteVersion5),
         stream(b, kAEGPStreamSuite, kAEGPStreamSuiteVersion7),
         keyframe(b, kAEGPKeyframeSuite, kAEGPKeyframeSuiteVersion5),
+        footage(b, kAEGPFootageSuite, kAEGPFootageSuiteVersion5),
         util(b, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6),
         lro(b, kAEGPLayerRenderOptionsSuite, kAEGPLayerRenderOptionsSuiteVersion2),
         render(b, kAEGPRenderSuite, kAEGPRenderSuiteVersion5),
@@ -236,6 +241,11 @@ std::int64_t qFloor(const Q& a) {
   if ((a.n % a.d != 0) && (a.n < 0)) --q;
   return q;
 }
+std::int64_t qCeil(const Q& a) {
+  std::int64_t c = a.n / a.d;
+  if ((a.n % a.d != 0) && (a.n > 0)) ++c;
+  return c;
+}
 Q qFromTime(const A_Time& t) {
   if (t.scale == 0) refuse("internal: a time has a zero scale");
   return qMake(static_cast<std::int64_t>(t.value), static_cast<std::int64_t>(t.scale));
@@ -248,6 +258,56 @@ A_Time toATime(const Q& q) {
   t.value = static_cast<A_long>(q.n);
   t.scale = static_cast<A_u_long>(q.d);
   return t;
+}
+
+// Exact rational for a double produced by dividing integers (continued fractions, bit-exact round trip, bounded denominator).
+// Frozen MotionAlignAE.cpp precedent: a rate that does not round-trip exactly is refused, never approximated.
+bool exactRate(double f, Q& out) {
+  if (!(f > 0.0) || !std::isfinite(f)) return false;
+  std::int64_t h0 = 0, h1 = 1, k0 = 1, k1 = 0;
+  double x = f;
+  for (int i = 0; i < 48; ++i) {
+    const double a = std::floor(x);
+    if (a > 1.0e9) return false;
+    const std::int64_t ai = static_cast<std::int64_t>(a);
+    const std::int64_t h2 = ai * h1 + h0, k2 = ai * k1 + k0;
+    if (k2 > 1000000) return false;
+    h0 = h1;
+    h1 = h2;
+    k0 = k1;
+    k1 = k2;
+    if (k1 > 0 && static_cast<double>(h1) / static_cast<double>(k1) == f) {
+      out = qMake(h1, k1);
+      return true;
+    }
+    const double frac = x - a;
+    if (frac < 1.0e-12) return false;
+    x = 1.0 / frac;
+  }
+  return false;
+}
+
+// A host checkout time expressed as one exact scale shared by a layer time and the frame duration (frozen MotionAlign2AE.cpp
+// makeCoTime): the scale is the LCM of the two denominators, time/step are signed A_long and the scale a positive A_u_long.
+// A time that does not fit is refused; nothing is floored.
+struct CoTime {
+  A_long time = 0, step = 0;
+  A_u_long scale = 1;
+};
+CoTime makeCoTime(const Q& te, const Q& fd) {
+  const std::int64_t g = gcd64(te.d, fd.d);
+  std::int64_t L;
+  if (mulOv(te.d / g, fd.d, L) || L <= 0 || L > static_cast<std::int64_t>(std::numeric_limits<A_u_long>::max()))
+    refuse("a frame time is not representable at a common host time scale");
+  std::int64_t t, st;
+  if (mulOv(te.n, L / te.d, t) || mulOv(fd.n, L / fd.d, st) || t > std::numeric_limits<A_long>::max() ||
+      t < std::numeric_limits<A_long>::min() || st > std::numeric_limits<A_long>::max() || st <= 0)
+    refuse("a frame time does not fit the host time range at its exact scale");
+  CoTime c;
+  c.time = static_cast<A_long>(t);
+  c.step = static_cast<A_long>(st);
+  c.scale = static_cast<A_u_long>(L);
+  return c;
 }
 
 // ======================================================================================================================
@@ -516,13 +576,17 @@ Instance reacquireInstance(Suites& s, const Transient& t) {
 }
 
 // ======================================================================================================================
-// F. Timing: frame ordinal <-> layer time, exactly, from the parent comp frame duration and the layer in-point.
+// F. Timing: the source item's native frame model, exactly (T20 finding 3). The frame duration is the source's own
+// (the footage interpretation rate, else the source composition's frame duration); the layer contributes its exact
+// in-point and an exclusive out-point. The parent comp frame duration is never used.
 // ======================================================================================================================
 struct Timing {
-  Q inPoint;     // layer time of ordinal 0
-  Q frameDur;    // one native frame
-  std::int64_t count = 0;
-  A_Time fdur{};  // the comp frame duration as the host reports it
+  Q inPoint;     // layer/source time of the layer in-point (inclusive start)
+  Q outPoint;    // inPoint + duration (exclusive end)
+  Q frameDur;    // the source's native frame duration, positive
+  Q par;         // the source item's actual pixel aspect ratio
+  std::int64_t k0 = 0;     // native frame number of the first touched frame: floor(inPoint / frameDur)
+  std::int64_t count = 0;  // touched native frames: ceil(outPoint / frameDur) - k0
 };
 
 Timing readTiming(Suites& s, AEGP_LayerH layer) {
@@ -534,28 +598,107 @@ Timing readTiming(Suites& s, AEGP_LayerH layer) {
   if (flags & AEGP_LayerFlag_COLLAPSE) refuse("the layer is collapsed / continuously rasterized; its native pixels are not defined (unsupported)");
   if (flags & (AEGP_LayerFlag_ADJUSTMENT_LAYER | AEGP_LayerFlag_NULL_LAYER)) refuse("the layer is an adjustment or null layer and has no source frames");
 
-  AEGP_CompH comp = nullptr;
-  ck(s.layer->AEGP_GetLayerParentComp(layer, &comp), "AEGP_GetLayerParentComp");
-  Timing tm;
-  ck(s.comp->AEGP_GetCompFrameDuration(comp, &tm.fdur), "AEGP_GetCompFrameDuration");
-  tm.frameDur = qFromTime(tm.fdur);
-  if (tm.frameDur.n <= 0) refuse("the composition has a non-positive frame duration");
+  // T20 finding 3: only 100% stretch has an unambiguous native frame mapping.
+  A_Ratio stretch;
+  ck(s.layer->AEGP_GetLayerStretch(layer, &stretch), "AEGP_GetLayerStretch");
+  if (stretch.num != stretch.den) refuse("the layer is time-stretched; only 100% stretch is supported");
 
+  AEGP_ItemH item = nullptr;
+  ck(s.layer->AEGP_GetLayerSourceItem(layer, &item), "AEGP_GetLayerSourceItem");
+  if (!item) refuse("the layer has no source item (solid, text, shape or camera layers are unsupported)");
+  AEGP_ItemType it = AEGP_ItemType_NONE;
+  ck(s.item->AEGP_GetItemType(item, &it), "AEGP_GetItemType");
+  if (it != AEGP_ItemType_FOOTAGE && it != AEGP_ItemType_COMP) refuse("the layer source is neither footage nor a composition");
+
+  // Item-level refusals apply to every source, compositions included: missing and proxy state are not native frames.
+  AEGP_ItemFlags iflags = 0;
+  ck(s.item->AEGP_GetItemFlags(item, &iflags), "AEGP_GetItemFlags");
+  if (iflags & (AEGP_ItemFlag_MISSING | AEGP_ItemFlag_MISSING_PROXY)) refuse("the source item is missing");
+  if (iflags & AEGP_ItemFlag_USING_PROXY) refuse("the source item is displaying its proxy; the native frames are not in use (unsupported)");
+
+  A_Ratio par;
+  ck(s.item->AEGP_GetItemPixelAspectRatio(item, &par), "AEGP_GetItemPixelAspectRatio");
+  if (par.num <= 0 || par.den <= 0) refuse("the source reports an invalid pixel aspect ratio");
+
+  A_Time itemDurT{};
+  ck(s.item->AEGP_GetItemDuration(item, &itemDurT), "AEGP_GetItemDuration");
+  const Q itemDur = qFromTime(itemDurT);
+
+  // The source's own native frame duration, never the parent comp's.
+  Q fd;
+  if (it == AEGP_ItemType_FOOTAGE) {
+    if (!(iflags & AEGP_ItemFlag_HAS_VIDEO)) refuse("the footage has no video");
+    if (iflags & AEGP_ItemFlag_STILL) refuse("the footage is a still image; a frame sequence is required");
+    if (!s.footage) refuse("the AEGP Footage Suite is unavailable in this After Effects build");
+    AEGP_FootageH fh = nullptr;
+    ck(s.footage->AEGP_GetMainFootageFromItem(item, &fh), "AEGP_GetMainFootageFromItem");
+    AEGP_FootageSignature sig = AEGP_FootageSignature_NONE;
+    ck(s.footage->AEGP_GetFootageSignature(fh, &sig), "AEGP_GetFootageSignature");
+    if (sig == AEGP_FootageSignature_SOLID || sig == AEGP_FootageSignature_MISSING) refuse("the footage is a solid or placeholder");
+    AEGP_FootageInterp fi;
+    std::memset(&fi, 0, sizeof fi);
+    ck(s.footage->AEGP_GetFootageInterpretation(item, FALSE, &fi), "AEGP_GetFootageInterpretation");
+    if (fi.il.type != FIEL_Type_FRAME_RENDERED) refuse("the footage is interpreted as interlaced / field-separated (unsupported)");
+    if (fi.pd != AEGP_PulldownPhase_NO_PULLDOWN) refuse("the footage has a pulldown interpretation (unsupported)");
+    if (fi.loop.loops != 1) refuse("the footage is looped in its interpretation (unsupported)");
+    const double selRate = (fi.conform_fpsF == 0.0) ? fi.native_fpsF : fi.conform_fpsF;
+    if (!(selRate > 0.0)) refuse("the footage frame rate is not positive (ambiguous frame times)");
+    Q fps;
+    if (!exactRate(selRate, fps)) refuse("the footage frame rate is not an exact rational (ambiguous frame times)");
+    fd = qDiv(Q{1, 1}, fps);
+  } else {
+    AEGP_CompH ch = nullptr;
+    ck(s.comp->AEGP_GetCompFromItem(item, &ch), "AEGP_GetCompFromItem");
+    A_Time fdur{};
+    ck(s.comp->AEGP_GetCompFrameDuration(ch, &fdur), "AEGP_GetCompFrameDuration");
+    fd = qFromTime(fdur);
+    if (fd.n <= 0) refuse("the source composition reports a non-positive frame duration");
+  }
+
+  // Exact layer in-point and the exclusive out-point, inside the source duration. Layer time is source time; the comp
+  // offset is never applied on top of it (no double offset).
   A_Time in{}, dur{};
   ck(s.layer->AEGP_GetLayerInPoint(layer, AEGP_LTimeMode_LayerTime, &in), "AEGP_GetLayerInPoint");
   ck(s.layer->AEGP_GetLayerDuration(layer, AEGP_LTimeMode_LayerTime, &dur), "AEGP_GetLayerDuration");
+  Timing tm;
+  tm.frameDur = fd;
+  tm.par = qMake(par.num, static_cast<std::int64_t>(par.den));
   tm.inPoint = qFromTime(in);
   const Q span = qFromTime(dur);
+  if (tm.inPoint.n < 0) refuse("the layer starts before its source begins (negative source time)");
   if (span.n <= 0) refuse("the layer has no duration");
-  const Q frames = qDiv(span, tm.frameDur);
-  tm.count = qFloor(frames) + (frames.n % frames.d != 0 ? 1 : 0);  // a partial last frame is still one native frame
+  tm.outPoint = qAdd(tm.inPoint, span);
+  if (qSub(tm.outPoint, itemDur).n > 0) refuse("the layer extends past the end of its source (frames would be held or looped)");
+
+  // The layer offset is always in comp time. At 100% stretch the layer<->comp conversions must be exact translations
+  // by that offset; anything else means the time mapping is not the native one.
+  A_Time off{};
+  ck(s.layer->AEGP_GetLayerOffset(layer, &off), "AEGP_GetLayerOffset");
+  const Q offQ = qFromTime(off);
+  A_Time compT{}, backT{};
+  ck(s.layer->AEGP_ConvertLayerToCompTime(layer, &in, &compT), "AEGP_ConvertLayerToCompTime");
+  ck(s.layer->AEGP_ConvertCompToLayerTime(layer, &compT, &backT), "AEGP_ConvertCompToLayerTime");
+  if (qCmp(qAdd(tm.inPoint, offQ), qFromTime(compT)) != 0 || qCmp(tm.inPoint, qFromTime(backT)) != 0)
+    refuse("the layer's time mapping is not an exact translation by its offset (unsupported)");
+
+  // The touched native frames: k0 = floor(in / fd), kEnd = ceil(out / fd), count = kEnd - k0.
+  tm.k0 = qFloor(qDiv(tm.inPoint, tm.frameDur));
+  const std::int64_t kEnd = qCeil(qDiv(tm.outPoint, tm.frameDur));
+  tm.count = kEnd - tm.k0;
   if (tm.count <= 0) refuse("the layer has no native frames");
   return tm;
 }
 
-// The native ordinal whose interval contains layer time t (exact, subframe times included).
-std::int64_t ordinalOf(const Timing& tm, const A_Time& t) { return qFloor(qDiv(qSub(qFromTime(t), tm.inPoint), tm.frameDur)); }
-A_Time timeOf(const Timing& tm, std::int64_t ordinal) { return toATime(qAdd(tm.inPoint, qMul(Q{ordinal, 1}, tm.frameDur))); }
+// The native frame number whose interval contains layer time t (exact floor). Valid for any time.
+std::int64_t nativeOf(const Timing& tm, const Q& t) { return qFloor(qDiv(t, tm.frameDur)); }
+// True only when layer time t is inside the layer's active range [inPoint, outPoint): the marker eligibility test.
+bool inActiveRange(const Timing& tm, const Q& t) { return qCmp(t, tm.inPoint) >= 0 && qCmp(t, tm.outPoint) < 0; }
+// The capture time of native frame n: its nominal frame start, clamped to the layer in-point for the first, partial
+// frame. Exact; never floored.
+Q captureTime(const Timing& tm, std::int64_t native) {
+  const Q nominal = qMul(Q{native, 1}, tm.frameDur);
+  return qCmp(nominal, tm.inPoint) < 0 ? tm.inPoint : nominal;
+}
 
 // Exact reduced rational of each marker start, subframes kept, in host order. Generate's snapshot, its publish check and the
 // Status comparison all use this one form, so the store compares identical values.
@@ -617,18 +760,20 @@ fr::Image worldToImage(const PF_EffectWorld& w, const WorldFmt& f) {
 }
 
 // Feeds one frame to the store consumer: metadata first, then every pixel bottom-to-top, little-endian RGBA32F.
-void feedFrame(const fr::Frame& f, std::int64_t ordinal, std::int64_t count, const Timing& tm, st::FrameConsumer& c) {
+// `native` is the frame's native number (the source frame index, not the layer-relative ordinal); the range, time,
+// rate and pixel aspect recorded with it are the source's own native timing (T20 finding 3).
+void feedFrame(const fr::Frame& f, std::int64_t native, const Timing& tm, st::FrameConsumer& c) {
   const std::uint32_t W = f.image.width, H = f.image.height;
   st::FrameMeta meta;
   meta.role = "source";
-  meta.frame = ordinal;
-  meta.rangeFirst = 0;
-  meta.rangeLast = count - 1;
-  const Q t = qAdd(tm.inPoint, qMul(Q{ordinal, 1}, tm.frameDur));
+  meta.frame = native;
+  meta.rangeFirst = tm.k0;
+  meta.rangeLast = tm.k0 + tm.count - 1;
+  const Q t = captureTime(tm, native);
   meta.time = ma::Rational{t.n, t.d};
   meta.timeOrigin = ma::Rational{0, 1};
-  meta.fps = ma::Rational{static_cast<std::int64_t>(tm.fdur.scale), static_cast<std::int64_t>(tm.fdur.value)};
-  meta.par = ma::Rational{1, 1};  // UNVERIFIED: pixel aspect is not read in this build
+  meta.fps = ma::Rational{tm.frameDur.d, tm.frameDur.n};  // the source's native rate (1 / frame duration), reduced
+  meta.par = ma::Rational{tm.par.n, tm.par.d};            // the source item's actual pixel aspect ratio
   meta.view = kAeView;
   meta.proxy[0] = ma::Rational{1, 1};
   meta.proxy[1] = ma::Rational{1, 1};
@@ -640,6 +785,7 @@ void feedFrame(const fr::Frame& f, std::int64_t ordinal, std::int64_t count, con
   meta.bbox[1] = 0;
   meta.bbox[2] = static_cast<std::int64_t>(W);
   meta.bbox[3] = static_cast<std::int64_t>(H);
+  meta.channels = "RGBA";
   c.image(meta);
 
   std::vector<std::uint8_t> row(static_cast<std::size_t>(W) * 16);
@@ -681,7 +827,12 @@ class UpstreamSource final : public fr::Source {
     Defer dOpts([&] {
       if (opts) s_.lro->AEGP_Dispose(opts);
     });
-    ck(s_.lro->AEGP_SetTime(opts, timeOf(tm_, static_cast<std::int64_t>(ordinal))), "AEGP_SetTime");
+    // T20 finding 3: the render time is the native frame's capture time (the layer in-point clamps the first, partial
+    // frame), and the native frame duration is the render step. Both are exact host times; a non-representable time
+    // refuses instead of being floored.
+    const std::int64_t native = tm_.k0 + static_cast<std::int64_t>(ordinal);
+    ck(s_.lro->AEGP_SetTime(opts, toATime(captureTime(tm_, native))), "AEGP_SetTime");
+    ck(s_.lro->AEGP_SetTimeStep(opts, toATime(tm_.frameDur)), "AEGP_SetTimeStep");
     ck(s_.lro->AEGP_SetDownsampleFactor(opts, 1, 1), "AEGP_SetDownsampleFactor");
     ck(s_.lro->AEGP_SetWorldType(opts, AEGP_WorldType_32), "AEGP_SetWorldType(32)");
 
@@ -705,10 +856,11 @@ class UpstreamSource final : public fr::Source {
   }
 
   fr::Digest digest(std::size_t ordinal, const fr::Frame& frame) override {
-    // The store's shipped digest over exactly the frame just read; no second evaluation.
-    const st::InputKey key = sourceKey(static_cast<std::int64_t>(ordinal));
+    // The store's shipped digest over exactly the frame just read; no second evaluation. Keys carry the native frame number.
+    const std::int64_t native = tm_.k0 + static_cast<std::int64_t>(ordinal);
+    const st::InputKey key = sourceKey(native);
     return st::digestInput(key, [&](const st::InputKey&, st::FrameConsumer& c) {
-      feedFrame(frame, static_cast<std::int64_t>(ordinal), tm_.count, tm_, c);
+      feedFrame(frame, native, tm_, c);
     });
   }
 
@@ -776,29 +928,51 @@ class UpstreamSource final : public fr::Source {
 
 // ======================================================================================================================
 // I. Timing metadata carried with each output (OutputRecord::recipe). The store digests include time, fps and range, and
-//    SmartFX render has no AEGP access to recompute them, so Generate records them and render reads them back.
+//    SmartFX render has no AEGP access to recompute them, so Generate records them and render reads them back. The recipe
+//    is adapter-owned and versioned beyond the store schema (T20 finding 3): v1 carried the parent comp frame duration,
+//    which is not the source's native frame model; it is refused with a Generate-again diagnostic, never rewritten.
 // ======================================================================================================================
 std::vector<std::uint8_t> metaRecipe(const Timing& tm) {
-  char buf[256];
-  std::snprintf(buf, sizeof buf, "shiftloom-fr-meta v1 count=%lld inpoint=%lld/%lld fdur=%ld/%lu", static_cast<long long>(tm.count),
-                static_cast<long long>(tm.inPoint.n), static_cast<long long>(tm.inPoint.d), static_cast<long>(tm.fdur.value),
-                static_cast<unsigned long>(tm.fdur.scale));
-  return std::vector<std::uint8_t>(buf, buf + std::strlen(buf));
+  char buf[320];
+  const int n = std::snprintf(buf, sizeof buf,
+                              "shiftloom-fr-meta v2 count=%lld k0=%lld in=%lld/%lld out=%lld/%lld fdur=%lld/%lld par=%lld/%lld",
+                              static_cast<long long>(tm.count), static_cast<long long>(tm.k0), static_cast<long long>(tm.inPoint.n),
+                              static_cast<long long>(tm.inPoint.d), static_cast<long long>(tm.outPoint.n), static_cast<long long>(tm.outPoint.d),
+                              static_cast<long long>(tm.frameDur.n), static_cast<long long>(tm.frameDur.d), static_cast<long long>(tm.par.n),
+                              static_cast<long long>(tm.par.d));
+  if (n <= 0 || static_cast<std::size_t>(n) >= sizeof buf) refuse("internal: the frame timing recipe does not fit");
+  return std::vector<std::uint8_t>(buf, buf + n);
 }
 
 Timing parseMetaRecipe(const std::vector<std::uint8_t>& bytes) {
   const std::string text(bytes.begin(), bytes.end());
-  long long count = 0, inN = 0, inD = 0;
-  long fv = 0;
-  unsigned long fs = 0;
-  if (std::sscanf(text.c_str(), "shiftloom-fr-meta v1 count=%lld inpoint=%lld/%lld fdur=%ld/%lu", &count, &inN, &inD, &fv, &fs) != 5 || inD <= 0 || fs == 0)
-    refuse("Frame Repair: the saved frame timing is damaged or from an unknown format; Generate again.");
+  if (text.rfind("shiftloom-fr-meta v1", 0) == 0)
+    refuse("Frame Repair: the saved result uses an older timing format; press Generate to repair it again.");
+  const char* damaged = "Frame Repair: the saved frame timing is damaged or from an unknown format; press Generate to repair it again.";
+  long long count = 0, k0 = 0, inN = 0, inD = 0, outN = 0, outD = 0, fdN = 0, fdD = 0, parN = 0, parD = 0;
+  if (std::sscanf(text.c_str(), "shiftloom-fr-meta v2 count=%lld k0=%lld in=%lld/%lld out=%lld/%lld fdur=%lld/%lld par=%lld/%lld", &count, &k0,
+                  &inN, &inD, &outN, &outD, &fdN, &fdD, &parN, &parD) != 10)
+    refuse(damaged);
+  // Denominators, positivity and ranges.
+  if (count <= 0 || inD <= 0 || outD <= 0 || fdD <= 0 || parD <= 0 || fdN <= 0 || parN <= 0) refuse(damaged);
   Timing tm;
   tm.count = count;
+  tm.k0 = k0;
   tm.inPoint = qMake(inN, inD);
-  tm.fdur.value = static_cast<A_long>(fv);
-  tm.fdur.scale = static_cast<A_u_long>(fs);
-  tm.frameDur = qFromTime(tm.fdur);
+  tm.outPoint = qMake(outN, outD);
+  tm.frameDur = qMake(fdN, fdD);
+  tm.par = qMake(parN, parD);
+  // Consistency: the exclusive out-point follows the in-point, and k0/count are exactly the native frame model they
+  // claim (k0 = floor(in/fd), count = ceil(out/fd) - k0).
+  if (qCmp(tm.outPoint, tm.inPoint) <= 0) refuse(damaged);
+  if (tm.k0 != qFloor(qDiv(tm.inPoint, tm.frameDur))) refuse(damaged);
+  if (tm.count != qCeil(qDiv(tm.outPoint, tm.frameDur)) - tm.k0) refuse(damaged);
+  // The times the host path converts back must be representable.
+  (void)toATime(tm.inPoint);
+  (void)toATime(tm.frameDur);
+  // Complete parsing: re-serializing the parsed model must reproduce the stored text byte for byte, so no field is
+  // missing, extra or unreduced.
+  if (metaRecipe(tm) != bytes) refuse(damaged);
   return tm;
 }
 
@@ -929,7 +1103,8 @@ bool equalsBasePlusAdded(const std::vector<A_Time>& cur, const std::vector<A_Tim
 }
 
 bool sameTiming(const Timing& a, const Timing& b) {
-  return a.count == b.count && qCmp(a.inPoint, b.inPoint) == 0 && qCmp(a.frameDur, b.frameDur) == 0;
+  return a.count == b.count && a.k0 == b.k0 && qCmp(a.inPoint, b.inPoint) == 0 && qCmp(a.outPoint, b.outPoint) == 0 &&
+         qCmp(a.frameDur, b.frameDur) == 0 && qCmp(a.par, b.par) == 0;
 }
 
 // Removes the marker whose start is exactly `at` (the first match). False when none is found.
@@ -948,6 +1123,18 @@ bool deleteMarkerAt(Suites& s, AEGP_StreamRefH ms, const A_Time& at) {
 }
 
 std::string describeTime(const A_Time& t) { return std::to_string(t.value) + "/" + std::to_string(t.scale) + " s"; }
+
+// Reports the marker starts that lie outside the layer's active range, in seconds. Empty when there are none. These
+// starts are retained separately and never dropped silently (T20 finding 3).
+std::string outsideNote(const std::vector<A_Time>& outside) {
+  if (outside.empty()) return {};
+  std::string text = " Marker starts outside the layer range are not repaired:";
+  for (std::size_t i = 0; i < outside.size(); ++i) {
+    if (i) text += ",";
+    text += " " + describeTime(outside[i]);
+  }
+  return text;
+}
 
 void analyseTransaction(PF_InData* in) {
   Suites s(in->pica_basicP);
@@ -983,13 +1170,17 @@ void analyseTransaction(PF_InData* in) {
   if (!sameStarts(before, now) || !sameTiming(tm, tmNow))
     refuse("Frame Repair: markers or layer timing changed during Analyse; nothing was added. Press Analyse again.");
 
-  // Candidates: detections with no marker on their frame yet. Pre-existing markers are never touched.
-  std::vector<std::int64_t> have;
-  for (const A_Time& at : before) have.push_back(ordinalOf(tm, at));
+  // Candidates: detected native frames with no marker on them yet. Pre-existing markers are never touched, and a
+  // marker outside the layer's active range never suppresses a detection: it marks no layer frame (T20 finding 3).
+  std::set<std::int64_t> have;
+  for (const A_Time& at : before) {
+    const Q t = qFromTime(at);
+    if (inActiveRange(tm, t)) have.insert(nativeOf(tm, t));
+  }
   std::vector<std::int64_t> add;
   for (std::size_t ord : result.duplicates) {
-    const std::int64_t o = static_cast<std::int64_t>(ord);
-    if (std::find(have.begin(), have.end(), o) == have.end() && std::find(add.begin(), add.end(), o) == add.end()) add.push_back(o);
+    const std::int64_t native = tm.k0 + static_cast<std::int64_t>(ord);
+    if (have.insert(native).second) add.push_back(native);
   }
   if (add.empty()) return;
 
@@ -1042,7 +1233,8 @@ void analyseTransaction(PF_InData* in) {
                  survivorsText(left) + ".");
         refuse("Frame Repair: markers changed during Analyse; the markers it added were removed. Press Analyse again.");
       }
-      const A_Time at = timeOf(tm, add[i]);
+      // The marker starts at the native frame's capture time (the layer in-point clamps the first, partial frame).
+      const A_Time at = toATime(captureTime(tm, add[i]));
       A_long numBefore = 0, numAfter = 0;
       ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &numBefore), "AEGP_GetStreamNumKFs");
       AEGP_KeyframeIndex idx = 0;
@@ -1091,9 +1283,10 @@ class RecordingSource final : public fr::Source {
     // Only a full picture is an evaluated input; an incomplete frame is left for the core's read to refuse.
     if (frame.image.empty() || frame.image.data.size() != static_cast<std::size_t>(frame.image.width) * frame.image.height)
       return frame;
-    const st::InputKey key = sourceKey(static_cast<std::int64_t>(ordinal));
+    const std::int64_t native = tm_.k0 + static_cast<std::int64_t>(ordinal);
+    const st::InputKey key = sourceKey(native);
     // The frame stays alive until the synchronous consumer feed inside recordInput completes.
-    const st::InputReader reader = [this, &frame](const st::InputKey& k, st::FrameConsumer& c) { feedFrame(frame, k.frame, tm_.count, tm_, c); };
+    const st::InputReader reader = [this, &frame](const st::InputKey& k, st::FrameConsumer& c) { feedFrame(frame, k.frame, tm_, c); };
     try {
       pub_.recordInput(key, reader);
     } catch (const std::exception& e) {
@@ -1192,15 +1385,24 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
 
   const Timing tm = readTiming(s, inst.layer);
   const std::vector<A_Time> starts = readMarkerStarts(s, inst.layer);
-  std::vector<std::int64_t> ordinals;
-  for (const A_Time& at : starts) ordinals.push_back(ordinalOf(tm, at));
-  const fr::Requests requests = fr::normaliseRequests(ordinals, 0, static_cast<std::size_t>(tm.count));
+  // T20 finding 3: a marker start is eligible only inside the layer's active range [in, out). Eligible starts are
+  // mapped to their native frame numbers and deduplicated by normaliseRequests; starts outside the range are kept
+  // separately and reported, and never suppress an eligible marker on the same native boundary.
+  std::vector<std::int64_t> eligible;
+  std::vector<A_Time> outside;
+  for (const A_Time& at : starts) {
+    const Q t = qFromTime(at);
+    if (inActiveRange(tm, t)) eligible.push_back(nativeOf(tm, t));
+    else outside.push_back(at);
+  }
+  const fr::Requests requests = fr::normaliseRequests(eligible, tm.k0, static_cast<std::size_t>(tm.count));
   if (requests.ordinals.empty() && requests.outOfRange.empty())
-    refuse("Frame Repair: this layer has no markers to repair. Add or Analyse markers first; the previous result stays active.");
+    refuse("Frame Repair: this layer has no markers inside its layer range to repair. Add or Analyse markers first; the previous result stays active." +
+           outsideNote(outside));
 
   fr::GenerateOptions go;
   go.engine = engineFromPopup(params[ae::kParamEngine]->u.pd.value);
-  go.firstNumber = 0;
+  go.firstNumber = tm.k0;  // the layer's first touched native frame is the displayed/native number of ordinal 0
   go.analysisWidth = 480;
   go.rife.workerScript = rifeWorkerPath();
 
@@ -1212,9 +1414,12 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   // exact pixels that were used.
   RecordingSource rec(source, pub, tm);
   const fr::Summary sum = fr::generate(rec, requests, go, sink, job);
-  if (!sum.publish) refuse(sum.status.empty() ? std::string("Frame Repair: nothing was generated; the previous result stays active.") : sum.status);
+  if (!sum.publish)
+    refuse(sum.status.empty() ? std::string("Frame Repair: nothing was generated; the previous result stays active.") + outsideNote(outside)
+                              : sum.status + outsideNote(outside));
 
   // Snapshot: every requested frame is an output (Resolved with its saved picture, or Unresolved as passthrough).
+  // Record and input keys carry native frame numbers throughout.
   const std::vector<std::uint8_t> recipe = metaRecipe(tm);
   st::Snapshot snap;
   snap.settings = frSettings(go.engine);
@@ -1222,10 +1427,11 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   snap.maskConnected = false;
   for (const ResultSink::Staged& sg : sink.staged()) {
     st::OutputRecord r;
-    r.frame = sg.ordinal;
+    const std::int64_t frame = tm.k0 + sg.ordinal;
+    r.frame = frame;
     r.view = kAeView;
     r.state = st::OutputState::Resolved;
-    r.required = {sourceKey(sg.ordinal), sourceKey(sg.donorA), sourceKey(sg.donorB)};
+    r.required = {sourceKey(frame), sourceKey(tm.k0 + sg.donorA), sourceKey(tm.k0 + sg.donorB)};
     r.files = {sg.name};
     r.recipe = recipe;
     snap.outputs.push_back(r);
@@ -1233,7 +1439,24 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   for (const fr::NotRepairable& nr : sum.blocked) {
     for (std::size_t o = nr.first; o <= nr.last; ++o) {
       st::OutputRecord r;
-      r.frame = static_cast<std::int64_t>(o);
+      r.frame = tm.k0 + static_cast<std::int64_t>(o);
+      r.view = kAeView;
+      r.state = st::OutputState::Unresolved;
+      snap.outputs.push_back(r);
+    }
+  }
+  // T20 finding 3: marker starts outside the layer range are retained separately and reported alongside successful
+  // results: their native frame numbers become Unresolved passthrough records (the store's legitimate passthrough for
+  // requested-but-not-repairable frames). A native that already has a record - an eligible marker or a blocked group -
+  // keeps that record, so an outside start never suppresses it.
+  {
+    std::set<std::int64_t> taken;
+    for (const st::OutputRecord& r : snap.outputs) taken.insert(r.frame);
+    for (const A_Time& at : outside) {
+      const std::int64_t native = nativeOf(tm, qFromTime(at));
+      if (!taken.insert(native).second) continue;
+      st::OutputRecord r;
+      r.frame = native;
       r.view = kAeView;
       r.state = st::OutputState::Unresolved;
       snap.outputs.push_back(r);
@@ -1244,8 +1467,9 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   // from this later re-read.
   const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
     if (k.role != st::Role::Source) refuse("Frame Repair: an unexpected input role was requested");
-    const fr::Frame f = source.read(static_cast<std::size_t>(k.frame));
-    feedFrame(f, k.frame, tm.count, tm, c);
+    if (k.frame < tm.k0 || k.frame >= tm.k0 + tm.count) refuse("Frame Repair: an input frame is outside the layer range");
+    const fr::Frame f = source.read(static_cast<std::size_t>(k.frame - tm.k0));
+    feedFrame(f, k.frame, tm, c);
   };
 
   st::PublishCallbacks cb;
@@ -1253,6 +1477,10 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   cb.settings = [&]() -> st::Settings { return frSettings(engineFromPopup(params[ae::kParamEngine]->u.pd.value)); };
   cb.edits = [&]() -> st::Edits {
     st::Edits e;
+    // T20 finding 3: the live timing is re-read before the publication switch; a changed frame model refuses the
+    // publication instead of certifying stale times.
+    const Timing nowTm = readTiming(s, inst.layer);
+    if (!sameTiming(nowTm, tm)) refuse("Frame Repair: the layer timing changed during Generate; the previous result stays active. Press Generate again.");
     e.markerStarts = markerRationals(readMarkerStarts(s, inst.layer));
     return e;
   };
@@ -1301,20 +1529,26 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) 
   auto plan = std::make_unique<RenderPlan>();
   const std::string text = readStateText(in);
   if (!text.empty()) plan->manifest = st::parseManifest(text);  // throws on newer or damaged text; reported by the guard
-  // The frame ordinal comes from the stored timing of the active snapshot: the same in-point and frame duration Generate read
-  // for the Source. No zero origin is assumed. A snapshot with no Resolved record renders passthrough and needs no timing.
+  // T20 finding 3: the current host time maps to its native frame number by the stored timing of the active snapshot -
+  // the same in-point, out-point and frame duration Generate read for the Source. A time outside the layer's active
+  // range never has a saved repair. The own checkout below stays at the host's current time, which can differ from the
+  // native capture time within the frame interval; verification is keyed by the native frame number, never by assuming
+  // the two times are equal. A snapshot with no Resolved record renders passthrough and needs no timing.
   const st::OutputRecord* anyResolved = nullptr;
   for (const st::OutputRecord& o : plan->manifest.snapshot.outputs)
     if (o.state == st::OutputState::Resolved) {
       anyResolved = &o;
       break;
     }
+  bool active = false;
   if (anyResolved) {
     plan->tm = parseMetaRecipe(anyResolved->recipe);
     A_Time now;
     now.value = in->current_time;
     now.scale = in->time_scale;
-    plan->frame = ordinalOf(plan->tm, now);
+    const Q nowQ = qFromTime(now);
+    plan->frame = nativeOf(plan->tm, nowQ);
+    active = inActiveRange(plan->tm, nowQ);
   }
 
   PF_RenderRequest req = x->input->output_request;
@@ -1323,7 +1557,7 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) 
   PF_Err e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, kIdOwn, &req, in->current_time, in->time_step, in->time_scale, &own);
   if (e != PF_Err_NONE) return e;
 
-  const st::OutputRecord* rec = anyResolved ? plan->manifest.find(plan->frame, std::string(kAeView)) : nullptr;
+  const st::OutputRecord* rec = (anyResolved && active) ? plan->manifest.find(plan->frame, std::string(kAeView)) : nullptr;
   if (rec && rec->state == st::OutputState::Resolved) {
     if (rec->required.size() != 3 || rec->required[0].frame != plan->frame || rec->required[0].view != kAeView)
       throw std::runtime_error(st::renderFailureText(st::Kind::FrameRepair, plan->frame, st::Reason::DamagedRecord));
@@ -1338,10 +1572,11 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* /*out*/, PF_PreRenderExtra* x) 
       dreq.rect = own.max_result_rect;  // full donor: the core verifies full frames
       PF_CheckoutResult dr;
       std::memset(&dr, 0, sizeof dr);
-      // Donor time from the stored timing, expressed in the effect's time scale (exact; floored only if not representable).
-      const Q donorAt = qFromTime(timeOf(plan->tm, frames[d]));
-      const A_long what = static_cast<A_long>(qFloor(qMul(donorAt, Q{static_cast<std::int64_t>(in->time_scale), 1})));
-      e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, ids[d], &dreq, what, in->time_step, in->time_scale, &dr);
+      // T20 finding 3: the donor is checked out at its exact native capture time and the native frame duration on one
+      // common scale (the LCM of the two denominators); a non-representable time refuses instead of being floored.
+      const Q donorAt = captureTime(plan->tm, frames[d]);
+      const CoTime ct = makeCoTime(donorAt, plan->tm.frameDur);
+      e = x->cb->checkout_layer(in->effect_ref, ae::kParamInput, ids[d], &dreq, ct.time, ct.step, ct.scale, &dr);
       if (e != PF_Err_NONE) return e;
     }
   }
@@ -1480,7 +1715,7 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
     }
     f.placement.formatWidth = f.image.width;
     f.placement.formatHeight = f.image.height;
-    feedFrame(f, k.frame, plan->tm.count, plan->tm, c);
+    feedFrame(f, k.frame, plan->tm, c);
   };
 
   const st::RenderResult rr = st::verifyForRender(plan->manifest, plan->frame, std::string(kAeView), false, reader);
