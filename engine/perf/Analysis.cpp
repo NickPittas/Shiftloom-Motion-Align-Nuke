@@ -186,15 +186,33 @@ void validate(const Analysis& a) {
   if (a.samples.rows.size() != n || a.samples.veto.size() != m) refuse("the sample map is incomplete");
   if (a.samples.backend != RifeBackend::Cpu && a.samples.backend != RifeBackend::Cuda)
     refuse("the sample map names an unknown backend");
+  std::size_t shot = 0;  // the shot holding the current row; the shots partition the rows in order
+  bool holdStarted = false;
   for (std::size_t i = 0; i < n; ++i) {
     const SampledRow& s = a.samples.rows[i];
     const std::size_t limit = s.op == SampleOpKind::Direct ? m : s.op == SampleOpKind::Between ? a.samples.slots.size() : n;
     if (s.op > SampleOpKind::Hold || s.index >= limit) refuse("sample row out of range");
     if (s.reason > SampleReason::Held || s.protect > Protect::NotNeighbour) refuse("a sample row carries an unknown enum");
     if ((s.op == SampleOpKind::Hold) != a.decisions[i].hold) refuse("a hold row does not match its decision");
-    // A hold aliases the actual active end and copies its phase exactly.
-    if (s.op == SampleOpKind::Hold && (s.index + 1 != activeEnd || s.phaseBits != a.samples.rows[activeEnd - 1].phaseBits))
-      refuse("the hold rows do not alias the active end");
+    // A hold aliases the actual active end and copies its phase exactly, and once a row is held, every row to
+    // the last one stays held.
+    if (s.op == SampleOpKind::Hold) {
+      if (s.index + 1 != activeEnd || s.phaseBits != a.samples.rows[activeEnd - 1].phaseBits)
+        refuse("the hold rows do not alias the active end");
+      holdStarted = true;
+    } else {
+      if (holdStarted) refuse("the hold rows do not run to the last row");
+      if (s.op == SampleOpKind::Between) {
+        // The referenced pair lies inside this row's own shot and its second donor is not cut away, exactly as
+        // the staging refuses it (the Shots veto and the sampling adjacency).
+        while (shot + 1 < a.shots.size() && i >= a.shots[shot].targetEnd) ++shot;
+        const Shot& span = a.shots[shot];
+        const Slot& slot = a.samples.slots[s.index];
+        if (slot.lo < span.sourceBegin || slot.hi >= span.sourceEnd)
+          refuse("a Between row names donors outside its own shot");
+        if (a.samples.veto[slot.hi]) refuse("a Between row names a Source pair the analysis vetoed");
+      }
+    }
   }
   for (const Slot& s : a.samples.slots) {
     if (s.lo >= m || s.hi >= m || s.width == 0 || s.height == 0 ||
@@ -226,7 +244,8 @@ void validate(const Analysis& a) {
     const RifeIdentity& r = *a.samples.ready;
     if (r.protocol != kRifeProtocol || r.adapter != kRifeAdapter)
       refuse("the sample map names an unverified worker protocol");
-    if (r.backend != (a.settings.performance.sampling == Sampling::RifeCuda ? "cuda" : "cpu") ||
+    if (r.device.empty() || r.deviceName.empty() || r.python.empty() || r.torch.empty() ||
+        r.backend != (a.settings.performance.sampling == Sampling::RifeCuda ? "cuda" : "cpu") ||
         !isHex64(r.sourceTreeSha256) || !isHex64(r.flownetSha256) || !isHex64(r.runtimeLockSha256) ||
         !isHex64(r.manifestSha256) || !isHex64(r.workerSha256))
       refuse("the sample map carries an incomplete worker identity");

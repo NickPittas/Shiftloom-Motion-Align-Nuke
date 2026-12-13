@@ -125,10 +125,62 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
   if (requests.empty()) return out;
   if (!factory) refuse("no qualified RIFE profile was given");
 
+  // Bounded destination preflight, mirroring the app's sampling.rs:216-241: the deduplicated requests' actual
+  // output picture bytes — each request's own pair data window, which the analysis lets vary between Source
+  // frames — plus the largest recipe allowance and the free destination reserve, in checked arithmetic, before
+  // the first worker opens. Only sizes accumulate; no picture is held. Empty requests never reach here; they
+  // bypass RIFE above.
+  struct Window {
+    std::uint64_t pixels;
+    std::uint32_t width, height;
+    std::int64_t originX, originY;
+    Alpha alpha;
+  };
+  std::map<std::uint32_t, Window> windows;
+  std::uint64_t totalBytes = 0;
+  for (const Want& want : requests) {
+    checkCancel(cancelled);
+    const std::string at = "Target row " + std::to_string(want.row) + ", Source pair " + std::to_string(want.lo) + "/" +
+                           std::to_string(want.hi) + ": ";
+    Window w[2];
+    for (std::size_t i = 0; i < 2; ++i) {
+      const std::uint32_t index = i == 0 ? want.lo : want.hi;
+      const auto known = windows.find(index);
+      if (known != windows.end()) {
+        w[i] = known->second;
+        continue;
+      }
+      checkCancel(cancelled);
+      const Picture p = readFrame(reader, Role::Source, table.frames[index]);
+      // The analysis staged this frame's identity; only pixels that still match it may be sized here.
+      if (!identity.verify(Role::Source, table.frames[index], p))
+        refuse(at + "the Source frame changed since the analysis staged it");
+      const std::uint64_t pixels = static_cast<std::uint64_t>(p.width) * p.height;
+      if (p.width < 1 || p.width > kMaxSide || p.height < 1 || p.height > kMaxSide || 17 + 24 * pixels > kMaxMessage ||
+          9 + 12 * pixels > kMaxMessage)
+        refuse("the Source size " + std::to_string(p.width) + "x" + std::to_string(p.height) + " is too large for RIFE");
+      w[i] = Window{pixels, p.width, p.height, p.originX, p.originY, p.alpha};
+      windows.emplace(index, w[i]);
+    }
+    if (w[0].width != w[1].width || w[0].height != w[1].height || w[0].originX != w[1].originX ||
+        w[0].originY != w[1].originY || w[0].alpha != w[1].alpha)
+      refuse(at + "the two Source frames differ in geometry or alpha");
+    const std::uint64_t perPicture = w[0].pixels * 16;
+    if (perPicture > ~std::uint64_t(0) - totalBytes) refuse("the synthesized pictures are too large");
+    totalBytes += perPicture;
+  }
+  if (totalBytes > ~std::uint64_t(0) - kMaxRecipe - kDiskReserve) refuse("the synthesized pictures are too large");
+  const std::uint64_t needed = totalBytes + kMaxRecipe + kDiskReserve;
+  std::string reserveError;
+  if (!store.reserve(needed, reserveError))
+    refuse("the sample destination is " + reserveError + " for " + std::to_string(requests.size()) + " synthesized pictures");
+  std::unique_ptr<RifeSampler> session = factory(backend, cancelled, reserveError);
+  checkCancel(cancelled);
+  if (!session) refuse(reserveError.empty() ? std::string("no qualified RIFE profile was given") : reserveError);
+  const RifeIdentity ready = session->identity();
+
   std::map<std::uint32_t, DonorProof> proofs;
   std::vector<Donor> held;  // at most the two donors of the current request
-  std::unique_ptr<RifeSampler> session;
-  RifeIdentity ready;
   for (std::size_t slot = 0; slot < requests.size(); ++slot) {
     const Want& want = requests[slot];
     const std::string at = "Target row " + std::to_string(want.row) + ", Source pair " + std::to_string(want.lo) + "/" +
@@ -173,23 +225,6 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
         9 + 12 * pixels > kMaxMessage)
       refuse("the Source size " + std::to_string(width) + "x" + std::to_string(height) + " is too large for RIFE");
     std::string error;
-    if (!session) {
-      checkCancel(cancelled);
-      // Bounded destination preflight, mirroring the app's sampling.rs: the deduplicated requests' picture bytes,
-      // the largest recipe allowance and a 64 MiB reserve, in checked arithmetic, before the worker opens. Empty
-      // requests never reach here; they bypass RIFE above.
-      const std::uint64_t total = requests.size();
-      const std::uint64_t perPicture = static_cast<std::uint64_t>(width) * height * 16;
-      if (perPicture > ~std::uint64_t(0) / total || perPicture * total > ~std::uint64_t(0) - kMaxRecipe - kDiskReserve)
-        refuse("the synthesized pictures are too large");
-      const std::uint64_t needed = perPicture * total + kMaxRecipe + kDiskReserve;
-      if (!store.reserve(needed, error))
-        refuse("the sample destination is " + error + " for " + std::to_string(total) + " synthesized pictures");
-      session = factory(backend, cancelled, error);
-      checkCancel(cancelled);
-      if (!session) refuse(error.empty() ? std::string("no qualified RIFE profile was given") : error);
-      ready = session->identity();
-    }
     checkCancel(cancelled);
     double fraction = 0.0;
     std::memcpy(&fraction, &want.bits, sizeof fraction);
