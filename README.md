@@ -2,7 +2,15 @@
 
 ## Nuke 17.1 Linux OFX candidate d368c4d
 
-Use `Shiftloom-Nuke-17.1-Linux-x86-64-dev-d368c4d.zip` with the [Linux installation and controls guide](docs/INSTALL.md). Both bundles carry their own OpenCV 4.12 libraries. Nuke 17.1v1 on Linux displayed both Properties panels, ran Motion Align with whole Source frames and cuts off, and detected and repaired a repeated frame with FFmpeg. These checks cover one pair of 64-frame clips. Windows, Follow Performance and RIFE remain unverified.
+**Install or update both nodes** — Finish jobs, save and close Nuke. In the folder containing `Shiftloom-Nuke-Linux.run`, run
+
+```sh
+bash Shiftloom-Nuke-Linux.run
+```
+
+Reopen Nuke, press **Tab** in the Node Graph and type **Shiftloom**. Updates replace both bundles without backups. [Linux controls and troubleshooting](docs/INSTALL.md).
+
+Both bundles carry their own OpenCV 4.12 libraries. Nuke 17.1v1 on Linux displayed both Properties panels, ran Motion Align with whole Source frames and cuts off, and detected and repaired a repeated frame with FFmpeg. These checks cover one pair of 64-frame clips. Windows, Follow Performance and RIFE remain unverified.
 
 ## Earlier OFX prerelease 4429407
 

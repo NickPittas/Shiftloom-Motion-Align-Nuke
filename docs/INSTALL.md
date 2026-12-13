@@ -1,39 +1,17 @@
-# Nuke 17.1 on Linux x86-64
+# Install or update Shiftloom for Nuke 17.1 on Linux
 
-## OpenFX candidate d368c4d
+1. Finish running jobs, save your work and close Nuke.
+2. Download **Shiftloom-Nuke-Linux.run**. Open a terminal in the folder containing it and run this one command. Enter your Linux password if prompted.
 
-Use `Shiftloom-Nuke-17.1-Linux-x86-64-dev-d368c4d.zip`. Avoid Linux 4429407, which omitted the required OpenCV libraries. Keep the new bundles intact. Each contains the three OpenCV 4.12 libraries alongside the plug-in, worker scripts and license notices.
+   ```sh
+   bash Shiftloom-Nuke-Linux.run
+   ```
 
-### Install or replace both bundles
+3. When you see **Installed and verified**, open Nuke. Press **Tab** in the Node Graph and type **Shiftloom**.
 
-Finish all Nuke jobs, save your work and exit Nuke before replacing the installed files. In the directory containing the ZIP, run this block in Bash or Zsh. It checks the archive and all 22 files, then moves any previous Shiftloom bundles outside the OFX search path before copying the new ones.
+Use the same command for updates. The installer checks the new files, replaces both Shiftloom bundles in `/usr/OFX/Nuke` and keeps no backups. It leaves other plug-ins, scripts and saved results alone. No extraction, toolbar setup or library installation is required.
 
-```sh
-(
-  set -eu
-  zip=Shiftloom-Nuke-17.1-Linux-x86-64-dev-d368c4d.zip
-  echo "4285daf19543785aae6202134891410be9d6b7a914d2c573da2ce29656652f75  $zip" | sha256sum -c -
-  stage=$(mktemp -d)
-  unzip -q "$zip" -d "$stage"
-  cd "$stage"
-  sha256sum -c SHA256SUMS
-  dest=/usr/OFX/Nuke
-  sudo mkdir -p "$dest"
-  backup=$(sudo mktemp -d /var/backups/shiftloom-ofx.XXXXXXXX)
-  echo "Previous bundles go in $backup"
-  for bundle in ShiftloomFrameRepair.ofx.bundle ShiftloomMotionAlign.ofx.bundle; do
-    if [ -e "$dest/$bundle" ]; then sudo mv "$dest/$bundle" "$backup/"; fi
-    sudo cp -a "$bundle" "$dest/"
-  done
-  (cd "$dest" && sha256sum -c "$stage/SHA256SUMS")
-)
-```
-
-Start Nuke normally. Avoid loading duplicate copies via `OFX_PLUGIN_PATH`. For a one-session trial on a machine without an existing copy, point the search path at the extracted folder containing both bundles.
-
-```sh
-OFX_PLUGIN_PATH="/path/to/extracted-folder${OFX_PLUGIN_PATH:+:$OFX_PLUGIN_PATH}" /opt/Nuke17.1v1/Nuke17.1
-```
+This Linux x86-64 installer contains build `d368c4d`. Skip the old Linux `4429407` ZIP.
 
 ### Find the nodes
 
@@ -52,10 +30,9 @@ Open **Shiftloom** on the Nodes toolbar or press **Tab** over the Node Graph and
 - The data dir is `SHIFTLOOM_DATA_DIR` when set, otherwise the Shiftloom app's per-user data folder (`~/.local/share/Shiftloom` on Linux, `%APPDATA%\Shiftloom` on Windows). Provision these through the Shiftloom application.
 - Without them, the affected mode refuses with a Status naming the missing piece; there is no fallback.
 
-### Upgrade and removal (scoped to these bundles)
+### Remove the plug-ins
 
-- **Upgrade**: finish all jobs, delete only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `/usr/OFX/Nuke`, copy the new bundles with `sudo cp -a`, restart Nuke. If `OFX_PLUGIN_PATH` was set for a session load, remove only the Shiftloom entry from it, or restore the prior value recorded before the change; do not clear the variable when it holds other entries.
-- **Removal**: delete those two bundle folders. If `OFX_PLUGIN_PATH` was set for a session load, remove only the Shiftloom entry from it, or restore the prior value; do not clear the variable when it holds other entries. No other Nuke files, settings or plug-ins are touched.
+After closing Nuke, remove only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `/usr/OFX/Nuke`.
 
 ### Troubleshooting
 
