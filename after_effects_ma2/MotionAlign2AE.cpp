@@ -590,16 +590,20 @@ void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
 
 // The section B capture, called from every drawn row's PF_Event_DRAW: stores identifiers only and re-applies the Follow
 // visibility. Effect and stream handles are disposed here; nothing is retained. Silent on failure: the row is still
-// drawn, and supervised Analyse then asks the user to open the effect controls once.
+// drawn, and supervised Analyse then asks the user to open the effect controls once. The previous transient identity
+// is invalidated before the capture is attempted, so a failed acquisition can never leave it reusable.
 void captureIdentity(PF_InData* in) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs) return;
+  // Invalidate first: any failure below leaves the identity invalid, and Analyse then asks for a fresh draw.
+  writeUi(hs.get(), static_cast<PF_Handle>(in->sequence_data), UiIdentity());
   SuiteRef<AEGP_PFInterfaceSuite1> pfi(in->pica_basicP, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1);
   SuiteRef<AEGP_LayerSuite9> layer(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   SuiteRef<AEGP_CompSuite13> comp(in->pica_basicP, kAEGPCompSuite, kAEGPCompSuiteVersion13);
   SuiteRef<AEGP_ItemSuite9> item(in->pica_basicP, kAEGPItemSuite, kAEGPItemSuiteVersion9);
   SuiteRef<AEGP_StreamSuite7> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
   SuiteRef<AEGP_EffectSuite5> effect(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
-  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
-  if (!pfi || !layer || !comp || !item || !stream || !effect || !hs) return;
+  if (!pfi || !layer || !comp || !item || !stream || !effect) return;
 
   AEGP_LayerH effLayer = nullptr;
   if (pfi->AEGP_GetEffectLayer(in->effect_ref, &effLayer) != A_Err_NONE || !effLayer) return;
@@ -910,6 +914,28 @@ class AnalyzeProgress {
   void finish() {
     done_ = total_;
     update(true);
+  }
+  // Force a dialog update on this thread with the latest progress and return the raw suite result.
+  // PF_Interrupt_CANCEL is the user's Cancel (also latched into cancelled()); any other non-NONE result is a
+  // genuine dialog failure the caller must report by name. Only the analyse entry thread calls this (the
+  // engine callerCheckpoint and the publication callbacks); solver threads never pump the dialog.
+  PF_Err poll(std::uint64_t done, std::uint64_t total) {
+    total_ = std::max<std::uint64_t>(total, 1);
+    done_ = std::max(done_, std::min(done, total_));
+    last_ = std::chrono::steady_clock::now();  // checkpoints run at stage boundaries: never throttled
+    const A_long tl = static_cast<A_long>(std::min<std::uint64_t>(total_, 1000000000u));
+    const A_long dl = static_cast<A_long>(std::min<std::uint64_t>(done_, static_cast<std::uint64_t>(tl)));
+    if (dlg_) {
+      const PF_Err r = app_->PF_AppProgressDialogUpdate(dlg_, dl, tl);
+      if (r == PF_Interrupt_CANCEL) cancelled_ = true;
+      return r;
+    }
+    // No dialog suite: keep the frozen PF_PROGRESS / PF_ABORT fallback (either refusal is a cancellation).
+    if (PF_PROGRESS(in_, dl, tl) != PF_Err_NONE || PF_ABORT(in_) != PF_Err_NONE) {
+      cancelled_ = true;
+      return PF_Interrupt_CANCEL;
+    }
+    return PF_Err_NONE;
   }
 
  private:
@@ -1370,47 +1396,51 @@ Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
   for (A_long p = 0; p < numProjects; ++p) {
     AEGP_ProjectH projH = nullptr;
     ck(proj->AEGP_GetProjectByIndex(p, &projH), "AEGP_GetProjectByIndex");
-    AEGP_ItemH prev = nullptr, next = nullptr;
-    for (;;) {
-      ck(item->AEGP_GetNextProjItem(projH, prev, &next), "AEGP_GetNextProjItem");
-      if (!next) break;
-      prev = next;
+    // Documented ItemSuite9 enumeration (AE_GeneralPlug.h): start with AEGP_GetFirstProjItem, process each
+    // item, then advance with AEGP_GetNextProjItem (NULL after the last item). Item handles belong to the project.
+    AEGP_ItemH projItem = nullptr;
+    ck(item->AEGP_GetFirstProjItem(projH, &projItem), "AEGP_GetFirstProjItem");
+    while (projItem) {
       AEGP_ItemType type = AEGP_ItemType_NONE;
-      ck(item->AEGP_GetItemType(next, &type), "AEGP_GetItemType");
+      ck(item->AEGP_GetItemType(projItem, &type), "AEGP_GetItemType");
       A_long id = 0;
-      ck(item->AEGP_GetItemID(next, &id), "AEGP_GetItemID");
-      if (type != AEGP_ItemType_COMP || id != u.compItemId) continue;
-      AEGP_CompH c = nullptr;
-      ck(cmp->AEGP_GetCompFromItem(next, &c), "AEGP_GetCompFromItem");
-      A_long layers = 0;
-      ck(lay->AEGP_GetCompNumLayers(c, &layers), "AEGP_GetCompNumLayers");
-      for (A_long li = 0; li < layers; ++li) {
-        AEGP_LayerH lh = nullptr;
-        ck(lay->AEGP_GetCompLayerByIndex(c, li, &lh), "AEGP_GetCompLayerByIndex");
-        AEGP_LayerIDVal lid = 0;
-        ck(lay->AEGP_GetLayerID(lh, &lid), "AEGP_GetLayerID");
-        if (lid != u.layerId) continue;
-        A_long effects = 0;
-        ck(effectS->AEGP_GetLayerNumEffects(lh, &effects), "AEGP_GetLayerNumEffects");
-        for (A_long ei = 0; ei < effects; ++ei) {
-          AEGP_EffectRefH eh = nullptr;
-          ck(effectS->AEGP_GetLayerEffectByIndex(g_pluginId, lh, ei, &eh), "AEGP_GetLayerEffectByIndex");
-          AEGP_StreamRefH st = nullptr;
-          int32_t sid = 0;
-          const bool ok = eh && stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eh, ma2::kParamDetectCuts, &st) == A_Err_NONE && st &&
-                          stream->AEGP_GetUniqueStreamID(st, &sid) == A_Err_NONE;
-          if (st) stream->AEGP_DisposeStream(st);
-          if (ok && sid == u.detectCutsStreamId) {
-            ++matches;
-            found.layer = lh;
-            found.comp = c;
-            if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
-            found.effect = eh;
-          } else if (eh) {
-            effectS->AEGP_DisposeEffect(eh);
+      ck(item->AEGP_GetItemID(projItem, &id), "AEGP_GetItemID");
+      if (type == AEGP_ItemType_COMP && id == u.compItemId) {
+        AEGP_CompH c = nullptr;
+        ck(cmp->AEGP_GetCompFromItem(projItem, &c), "AEGP_GetCompFromItem");
+        A_long layers = 0;
+        ck(lay->AEGP_GetCompNumLayers(c, &layers), "AEGP_GetCompNumLayers");
+        for (A_long li = 0; li < layers; ++li) {
+          AEGP_LayerH lh = nullptr;
+          ck(lay->AEGP_GetCompLayerByIndex(c, li, &lh), "AEGP_GetCompLayerByIndex");
+          AEGP_LayerIDVal lid = 0;
+          ck(lay->AEGP_GetLayerID(lh, &lid), "AEGP_GetLayerID");
+          if (lid != u.layerId) continue;
+          A_long effects = 0;
+          ck(effectS->AEGP_GetLayerNumEffects(lh, &effects), "AEGP_GetLayerNumEffects");
+          for (A_long ei = 0; ei < effects; ++ei) {
+            AEGP_EffectRefH eh = nullptr;
+            ck(effectS->AEGP_GetLayerEffectByIndex(g_pluginId, lh, ei, &eh), "AEGP_GetLayerEffectByIndex");
+            AEGP_StreamRefH st = nullptr;
+            int32_t sid = 0;
+            const bool ok = eh && stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eh, ma2::kParamDetectCuts, &st) == A_Err_NONE && st &&
+                            stream->AEGP_GetUniqueStreamID(st, &sid) == A_Err_NONE;
+            if (st) stream->AEGP_DisposeStream(st);
+            if (ok && sid == u.detectCutsStreamId) {
+              ++matches;
+              found.layer = lh;
+              found.comp = c;
+              if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
+              found.effect = eh;
+            } else if (eh) {
+              effectS->AEGP_DisposeEffect(eh);
+            }
           }
         }
       }
+      AEGP_ItemH next = nullptr;
+      ck(item->AEGP_GetNextProjItem(projH, projItem, &next), "AEGP_GetNextProjItem");
+      projItem = next;
     }
   }
   if (matches == 0) {
@@ -1605,21 +1635,42 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
   AeIdentity identity(tg, sg);
   MemorySlots slots;
+  // The dialog is pumped only on the thread that entered analyse() (the UI thread): through the engine's
+  // callerCheckpoint at stage boundaries and through the publication callbacks below. PF_Interrupt_CANCEL
+  // caches the cancel flag and returns normally, so the pure hooks.cancelled observes it; any other dialog
+  // failure throws a named failure and never activates cancel. Solver threads never run this.
+  auto pollCancel = [&]() {
+    if (cancelFlag.load()) return;  // cancellation already cached: nothing left to poll
+    const PF_Err r = progress.poll(done.load(), total);
+    if (r == PF_Interrupt_CANCEL) {
+      cancelFlag.store(true);
+    } else if (r != PF_Err_NONE) {
+      refuse("the Analyse progress dialog failed (host error " + std::to_string(static_cast<int>(r)) + ")");
+    }
+  };
   perf::Hooks hooks;
   hooks.reader = &reader;
   hooks.identity = &identity;
   hooks.slots = &slots;
   if (opt.sampling != ma2::kSamplingWhole)
     hooks.rife = perf::makeRifeFactory(dataDirectory(), tools.empty() ? std::string() : tools + "\\rife_worker.py");
-  // Solver threads only read this atomic. The UI thread pumps progress and Cancel from the frame reads.
+  // Cancellation and progress hooks stay pure host-free atomics: solver threads may call them and they never
+  // touch the host. Host dialog pumping runs only through callerCheckpoint, invoked synchronously on the
+  // thread that entered analyse(); the dispatcher retains any thrown checkpoint exception and surfaces
+  // Status::Failed before any result is interpreted.
   hooks.cancelled = [&cancelFlag] { return cancelFlag.load(); };
   hooks.progress = [](perf::Stage, float) {};
+  hooks.callerCheckpoint = pollCancel;
 
   perf::Analysis analysis;
   perf::Failure failure;
   const perf::Status status = perf::analyse(request, hooks, analysis, failure);
   if (cancelFlag.load() || status == perf::Status::Cancelled) throw Aborted();
   if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the analysis failed") : failure.message);
+  // The engine ran synchronously on this thread; refresh cancellation before serialization and any publication
+  // work start. A user cancellation caches and returns normally; a genuine dialog failure throws by name.
+  pollCancel();
+  if (cancelFlag.load()) throw Aborted();
 
   // Publication. The store records, re-reads and re-verifies every input, settings and edit before the switch.
   store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
@@ -1710,11 +1761,17 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
 
   // One reader serves both the recording of every input (digests) and the re-verification at publish time.
   store::InputReader inputReader = [&](const store::InputKey& key, store::FrameConsumer& c) {
+    // A cached cancellation stops the re-verification read immediately and is reported as a cancellation,
+    // never as a refused input or a changed-input outcome (the store's cancelled contract, OFX 4429407).
+    if (cancelFlag.load()) throw Aborted();
     const perf::Role role = key.role == store::Role::Target ? perf::Role::Target : perf::Role::Source;
     perf::Picture pic;
     std::string err;
     AeFrameReader publishReader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
-    if (!publishReader.read(role, key.frame, pic, err)) refuse(err);
+    if (!publishReader.read(role, key.frame, pic, err)) {
+      if (cancelFlag.load()) throw Aborted();  // the read was refused by cancellation, not by the host
+      refuse(err);
+    }
     const RoleTime& rt = role == perf::Role::Target ? tg : sg;
     c.image(frameMeta(rt, key.frame));
     const std::vector<std::uint8_t> le = bottomUpBytes(pic);
@@ -1730,7 +1787,13 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   callbacks.settings = [&] { return settingsOf(readOptions(params)); };
   callbacks.edits = [&] { return editsOf(readOptions(params)); };
   callbacks.maskConnected = [] { return false; };
-  callbacks.cancelled = [&cancelFlag] { return cancelFlag.load(); };
+  // Every store cancellation check - before and during re-verification, and the final check before the
+  // durable rename and the manifest switch - refreshes the dialog on this thread: PF_Interrupt_CANCEL
+  // caches the cancellation and returns normally; a genuine dialog failure throws by name.
+  callbacks.cancelled = [&]() {
+    pollCancel();
+    return cancelFlag.load();
+  };
   callbacks.switchManifest = [&](const std::string& manifestText) {
     // Reached only after a durable publication. The previous manifest is kept if this fails.
     SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
