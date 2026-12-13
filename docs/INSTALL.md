@@ -1,4 +1,46 @@
-# Install Shiftloom Motion Align for Nuke 17.1 on Linux
+# Install or update Shiftloom for Nuke 17.1 on Linux
+
+1. Finish running jobs, save your work and close Nuke.
+2. Download **Shiftloom-Nuke-Linux.run**. Open a terminal in the folder containing it and run this one command. Enter your Linux password if prompted.
+
+   ```sh
+   bash Shiftloom-Nuke-Linux.run
+   ```
+
+3. When you see **Installed and verified**, open Nuke. Press **Tab** in the Node Graph and type **Shiftloom**.
+
+Use the same command for updates. The installer checks the new files, replaces both Shiftloom bundles in `/usr/OFX/Nuke` and keeps no backups. It leaves other plug-ins, scripts and saved results alone. No extraction, toolbar setup or library installation is required.
+
+This Linux x86-64 installer contains build `d368c4d`. Skip the old Linux `4429407` ZIP.
+
+### Find the nodes
+
+Open **Shiftloom** on the Nodes toolbar or press **Tab** over the Node Graph and search for `ShiftloomMotionAlign` or `ShiftloomFrameRepair`. Double-click the node to open Properties. No startup script is required. The Nuke classes are `OFXcom.shiftloom.MotionAlign_v1` and `OFXcom.shiftloom.FrameRepair_v1`.
+
+### First use
+
+1. **Motion Align** — Connect generated footage to Source and the original to Target. For the verified workflow, enable **Keep whole Source frames**, leave **Detect cuts** and **Follow Performance** off, then click **Analyse**. Watch Nuke’s Progress panel and wait for **Result ready** in Status before viewing the result. Follow Performance enables Priority, Sampling, Pairs and Hold controls.
+2. **Frame Repair** — Connect Source and press **Analyse**. The editable **Frames** field lists new repeated frames. If there are none, Status says so. Choose **FFmpeg** and press **Generate** to repair the listed frames. The Nuke process needs `ffmpeg` on PATH with the `minterpolate` filter. Check the repaired frame in the Viewer. Standard premultiplied RGBA input is supported.
+3. Use full resolution, single view and the correct input colorspaces. Keep the stored result folders available when moving a script.
+
+**Engine provisioning.** The bundles include the worker scripts only; they install or download nothing themselves.
+
+- **RIFE CPU / RIFE CUDA** (Frame Repair engine; Motion Align **Sampling** under Follow Performance) need the Shiftloom app's provisioned RIFE profile: `<data dir>/python/rife` and `<data dir>/rife-profiles/cpu.json` / `cuda.json`.
+- Motion Align **Follow Performance** with **Priority** Face or Lips needs the provisioned face runtime: `<data dir>/python/motion-align-face/1.4.0` and `<data dir>/models/motion-align-face/float16-1/face_landmarker.task`.
+- The data dir is `SHIFTLOOM_DATA_DIR` when set, otherwise the Shiftloom app's per-user data folder (`~/.local/share/Shiftloom` on Linux, `%APPDATA%\Shiftloom` on Windows). Provision these through the Shiftloom application.
+- Without them, the affected mode refuses with a Status naming the missing piece; there is no fallback.
+
+### Remove the plug-ins
+
+After closing Nuke, remove only `ShiftloomFrameRepair.ofx.bundle` and `ShiftloomMotionAlign.ofx.bundle` from `/usr/OFX/Nuke`.
+
+### Troubleshooting
+
+- **Nodes missing from Tab search**: confirm both `.ofx.bundle` folders sit directly in `/usr/OFX/Nuke` (or in the `OFX_PLUGIN_PATH` folder), restart Nuke after all jobs finished, and check Nuke's startup log for load errors.
+- **Checksum mismatch**: re-download the ZIP; do not install it.
+- **Analyse/Generate refuses**: read **Status**; it names the missing piece (FFmpeg/`minterpolate`, RIFE profile, face runtime or CUDA device). Provision or install the named piece and retry.
+
+## Earlier packages: native module install (legacy)
 
 This is a local package for Linux x86-64, built against the Nuke 17.1v1 SDK. It is not for Windows, macOS or other Nuke versions.
 
