@@ -1,0 +1,136 @@
+#include "framerepair/Memory.h"
+
+#include <cstdlib>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+
+#include <fstream>
+#include <sstream>
+#endif
+
+namespace shiftloom::fr {
+namespace {
+
+MemoryReading none(const std::string& reason) { return {false, 0, reason}; }
+
+struct NvmlMemory {
+  unsigned long long total, free, used;
+};
+
+class Nvml {
+public:
+  Nvml() {
+#ifdef _WIN32
+    library_ = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+#else
+    library_ = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
+  }
+  ~Nvml() {
+    if (!library_) return;
+#ifdef _WIN32
+    FreeLibrary(library_);
+#else
+    dlclose(library_);
+#endif
+  }
+  Nvml(const Nvml&) = delete;
+  bool loaded() const { return library_ != nullptr; }
+  template <class F>
+  F symbol(const char* name) const {
+#ifdef _WIN32
+    return reinterpret_cast<F>(GetProcAddress(library_, name));
+#else
+    return reinterpret_cast<F>(dlsym(library_, name));
+#endif
+  }
+
+private:
+#ifdef _WIN32
+  HMODULE library_ = nullptr;
+#else
+  void* library_ = nullptr;
+#endif
+};
+
+}  // namespace
+
+MemoryReading availableRam() {
+#ifdef _WIN32
+  MEMORYSTATUSEX status{};
+  status.dwLength = sizeof status;
+  if (!GlobalMemoryStatusEx(&status)) return none("GlobalMemoryStatusEx failed");
+  return {true, status.ullAvailPhys, {}};
+#else
+  std::ifstream in("/proc/meminfo");
+  std::string line;
+  while (std::getline(in, line)) {
+    std::istringstream fields(line);
+    std::string key, unit;
+    std::uint64_t value = 0;
+    if (fields >> key && key == "MemAvailable:") {
+      if (fields >> value >> unit && unit == "kB") return {true, value * 1024, {}};
+      break;
+    }
+  }
+  return none("MemAvailable is missing from /proc/meminfo");
+#endif
+}
+
+MemoryReading freeVram() {
+  using Device = void*;
+  using Init = int (*)();
+  using Count = int (*)(unsigned int*);
+  using ByIndex = int (*)(unsigned int, Device*);
+  using Uuid = int (*)(Device, char*, unsigned int);
+  using ByUuid = int (*)(const char*, Device*);
+  using Info = int (*)(Device, NvmlMemory*);
+
+  std::string visible;
+  const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
+  if (env) {
+    visible = env;
+    if (visible.rfind("GPU-", 0) != 0 || visible.find(',') != std::string::npos)
+      return none("CUDA_VISIBLE_DEVICES does not name exactly one GPU UUID");
+  }
+  Nvml nvml;
+  if (!nvml.loaded()) return none("NVML could not be loaded");
+  const auto init = nvml.symbol<Init>("nvmlInit_v2");
+  const auto shutdown = nvml.symbol<Init>("nvmlShutdown");
+  const auto count = nvml.symbol<Count>("nvmlDeviceGetCount_v2");
+  const auto byIndex = nvml.symbol<ByIndex>("nvmlDeviceGetHandleByIndex_v2");
+  const auto uuidOf = nvml.symbol<Uuid>("nvmlDeviceGetUUID");
+  const auto byUuid = nvml.symbol<ByUuid>("nvmlDeviceGetHandleByUUID");
+  const auto info = nvml.symbol<Info>("nvmlDeviceGetMemoryInfo");
+  if (!init || !shutdown || !count || !byIndex || !uuidOf || !byUuid || !info)
+    return none("NVML is missing a required function");
+  if (init() != 0) return none("NVML could not be initialised");
+  struct Guard {
+    Init shutdown;
+    ~Guard() { shutdown(); }
+  } guard{shutdown};
+  if (!env) {
+    unsigned int devices = 0;
+    if (count(&devices) != 0 || devices != 1) return none("the CUDA device is ambiguous (not exactly one GPU)");
+    Device first = nullptr;
+    char uuid[96] = {};
+    if (byIndex(0, &first) != 0 || uuidOf(first, uuid, sizeof uuid) != 0) return none("the GPU UUID is unreadable");
+    visible = uuid;
+  }
+  Device device = nullptr;
+  if (byUuid(visible.c_str(), &device) != 0) return none("NVML does not know the selected GPU UUID");
+  NvmlMemory memory{};
+  if (info(device, &memory) != 0) return none("NVML memory query failed");
+  return {true, memory.free, {}};
+}
+
+}  // namespace shiftloom::fr

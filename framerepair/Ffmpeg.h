@@ -1,0 +1,22 @@
+// The app's in-memory FFmpeg minterpolate adapter (src/runtime/ffmpeg_pipe.rs),
+// FFmpeg from PATH. Throws Error(Engine) / Error(Cancelled).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#include "framerepair/Frame.h"
+
+namespace shiftloom::fr::ffmpeg {
+
+// FFmpeg on PATH with the minterpolate filter; success is cached.
+void ready();
+
+// span - 1, or the named size refusal.
+std::size_t checkedInterpolationSize(std::uint32_t width, std::uint32_t height, std::size_t span);
+
+// The interior pictures at i / span, i = 1..span-1: linear RGB, alpha 1.
+std::vector<Image> interpolateAnchors(const Image& a, const Image& b, std::size_t span, const CancelFn& cancel);
+
+}  // namespace shiftloom::fr::ffmpeg
