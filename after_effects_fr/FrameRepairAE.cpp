@@ -818,17 +818,31 @@ std::vector<A_Time> readMarkerStarts(Suites& s, AEGP_LayerH layer) {
 }
 
 // ======================================================================================================================
-// J. Progress dialog with cancel (PFAppSuite6). UNVERIFIED: the dialog declarations and the UTF-16 title type (T4 section 3).
+// J. Progress dialog with cancel (PFAppSuite6). T20 finding 4: the dialog is required, never optional. Verified against
+//    SDK 27 AE_EffectSuites.h PFAppSuite6 (frozen in AE 13.1): creation allocates a session that MUST be disposed whether
+//    or not the dialog is displayed, and PF_AppProgressDialogUpdate returns PF_Interrupt_CANCEL when the user cancels.
 // ======================================================================================================================
 class ProgressJob final : public fr::Job {
  public:
   explicit ProgressJob(Suites& s) : s_(s) {
-    if (!s_.app) return;  // the dialog is optional; cancel then cannot be requested through it
+    if (!s_.app) refuse("the PF AE App Suite is unavailable; the supervised progress dialog is required.");
     static const A_UTF16Char kTitle[] = {'S', 'h', 'i', 'f', 't', 'l', 'o', 'o', 'm', ' ', 'F', 'r', 'a', 'm', 'e', ' ', 'R', 'e', 'p', 'a', 'i', 'r', 0};
-    (void)s_.app->PF_CreateNewAppProgressDialog(kTitle, nullptr, FALSE, &dlg_);
+    dlg_ = nullptr;
+    const PF_Err e = s_.app->PF_CreateNewAppProgressDialog(kTitle, nullptr, FALSE, &dlg_);
+    if (e != PF_Err_NONE || !dlg_) {
+      if (dlg_) s_.app->PF_DisposeAppProgressDialog(dlg_);  // balanced: any allocated session is disposed exactly once
+      dlg_ = nullptr;
+      refuse(e != PF_Err_NONE
+                 ? "the Frame Repair progress dialog could not be created (host error " + std::to_string(static_cast<int>(e)) +
+                       "); nothing was changed."
+                 : "the Frame Repair progress dialog could not be created; nothing was changed.");
+    }
   }
   ~ProgressJob() override {
-    if (dlg_) s_.app->PF_DisposeAppProgressDialog(dlg_);
+    if (dlg_) {
+      s_.app->PF_DisposeAppProgressDialog(dlg_);  // disposed exactly once on every path, displayed or not
+      dlg_ = nullptr;
+    }
   }
   ProgressJob(const ProgressJob&) = delete;
   ProgressJob& operator=(const ProgressJob&) = delete;
@@ -837,9 +851,15 @@ class ProgressJob final : public fr::Job {
   // The flag the render poll reads. Set only from progress(), which runs on the UI thread.
   const std::atomic<bool>& cancelFlag() const { return cancelled_; }
   void progress(const char* /*stage*/, std::size_t done, std::size_t total) override {
-    if (!dlg_) return;
+    // T20 finding 4: cancel and other progress errors are handled distinctly. This runs on the UI thread only.
     const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, static_cast<A_long>(done), static_cast<A_long>(total));
-    if (e == PF_Interrupt_CANCEL) cancelled_.store(true);
+    if (e == PF_Interrupt_CANCEL) {
+      cancelled_.store(true);
+      return;
+    }
+    if (e != PF_Err_NONE)
+      refuse("the Frame Repair progress dialog reported an error (host error " + std::to_string(static_cast<int>(e)) +
+             "); the operation stops.");
   }
 
  private:
@@ -850,7 +870,9 @@ class ProgressJob final : public fr::Job {
 
 // ======================================================================================================================
 // K. Analyse (UI thread, supervised). Adds markers only at detected frames that have none, after the core analysis, a
-//    revalidation of the marker starts and the timing, inside one undo group. Own insertions are rolled back on failure.
+//    cancellation recheck, a revalidation of the marker starts and the timing, inside one undo group. Every insertion is
+//    confirmed by the exact key count and the resulting key time; only confirmed additions are rolled back, on failure
+//    or cancellation. Pre-existing markers are never deleted or overwritten.
 // ======================================================================================================================
 bool sameTime(const A_Time& a, const A_Time& b) { return qCmp(qFromTime(a), qFromTime(b)) == 0; }
 
@@ -859,6 +881,26 @@ bool sameStarts(const std::vector<A_Time>& a, const std::vector<A_Time>& b) {
   for (std::size_t i = 0; i < a.size(); ++i)
     if (!sameTime(a[i], b[i])) return false;
   return true;
+}
+
+// True when `cur` is exactly `base` plus the confirmed `added` starts (multiset), every match consuming a distinct slot.
+bool equalsBasePlusAdded(const std::vector<A_Time>& cur, const std::vector<A_Time>& base, const std::vector<A_Time>& added) {
+  if (cur.size() != base.size() + added.size()) return false;
+  std::vector<char> used(cur.size(), 0);
+  const auto matchAll = [&](const std::vector<A_Time>& needles) {
+    for (const A_Time& n : needles) {
+      bool found = false;
+      for (std::size_t i = 0; i < cur.size(); ++i)
+        if (!used[i] && sameTime(cur[i], n)) {
+          used[i] = 1;
+          found = true;
+          break;
+        }
+      if (!found) return false;
+    }
+    return true;
+  };
+  return matchAll(base) && matchAll(added);
 }
 
 bool sameTiming(const Timing& a, const Timing& b) {
@@ -906,6 +948,10 @@ void analyseTransaction(PF_InData* in) {
     throw;
   }
 
+  // T20 finding 5: the analysis' final progress update can be the one that cancels, and the core does not recheck
+  // after it returns. A cancelled analysis never reaches any mutation.
+  if (job.cancelled()) refuse("Analyse cancelled; no markers were added.");
+
   // Revalidate: nothing is inserted if the markers or the layer timing changed while the analysis ran.
   const std::vector<A_Time> now = readMarkerStarts(s, inst.layer);
   const Timing tmNow = readTiming(s, inst.layer);
@@ -929,16 +975,16 @@ void analyseTransaction(PF_InData* in) {
   ck(s.stream->AEGP_GetNewLayerStream(g_pluginId, inst.layer, AEGP_LayerStream_MARKER, &ms), "AEGP_GetNewLayerStream(MARKER)");
   Defer dMs([&] { s.stream->AEGP_DisposeStream(ms); });
 
+  // T20 finding 5: reserve the bookkeeping before any mutation and record only insertions the host confirms.
+  // AEGP_InsertKeyframe (SDK 27 AE_GeneralPlug.h, KeyframeSuite5) "leaves stream unchanged if a keyframe already exists
+  // at specified time" and still succeeds, so success alone is not evidence of an addition. Each insertion is confirmed
+  // by the exact before/after key count and the resulting key time; between insertions, cancellation and a revalidation
+  // that the live markers are still exactly the pre-Analyse starts plus the confirmed additions are checked.
   std::vector<A_Time> added;
-  try {
-    for (std::int64_t o : add) {
-      A_Time at = timeOf(tm, o);
-      AEGP_KeyframeIndex idx = 0;
-      ck(s.keyframe->AEGP_InsertKeyframe(ms, AEGP_LTimeMode_LayerTime, &at, &idx), "AEGP_InsertKeyframe(marker)");  // UNVERIFIED on marker streams
-      added.push_back(at);
-    }
-  } catch (...) {
-    // Roll back only this Analyse's insertions, located by their exact start times. Survivors are named in the message.
+  added.reserve(add.size());
+  auto rollbackAdded = [&]() {
+    // Re-identify each confirmed addition by its exact start in the live stream and remove it. Only this Analyse's
+    // confirmed insertions are ever deleted; pre-existing markers are never touched. Runs at most once per transaction.
     std::vector<A_Time> left;
     for (const A_Time& at : added) {
       try {
@@ -947,10 +993,53 @@ void analyseTransaction(PF_InData* in) {
         left.push_back(at);
       }
     }
+    added.clear();
+    return left;
+  };
+  auto survivorsText = [](const std::vector<A_Time>& left) {
+    std::string list;
+    for (const A_Time& at : left) list += (list.empty() ? "" : ", ") + describeTime(at);
+    return list;
+  };
+  try {
+    for (std::size_t i = 0; i < add.size(); ++i) {
+      if (job.cancelled()) {
+        const std::vector<A_Time> left = rollbackAdded();
+        if (!left.empty())
+          refuse("Frame Repair: Analyse was cancelled and could not remove the markers it added. Remaining added markers at: " +
+                 survivorsText(left) + ".");
+        refuse("Analyse cancelled; the markers it added were removed.");
+      }
+      if (i > 0 && !equalsBasePlusAdded(readMarkerStarts(s, inst.layer), before, added)) {
+        const std::vector<A_Time> left = rollbackAdded();
+        if (!left.empty())
+          refuse("Frame Repair: markers changed during Analyse and the markers it added could not all be removed. Remaining added markers at: " +
+                 survivorsText(left) + ".");
+        refuse("Frame Repair: markers changed during Analyse; the markers it added were removed. Press Analyse again.");
+      }
+      const A_Time at = timeOf(tm, add[i]);
+      A_long numBefore = 0, numAfter = 0;
+      ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &numBefore), "AEGP_GetStreamNumKFs");
+      AEGP_KeyframeIndex idx = 0;
+      ck(s.keyframe->AEGP_InsertKeyframe(ms, AEGP_LTimeMode_LayerTime, &at, &idx), "AEGP_InsertKeyframe(marker)");
+      ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &numAfter), "AEGP_GetStreamNumKFs");
+      A_Time got{};
+      ck(s.keyframe->AEGP_GetKeyframeTime(ms, idx, AEGP_LTimeMode_LayerTime, &got), "AEGP_GetKeyframeTime");
+      if (numAfter != numBefore + 1 || !sameTime(got, at)) {
+        // Not confirmed as a new key: never delete or overwrite what cannot be identified. Remove the confirmed additions.
+        const std::vector<A_Time> left = rollbackAdded();
+        if (!left.empty())
+          refuse("Frame Repair: Analyse could not confirm its marker insertions and could not remove the markers it added. Remaining added markers at: " +
+                 survivorsText(left) + ".");
+        refuse("Frame Repair: Analyse could not confirm its marker insertions; the markers it added were removed.");
+      }
+      added.push_back(at);
+    }
+  } catch (...) {
+    const std::vector<A_Time> left = rollbackAdded();
     if (!left.empty()) {
-      std::string list;
-      for (const A_Time& at : left) list += (list.empty() ? "" : ", ") + describeTime(at);
-      refuse("Frame Repair: Analyse could not finish and could not remove the markers it added. Remaining added markers at: " + list + ".");
+      refuse("Frame Repair: Analyse could not finish and could not remove the markers it added. Remaining added markers at: " +
+             survivorsText(left) + ".");
     }
     throw;  // rolled back cleanly: report the original insertion failure
   }
