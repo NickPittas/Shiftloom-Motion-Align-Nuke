@@ -186,6 +186,13 @@ void validate(const Analysis& a) {
   if (a.samples.rows.size() != n || a.samples.veto.size() != m) refuse("the sample map is incomplete");
   if (a.samples.backend != RifeBackend::Cpu && a.samples.backend != RifeBackend::Cuda)
     refuse("the sample map names an unknown backend");
+  // Every fractional sample map must name the backend its sampling method runs on, slot-bearing maps included;
+  // the ready-worker backend of slot-bearing records is still verified below.
+  if (a.settings.performance.sampling == Sampling::RifeCuda) {
+    if (a.samples.backend != RifeBackend::Cuda) refuse("the sample map backend does not match RifeCuda sampling");
+  } else if (a.samples.backend != RifeBackend::Cpu) {
+    refuse("the sample map backend does not match RifeCpu sampling");
+  }
   std::size_t shot = 0;  // the shot holding the current row; the shots partition the rows in order
   bool holdStarted = false;
   for (std::size_t i = 0; i < n; ++i) {
