@@ -10,6 +10,8 @@
 
 ## Verified on Linux
 
+- [x] Custom Nuke dock for Motion Align and Frame Repair. Open Shiftloom on either node, then select nodes to switch controls. Shot 46 RIFE CUDA Analyze produced 60 direct and 40 interpolated matches with zero unresolved. Verified manual 30 to 1 removal and restoration, repair frame 50 removal and addition, Generate, Viewer output, timeline seek and reopen. Captures in build/storage-live/MotionAlign.png, FrameRepair.png, dock17complete.png and dock19output.png.
+
 - [x] Nuke Motion Align Engine dropdown defaults to RIFE CUDA. FFmpeg draft and legacy Fast warp / blend remain explicit choices. Verified FFmpeg analysis, all 32 saved frames, both interpolated frames, and Viewer playback on a held Source endpoint. RIFE CUDA Follow without pins generated 41 interpolated frames, 59 direct, zero unresolved. Evidence in build/storage-live/dropdownMenu.png, dropdown11-pixels.txt and save12/cuda12-pixels.txt.
 - [x] Linux Nuke failed ordinary save during Motion Align Analyze and Frame Repair Generate. Both RIFE CUDA jobs continued in the same project after permission errors. Disk scripts stayed unchanged until successful save. Reopening the repair twice produced identical float RGB. A separate earlier generation differed by up to 0.00032105. See build/storage-live/save12Failed.png, repair12Failed.png and save12/repair-render.txt.
 

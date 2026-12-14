@@ -8,6 +8,14 @@
 
 namespace shiftloom::ma::nuke {
 
+inline void openPanelButton(DD::Image::Knob_Callback f) {
+  using namespace DD::Image;
+  PyScript_knob(f, "from shiftloom_native import native\nnative.open_panel(nuke.thisNode())",
+                "shiftloomPanel", "Open Shiftloom");
+  SetFlags(f, Knob::STARTLINE);
+  Tooltip(f, "Open the dockable Shiftloom controls for this node.");
+}
+
 // Resolve once on the host thread. Only the opaque key travels with a script.
 // Empty means use the existing platform default for this operation.
 inline std::string storageFolder(DD::Image::Op& owner, bool repair, const std::string& legacy = {}) {

@@ -392,6 +392,7 @@ public:
 #endif
   void knobs(Knob_Callback f) override {
     Tab_knob(f, "Frame Repair");
+    mn::openPanelButton(f);
     String_knob(f, &status_, "status", "Status");
     SetFlags(f, Knob::OUTPUT_ONLY | Knob::READ_ONLY);
     Tooltip(f, "Detected counts exact repeats. Automatic counts frames "

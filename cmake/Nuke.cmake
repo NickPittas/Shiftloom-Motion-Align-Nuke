@@ -71,3 +71,14 @@ if(TARGET shiftloom_ma_perf AND TARGET shiftloom_fr_core)
       "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion-align-face-lock.txt"
       "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools" VERBATIM)
 endif()
+
+# Ship the native dock beside the module on NUKE_PATH. Keep its imports
+# separate from the legacy OFX panel, which may be installed alongside it.
+set(_panel_dir "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/shiftloom_native")
+foreach(_panel_file native.py widgets.py results.py)
+  set(_source "${CMAKE_CURRENT_SOURCE_DIR}/nuke/Shiftloom/${_panel_file}")
+  set_property(TARGET ShiftloomMotionAlignNuke17_1 APPEND PROPERTY LINK_DEPENDS "${_source}")
+  add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_panel_dir}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_source}" "${_panel_dir}/${_panel_file}" VERBATIM)
+endforeach()

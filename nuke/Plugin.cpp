@@ -339,6 +339,7 @@ public:
 
   void knobs(Knob_Callback f) override {
     Tab_knob(f, "Motion Align");
+    mn::openPanelButton(f);
     String_knob(f, &_status, "status", "Status");
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY);
     PyScript_knob(f, "node = nuke.thisNode()\n"
@@ -406,11 +407,39 @@ public:
     String_knob(f, &_pairs, "pairs", "Manual matches");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Enter Target:Source frame numbers separated by spaces, for example 1001:1012 1015:1020. Analyse applies each match only to that Target frame. Clear the matches and analyse again to restore automatic timing.");
+    String_knob(f, &_panelRows, "shiftloomRows");
+    SetFlags(f, Knob::INVISIBLE | Knob::OUTPUT_ONLY | Knob::DO_NOT_WRITE | Knob::NO_UNDO | Knob::NO_RERENDER);
+    Button(f, "shiftloomReadMapping", "Read saved mapping");
+    SetFlags(f, Knob::INVISIBLE | Knob::NO_RERENDER | Knob::NO_UNDO);
     String_knob(f, &_recipe, "recipe");  // saved automatic record (base64 text); written only by a complete Analyze
     SetFlags(f, Knob::INVISIBLE | Knob::EARLY_STORE);
   }
 
   int knob_changed(Knob* k) override {
+    if (k && k->is("shiftloomReadMapping") && Thread::OnMainThread()) {
+      // Use the playback parser, including manual pins. Keep this derived
+      // display data out of both the saved script and render hash.
+      std::ostringstream rows;
+      std::string why;
+      if (auto state = recordNow(why)) {
+        for (const auto& entry : state->views) {
+          const auto& view = entry.second;
+          rows << "@ " << view.sourceFirst << ' ' << view.sourceLast << ' ' << view.viewName << '\n';
+          for (const auto& row : view.result.recipes) {
+            const auto pin = view.pins.find(row.targetFrame);
+            const auto& r = pin == view.pins.end() ? row : pin->second;
+            const char* method = pin != view.pins.end() ? "Manual" :
+                r.method == ma::FastMethod::Direct ? "Direct" :
+                view.sampled ? (view.ffmpeg ? "FFmpeg" : "RIFE") : "Warp";
+            rows << entry.first << ' ' << r.targetFrame << ' ' << r.donorFrame[0] << ' '
+                 << (r.method == ma::FastMethod::DoubleWarp ? r.donorFrame[1] : r.donorFrame[0])
+                 << ' ' << method << ' ' << r.flagged << '\n';
+          }
+        }
+      }
+      knob("shiftloomRows")->set_text(rows.str().c_str());
+      return 1;
+    }
     if (k && k->is("clearMotionCache") && Thread::OnMainThread()) {
       const auto count = mn::releaseRenderCaches();
       setStatus("Motion Align memory cache cleared. Entries removed: " + std::to_string(count));
@@ -1310,6 +1339,7 @@ private:
   ma::perf::Settings _settings;
 #endif
   std::string _status = "Connect Target and Source, then click Analyze.";
+  std::string _panelRows;
   std::string _recipe, _pairs, _runPairs;
   int _rangeMode = 1, _rangeStart = 1, _rangeEnd = 100;
   bool _detectCuts = false;     // saved knob; Nuke default is one single shot
