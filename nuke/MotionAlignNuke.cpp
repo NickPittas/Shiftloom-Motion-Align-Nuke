@@ -287,7 +287,7 @@ bool HostFrameAcquirer::verifyFrame(const HostFrameRequest& req, const FrameMeta
           current.local.hash != local.hash ? "graph identity changed" : "canonical frame identity changed";
       throw HostAcquireError(std::string("Follow publication identity recheck ") + role + ", requested frame " +
           std::to_string(req.frame) + " view " + std::to_string(req.view) + ", " + context + " view " +
-          std::to_string(current.local.view) + ", observed extent " + std::to_string(req.timing.rangeFirst) + ".." +
+          std::to_string(current.local.view) + ", selected request timing bounds " + std::to_string(req.timing.rangeFirst) + ".." +
           std::to_string(req.timing.rangeLast) + ": " + identity + ".");
     }
     throw HostAcquireError(std::string(req.isTarget ? "Target" : "Source") + " changed at frame " +
@@ -495,6 +495,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   };
   upstream("after validate");
   validated = iop;
+  const bool followExtentInspected = layout_ == Layout::Follow && inspect_;
   try {
     if (inspect_) inspect_(*iop, req.opInput, req.frame, req.view);
     refuseDirectRaw(op, req.isTarget ? "Target" : "Source");
@@ -558,7 +559,8 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   // Check dimensions before allocating the scanline. The canonical digest
   // also covers bbox, channels, placement, view, pixel aspect and timing.
   if (expected) {
-    if (iop->first_frame() != req.timing.rangeFirst || iop->last_frame() != req.timing.rangeLast) {
+    if (!followExtentInspected &&
+        (iop->first_frame() != req.timing.rangeFirst || iop->last_frame() != req.timing.rangeLast)) {
       if (layout_ == Layout::Follow)
         throw diagnostic("Observed extent differs from captured selected bounds " + std::to_string(req.timing.rangeFirst) +
                          ".." + std::to_string(req.timing.rangeLast) + ".");

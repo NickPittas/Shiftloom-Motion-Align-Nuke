@@ -171,6 +171,13 @@ public:
     Iop::append(h);
     if (!_recipe.empty()) {
       h.append(outputContext().frame());
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      // An interior frame can have identical pixels after a Read limit changes.
+      if (_recipe.compare(0, 5, "SLF1:") == 0) {
+        for (int role = 0; role < 2; ++role)
+          if (auto* upstream = input(role)) h.append(upstream->editVersionHash());
+      }
+#endif
       enableVaryingOutputHash();
     }
   }
@@ -326,7 +333,20 @@ public:
     Tab_knob(f, "Motion Align");
     String_knob(f, &_status, "status", "Status");
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY);
-    PyScript_knob(f, "node = nuke.thisNode()\ntarget = node.input(0)\nif target is not None and node.input(1) is not None:\n    nuke.execute(node, target.firstFrame(), target.firstFrame(), 1)\nelse:\n    node['status'].setValue('Connect Target and Source before analysing.')\n", "analyze", "Analyze");
+    PyScript_knob(f, "node = nuke.thisNode()\n"
+                     "target = node.input(0)\n"
+                     "if target is not None and node.input(1) is not None:\n"
+                     "    start = target.firstFrame()\n"
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+                     "    if node['follow_performance'].value():\n"
+                     "        read = target.input(0) if target.Class() == 'Reformat' else target\n"
+                     "        if read is not None and read.Class() == 'Read':\n"
+                     "            start = int(read['first'].value())\n"
+#endif
+                     "    nuke.execute(node, start, start, 1)\n"
+                     "else:\n"
+                     "    node['status'].setValue('Connect Target and Source before analysing.')\n",
+                  "analyze", "Analyze");
     SetFlags(f, Knob::STARTLINE);
     Tooltip(f, "Connect the original clip to Target and the clip to retime to Source. Analyze the full Target range, then select an output range. Use Cancel in Nuke's Progress panel to stop and keep the previous mapping.");
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
@@ -639,15 +659,15 @@ private:
       }
       const auto matchExtent = [&](bool target, Iop& image, const mn::HostRange& saved, mn::HostRange& observed) {
         const auto first = image.first_frame();
-        if (first == saved.first) {
+        if (first <= saved.first) {
           const auto last = image.last_frame();
-          if (last == saved.last) {
+          if (last >= saved.last) {
             observed = {first, last};
             return true;
           }
         }
         why = contextText(target, image) + ": observed extent " + rangeText({first, image.last_frame()}) +
-              " differs from saved selected bounds " + rangeText(saved) + ". Run Analyze again.";
+              " does not cover saved selected bounds " + rangeText(saved) + ". Run Analyze again.";
         return false;
       };
       const auto matchFormat = [&](bool target, Iop& image, const std::int64_t* saved,
@@ -858,15 +878,18 @@ private:
 #else
       const auto tp = acq.probe(0, frame, view);
 #endif
-      vj.targetRange = tp.range;
-      if (frame != vj.targetRange.first || !vj.targetRange.count()) {
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-        if (_runFollow)
+      if (_runFollow) {
+        vj.targetRange = _clip.clips[0].display;
+        if (!tp.range.count() || tp.range.first > vj.targetRange.first || tp.range.last < vj.targetRange.last)
           throw mn::HostAcquireError(observedProbeText("initial Target probe", frame, view, tp.range) +
-              (tp.range.count() ? " does not start at the selected Target start. " : " is empty. ") +
-              "Selected Target bounds " + rangeText(_clip.clips[0].display) + ".");
+              " does not cover selected Target bounds " + rangeText(vj.targetRange) + ".");
+      } else
 #endif
-        throw mn::HostAcquireError("Start Analyse at the first Target frame using the node button.");
+      {
+        vj.targetRange = tp.range;
+        if (frame != vj.targetRange.first || !vj.targetRange.count())
+          throw mn::HostAcquireError("Start Analyse at the first Target frame using the node button.");
       }
       std::int64_t sourceProbe = frame;
 #ifdef SHIFTLOOM_NUKE_FOLLOW
@@ -895,24 +918,17 @@ private:
         throw mn::HostAcquireError("The Source range is empty.");
       }
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      const bool targetMismatch = _runFollow && tp.range.last != _clip.clips[0].display.last;
-      const bool sourceMismatch = _runFollow && (source.first != sourceProbe || source.last != _clip.clips[1].display.last);
-      if (targetMismatch || sourceMismatch) {
-        std::string message;
-        if (targetMismatch)
-          message += observedProbeText("initial Target probe", frame, view, tp.range) +
-                     " differs from selected Target bounds " + rangeText(_clip.clips[0].display) + ".";
-        if (sourceMismatch)
-          message += (message.empty() ? "" : " ") + observedProbeText("first Source probe", sourceProbe, view, source) +
-                     " differs from selected Source bounds " + rangeText(_clip.clips[1].display) + ".";
-        if (!targetMismatch)
-          message += " " + observedProbeText("initial Target probe", frame, view, tp.range) + ".";
-        throw mn::HostAcquireError(message);
+      if (_runFollow) {
+        vj.sourceRange = _clip.clips[1].display;
+        if (source.first > vj.sourceRange.first || source.last < vj.sourceRange.last)
+          throw mn::HostAcquireError(observedProbeText("first Source probe", sourceProbe, view, source) +
+              " does not cover selected Source bounds " + rangeText(vj.sourceRange) + ". " +
+              observedProbeText("initial Target probe", frame, view, tp.range) + ".");
       }
       mn::HostFrameAcquirer::Probe sp;
       if (_runFollow) {
         try {
-          sp = followProbe("repeat Source probe", source.first, [&] { return acq.probe(1, source.first, view); });
+          sp = followProbe("repeat Source probe", sourceProbe, [&] { return acq.probe(1, sourceProbe, view); });
         } catch (const mn::HostAcquireError& e) {
           throw mn::HostAcquireError(std::string(e.what()) + " " +
               observedProbeText("first Source probe", sourceProbe, view, source) + ". " +
@@ -927,7 +943,7 @@ private:
       if (source.first != sp.range.first || source.last != sp.range.last) {
 #ifdef SHIFTLOOM_NUKE_FOLLOW
         if (_runFollow)
-          throw mn::HostAcquireError(observedProbeText("repeat Source probe", source.first, view, sp.range) +
+          throw mn::HostAcquireError(observedProbeText("repeat Source probe", sourceProbe, view, sp.range) +
               " differs from the first observation. " + observedProbeText("first Source probe", sourceProbe, view, source) +
               ". " + observedProbeText("initial Target probe", frame, view, tp.range) + ".");
 #endif
@@ -943,12 +959,15 @@ private:
         if (_runFollow)
           throw mn::HostAcquireError(std::string("Follow Source and Target geometry is incompatible. ") + e.what() + " " +
               observedProbeText("initial Target probe", frame, view, tp.range) + ". " +
-              observedProbeText("repeat Source probe", source.first, view, sp.range) +
+              observedProbeText("repeat Source probe", sourceProbe, view, sp.range) +
               ". Use Reformat to match Source and Target before Analyze.");
 #endif
         throw mn::HostAcquireError(std::string("Use Reformat to match Source and Target before Analyze. ") + e.what());
       }
-      vj.sourceRange = source;
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      if (!_runFollow)
+#endif
+        vj.sourceRange = source;
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
 #ifdef SHIFTLOOM_NUKE_FOLLOW

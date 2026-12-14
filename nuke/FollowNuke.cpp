@@ -139,6 +139,10 @@ Clip movieAt(Iop &image, int role, std::int64_t frame, int view, const Clip *exp
   require(std::isfinite(mediaFps) && mediaFps > 0, "Follow cannot establish the movie frame rate.");
   const auto rate = hostFpsRational(mediaFps);
   Clip live;
+  live.display = {rd->expected_first_frame(), rd->expected_last_frame()};
+  if (expected && (live.display.first != expected->display.first || live.display.last != expected->display.last))
+    throw HostAcquireError("Read limits " + rangeText(live.display.first, live.display.last) +
+                           " differ from selected bounds " + rangeText(expected->display.first, expected->display.last) + ".");
   live.file = filename;
   live.rate = rate;
   live.bytes = bytes;
@@ -166,10 +170,13 @@ void verifyFollowMovies(const RenderJob &job) {
       fullScale(*image, frame, job.outView);
       const auto first = role ? v.sourceFirst : v.targetFirst;
       const auto last = role ? v.sourceLast : v.targetLast;
-      if (image->first_frame() != first || image->last_frame() != last)
+      if (image->first_frame() > first || image->last_frame() < last)
         throw HostAcquireError("Observed extent " + rangeText(image->first_frame(), image->last_frame()) +
-                               " differs from saved selected bounds " + rangeText(first, last) + ". Run Analyze again.");
+                               " does not cover saved selected bounds " + rangeText(first, last) + ". Run Analyze again.");
       const auto live = movieAt(*image, role, frame, job.outView, nullptr);
+      if (live.display.first != first || live.display.last != last)
+        throw HostAcquireError("Read limits " + rangeText(live.display.first, live.display.last) +
+                               " differ from saved selected bounds " + rangeText(first, last) + ". Run Analyze again.");
       const auto &saved = v.movies[role];
       require(live.bytes == saved.bytes && live.modified == saved.modified,
               "Movie file identity changed (size or modification time). Run Analyze again.");
@@ -192,9 +199,13 @@ void FollowCapture::inspect(HostFrameAcquirer &acq) {
     fullScale(image, frame, view);
     const auto &fmt = image.format();
     const auto par = hostFpsRational(fmt.pixel_aspect());
-    if (image.first_frame() != clip.display.first || image.last_frame() != clip.display.last)
-      throw HostAcquireError("Evaluated input extent differs from selected Read bounds " +
-                             rangeText(clip.display.first, clip.display.last) + ".");
+    const HostRange observed{image.first_frame(), image.last_frame()};
+    if (observed.first != g.range.first || observed.last != g.range.last)
+      throw HostAcquireError("Observed extent " + rangeText(observed.first, observed.last) +
+                             " differs from initial evaluated bounds " + rangeText(g.range.first, g.range.last) + ".");
+    if (observed.first > clip.display.first || observed.last < clip.display.last)
+      throw HostAcquireError("Observed extent " + rangeText(observed.first, observed.last) +
+                             " does not cover selected Read bounds " + rangeText(clip.display.first, clip.display.last) + ".");
     if (frame < clip.display.first || frame > clip.display.last)
       throw HostAcquireError("Requested frame is outside selected Read bounds " +
                              rangeText(clip.display.first, clip.display.last) + ".");
