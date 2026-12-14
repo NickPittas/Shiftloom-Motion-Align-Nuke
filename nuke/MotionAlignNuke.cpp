@@ -164,6 +164,26 @@ std::string contextDiagnostic(const DD::Image::Op* op, bool isTarget, int opInpu
   return std::string(buf) + (firstMismatch.empty() ? std::string() : "; first mismatch: " + firstMismatch);
 }
 
+std::string followAcquireDiagnostic(const char* phase, bool isTarget, std::int64_t frame, int view,
+                                    const DD::Image::Op* op, const DD::Image::Iop* validated,
+                                    const std::string& reason) {
+  std::string message = std::string("Follow ") + phase + " " + (isTarget ? "Target" : "Source") +
+                        ", requested frame " + std::to_string(frame) + " view " + std::to_string(view);
+  if (op) {
+    const auto& ctx = op->outputContext();
+    char returned[128];
+    std::snprintf(returned, sizeof returned, ", returned frame %.17g view %d", ctx.frame(), ctx.view());
+    message += returned;
+  } else {
+    message += ", returned context unavailable";
+  }
+  if (validated)
+    message += ", observed extent " + std::to_string(validated->first_frame()) + ".." + std::to_string(validated->last_frame());
+  else
+    message += ", validated extent unavailable";
+  return message + ": " + reason;
+}
+
 // A directly connected Read with raw enabled delivers untransformed data; the analysis conversion assumes colour-managed
 // Nuke-linear pixels, so it is refused (no transform is inferred; indirect raw/OCIO paths are not detectable here).
 void refuseDirectRaw(DD::Image::Op* op, const char* role) {
@@ -190,33 +210,60 @@ DD::Image::Op* HostFrameAcquirer::generate(int input, std::int64_t frame, int vi
 
 HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t frame, int view) {
   using namespace DD::Image;
-  checkRoleAndIndex(owner_, layout_ != Layout::RepairSource && opInput == 0, opInput, layout_);
+  const bool isTarget = opInput == 0;
+  auto diagnostic = [&](const std::string& reason, const Op* op = nullptr, const Iop* validated = nullptr) {
+    return HostAcquireError(layout_ == Layout::Follow
+        ? followAcquireDiagnostic("probe", isTarget, frame, view, op, validated, reason) : reason);
+  };
+  try {
+    checkRoleAndIndex(owner_, layout_ != Layout::RepairSource && isTarget, opInput, layout_);
+  } catch (const HostAcquireError& e) {
+    if (layout_ != Layout::Follow) throw;
+    throw diagnostic(e.what());
+  }
   if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
   ResetGuard guard{exec_};
-  Op* op = generate(opInput, frame, view);
-  if (!op) throw HostAcquireError("host acquisition: generateOp returned no op for the requested input");
+  Op* op = nullptr;
+  try {
+    op = generate(opInput, frame, view);
+  } catch (const HostAcquireError& e) {
+    if (layout_ != Layout::Follow) throw;
+    throw diagnostic(e.what());
+  }
+  if (!op) throw diagnostic("host acquisition: generateOp returned no op for the requested input");
   Iop* iop = op->iop();
-  if (!iop) throw HostAcquireError("host acquisition: the generated op is not an image op");
+  if (!iop) throw diagnostic("host acquisition: the generated op is not an image op", op);
   op->validate(true);  // U-A
   if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
   if (op->inErrorState() || op->hasError() || op->aborted())
-    throw HostAcquireError("host acquisition: upstream op error while probing the frame (" + contextDiagnostic(op, opInput == 0, opInput, frame, view, "error/abort state") + ")");
+    throw diagnostic("host acquisition: upstream op error while probing the frame (" +
+                     contextDiagnostic(op, isTarget, opInput, frame, view, "error/abort state") + ")", op);
   const OutputContext& ctx = op->outputContext();
   if (ctx.frame() != static_cast<double>(frame) || ctx.view() != view) {
     char v[160];
     std::snprintf(v, sizeof v, "%s: requested %.17g returned %.17g", ctx.view() != view ? "view" : "frame",
                   ctx.view() != view ? static_cast<double>(view) : static_cast<double>(frame), ctx.view() != view ? static_cast<double>(ctx.view()) : ctx.frame());
-    throw HostAcquireError("host acquisition: generated context differs from the requested frame/view while probing (" + contextDiagnostic(op, opInput == 0, opInput, frame, view, v) + ")");
+    throw diagnostic("host acquisition: generated context differs from the requested frame/view while probing (" +
+                     contextDiagnostic(op, isTarget, opInput, frame, view, v) + ")", op, iop);
   }
-  if (inspect_) inspect_(*iop, opInput, frame, view);
   Probe p;
-  p.haveHash = op->haveHash();
-  p.hash = op->hash().value();
-  p.range.first = iop->first_frame();
-  p.range.last = iop->last_frame();
-  p.width = iop->format().width();
-  p.height = iop->format().height();
-  p.par = exactPositiveRational(iop->format().pixel_aspect(), "pixel aspect");
+  try {
+    if (inspect_) inspect_(*iop, opInput, frame, view);
+    p.haveHash = op->haveHash();
+    p.hash = op->hash().value();
+    p.range.first = iop->first_frame();
+    p.range.last = iop->last_frame();
+    p.width = iop->format().width();
+    p.height = iop->format().height();
+    p.par = exactPositiveRational(iop->format().pixel_aspect(), "pixel aspect");
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+  } catch (const UnsettledWorker&) {
+    throw;
+#endif
+  } catch (const std::exception& e) {
+    if (layout_ != Layout::Follow) throw;
+    throw diagnostic(e.what(), op, iop);
+  }
   return p;
 }
 
@@ -230,9 +277,22 @@ bool HostFrameAcquirer::verifyFrame(const HostFrameRequest& req, const FrameMeta
                                     const HostLocalIdentity& local, const Digest& digest) {
   bool representative = false;
   const auto current = read(req, {}, &captured, representative);
-  if (!local.haveHash || current.local.hash != local.hash || current.digest != digest)
+  if (!local.haveHash || current.local.hash != local.hash || current.digest != digest) {
+    if (layout_ == Layout::Follow) {
+      const auto role = req.isTarget ? "Target" : "Source";
+      const auto context = representative && current.local.frame == req.frame
+          ? std::string("returned a representative frame outside the integer reporting range")
+          : "returned frame " + std::to_string(current.local.frame);
+      const auto identity = !local.haveHash ? "captured graph hash unavailable" :
+          current.local.hash != local.hash ? "graph identity changed" : "canonical frame identity changed";
+      throw HostAcquireError(std::string("Follow publication identity recheck ") + role + ", requested frame " +
+          std::to_string(req.frame) + " view " + std::to_string(req.view) + ", " + context + " view " +
+          std::to_string(current.local.view) + ", observed extent " + std::to_string(req.timing.rangeFirst) + ".." +
+          std::to_string(req.timing.rangeLast) + ": " + identity + ".");
+    }
     throw HostAcquireError(std::string(req.isTarget ? "Target" : "Source") + " changed at frame " +
                            std::to_string(req.frame) + " during analysis. Analyze again.");
+  }
   return representative;
 }
 
@@ -370,13 +430,25 @@ AcquiredFrame HostFrameAcquirer::acquire(const HostFrameRequest& req, const Nati
 AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeRowSink& sink,
                                       const FrameMeta* expected, bool& representative) {
   using namespace DD::Image;
+  Op* op = nullptr;
+  const Iop* validated = nullptr;
+  auto diagnostic = [&](const std::string& reason) {
+    return HostAcquireError(layout_ == Layout::Follow
+        ? followAcquireDiagnostic(expected ? "publication reread" : "acquisition", req.isTarget, req.frame,
+                                  req.view, op, validated, reason) : reason);
+  };
   {
     const std::uint16_t one = 1;
     std::uint8_t first;
     std::memcpy(&first, &one, 1);
-    if (first != 1) throw HostAcquireError("host acquisition: big-endian hosts are not supported");
+    if (first != 1) throw diagnostic("host acquisition: big-endian hosts are not supported");
   }
-  checkRoleAndIndex(owner_, req.isTarget, req.opInput, layout_);
+  try {
+    checkRoleAndIndex(owner_, req.isTarget, req.opInput, layout_);
+  } catch (const HostAcquireError& e) {
+    if (layout_ != Layout::Follow) throw;
+    throw diagnostic(e.what());
+  }
   // Owner cancellation (Abort, job cancel, engine flag) is a Cancelled; a failure of the generated op's own tree or an
   // upstream error is a HostAcquireError. Owner cancellation is always tested first.
   auto stop = [&]() {
@@ -388,11 +460,16 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   HostRoleTimes* tm = timers_ ? &timers_->role[req.isTarget ? 0 : 1] : nullptr;
   ResetGuard guard{exec_};  // reset runs last, after the Interest below is gone
   const Clock::time_point tGen0 = Clock::now();
-  Op* op = generate(req.opInput, req.frame, req.view);
+  try {
+    op = generate(req.opInput, req.frame, req.view);
+  } catch (const HostAcquireError& e) {
+    if (layout_ != Layout::Follow) throw;
+    throw diagnostic(e.what());
+  }
   if (tm) tm->generate += secondsBetween(tGen0, Clock::now());
-  if (!op) throw HostAcquireError("host acquisition: generateOp returned no op for the requested input/frame/view");
+  if (!op) throw diagnostic("host acquisition: generateOp returned no op for the requested input/frame/view");
   Iop* iop = op->iop();
-  if (!iop) throw HostAcquireError("host acquisition: the generated op is not an image op");
+  if (!iop) throw diagnostic("host acquisition: the generated op is not an image op");
 
   // Only a publication reread has a previously measured pixel identity.
   const OutputContext& ctx = op->outputContext();
@@ -403,7 +480,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
     char v[160];
     std::snprintf(v, sizeof v, "%s: requested %.17g returned %.17g", ctx.view() != req.view ? "view" : "frame",
                   ctx.view() != req.view ? static_cast<double>(req.view) : static_cast<double>(req.frame), ctx.view() != req.view ? static_cast<double>(ctx.view()) : ctx.frame());
-    throw HostAcquireError("host acquisition: generated context differs from the requested frame/view (" + contextDiagnostic(op, req.isTarget, req.opInput, req.frame, req.view, v) + ")");
+    throw diagnostic("host acquisition: generated context differs from the requested frame/view (" + contextDiagnostic(op, req.isTarget, req.opInput, req.frame, req.view, v) + ")");
   }
 
   const Clock::time_point tVal0 = Clock::now();
@@ -411,13 +488,25 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   if (tm) tm->validate += secondsBetween(tVal0, Clock::now());
   auto upstream = [&](const char* when) {
     stop();
-    if (op->inErrorState() || op->hasError() || op->aborted())
-      throw HostAcquireError(std::string("host acquisition: upstream op error ") + when + " (frame " + std::to_string(req.frame) + ")");
+    if (op->inErrorState() || op->hasError() || op->aborted()) {
+      validated = nullptr;
+      throw diagnostic(std::string("host acquisition: upstream op error ") + when + " (frame " + std::to_string(req.frame) + ")");
+    }
   };
   upstream("after validate");
-  if (inspect_) inspect_(*iop, req.opInput, req.frame, req.view);
-  refuseDirectRaw(op, req.isTarget ? "Target" : "Source");
-  if (!op->haveHash()) throw HostAcquireError("host acquisition: generated op has no meaningful hash; frame not accepted");
+  validated = iop;
+  try {
+    if (inspect_) inspect_(*iop, req.opInput, req.frame, req.view);
+    refuseDirectRaw(op, req.isTarget ? "Target" : "Source");
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+  } catch (const UnsettledWorker&) {
+    throw;
+#endif
+  } catch (const std::exception& e) {
+    if (layout_ != Layout::Follow) throw;
+    throw diagnostic(e.what());
+  }
+  if (!op->haveHash()) throw diagnostic("host acquisition: generated op has no meaningful hash; frame not accepted");
 
   AcquiredFrame out;
   FrameMeta& m = out.meta;
@@ -434,11 +523,16 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   m.format[1] = 0;
   m.format[2] = fmt.width();
   m.format[3] = fmt.height();
-  m.par = exactPositiveRational(fmt.pixel_aspect(), "pixel aspect");
-  if (ctx.translate_x() != 0.0f || ctx.translate_y() != 0.0f)
-    throw HostAcquireError("host acquisition: proxy translation is not representable in the canonical proxy scale");
-  m.proxy[0] = exactPositiveRational(static_cast<double>(ctx.scale_x()), "proxy scale x");
-  m.proxy[1] = exactPositiveRational(static_cast<double>(ctx.scale_y()), "proxy scale y");
+  try {
+    m.par = exactPositiveRational(fmt.pixel_aspect(), "pixel aspect");
+    if (ctx.translate_x() != 0.0f || ctx.translate_y() != 0.0f)
+      throw HostAcquireError("host acquisition: proxy translation is not representable in the canonical proxy scale");
+    m.proxy[0] = exactPositiveRational(static_cast<double>(ctx.scale_x()), "proxy scale x");
+    m.proxy[1] = exactPositiveRational(static_cast<double>(ctx.scale_y()), "proxy scale y");
+  } catch (const HostAcquireError& e) {
+    if (layout_ != Layout::Follow) throw;
+    throw diagnostic(e.what());
+  }
   m.view = OutputContext::viewname(ctx.view());
 
   const Iop::Info& info = iop->info();
@@ -449,7 +543,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
 
   const ChannelSet present = iop->channels();
   if (!(present & Chan_Red) || !(present & Chan_Green) || !(present & Chan_Blue))
-    throw HostAcquireError("host acquisition: the returned image lacks R, G or B");
+    throw diagnostic("host acquisition: the returned image lacks R, G or B");
   const bool hasAlpha = (present & Chan_Alpha);
   m.channels = hasAlpha ? "RGBA" : "RGB";
   ChannelSet want(Mask_RGB);
@@ -458,26 +552,50 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   try {
     validateMeta(m);
   } catch (const std::exception& e) {
-    throw HostAcquireError(std::string("host acquisition: invalid frame context: ") + e.what());
+    throw diagnostic(std::string("host acquisition: invalid frame context: ") + e.what());
   }
 
   // Check dimensions before allocating the scanline. The canonical digest
   // also covers bbox, channels, placement, view, pixel aspect and timing.
-  if (expected && (iop->first_frame() != req.timing.rangeFirst || iop->last_frame() != req.timing.rangeLast ||
-                   m.format[2] != expected->format[2] || m.format[3] != expected->format[3] ||
-                   m.proxy[0].num != 1 || m.proxy[0].den != 1 || m.proxy[1].num != 1 || m.proxy[1].den != 1))
-    throw HostAcquireError("Input range, format or proxy changed during analysis.");
+  if (expected) {
+    if (iop->first_frame() != req.timing.rangeFirst || iop->last_frame() != req.timing.rangeLast) {
+      if (layout_ == Layout::Follow)
+        throw diagnostic("Observed extent differs from captured selected bounds " + std::to_string(req.timing.rangeFirst) +
+                         ".." + std::to_string(req.timing.rangeLast) + ".");
+      throw diagnostic("Input range, format or proxy changed during analysis.");
+    }
+    if (m.format[2] != expected->format[2] || m.format[3] != expected->format[3] ||
+        m.proxy[0].num != 1 || m.proxy[0].den != 1 || m.proxy[1].num != 1 || m.proxy[1].den != 1) {
+      if (layout_ == Layout::Follow) {
+        const auto dimensions = [](const FrameMeta& meta) {
+          return std::to_string(meta.format[2]) + " x " + std::to_string(meta.format[3]);
+        };
+        throw diagnostic("Input format or proxy no longer matches the capture (observed format " + dimensions(m) +
+                         ", captured " + dimensions(*expected) + "; observed proxy " + std::to_string(m.proxy[0].num) +
+                         "/" + std::to_string(m.proxy[0].den) + " x " + std::to_string(m.proxy[1].num) + "/" +
+                         std::to_string(m.proxy[1].den) + ", required full scale).");
+      }
+      throw diagnostic("Input range, format or proxy changed during analysis.");
+    }
+  }
   if (layout_ == Layout::RepairSource) {
     if (!req.admit || fmt.x() || fmt.y() || ctx.scale_x() != 1 || ctx.scale_y() != 1 ||
         iop->first_frame() != m.rangeFirst || iop->last_frame() != m.rangeLast ||
         req.frame < m.rangeFirst || req.frame > m.rangeLast)
-      throw HostAcquireError("Frame Repair requires a fixed Source range and full scale with zero format origin.");
+      throw diagnostic("Frame Repair requires a fixed Source range and full scale with zero format origin.");
     req.admit(m);
   }
   out.local.haveHash = true;
   out.local.hash = op->hash().value();
   out.local.opInput = req.opInput;
   out.local.frame = req.frame;
+  if (layout_ == Layout::Follow && expected && representative) {
+    // The publication verifier uses this value only for the refusal message.
+    // The exact-context gate above already established an integral host frame.
+    constexpr double limit = 0x1p63;
+    if (ctx.frame() >= -limit && ctx.frame() < limit)
+      out.local.frame = static_cast<std::int64_t>(ctx.frame());
+  }
   out.local.view = req.view;
   out.local.viewName = m.view;
 
@@ -491,15 +609,15 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   const std::string backendAtStart = id.backendName();
   std::vector<float>* fb = req.q.q8 ? req.q.frameBuffer : nullptr;
   if (req.q.q8) {
-    if (!fb) throw HostAcquireError("host acquisition: analysis capture needs a frame buffer");
+    if (!fb) throw diagnostic("host acquisition: analysis capture needs a frame buffer");
     if (w > std::numeric_limits<int>::max() / 4 || h > std::numeric_limits<int>::max() / 4)
-      throw HostAcquireError("host acquisition: frame extent exceeds the analysis conversion range");
+      throw diagnostic("host acquisition: frame extent exceeds the analysis conversion range");
     const std::uint64_t floats = checkedMul(checkedMul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h)), 4);
     try {
-      if (floats > fb->capacity()) throw HostAcquireError("Frame exceeds the reserved analysis dimensions.");
+      if (floats > fb->capacity()) throw diagnostic("Frame exceeds the reserved analysis dimensions.");
       fb->resize(static_cast<std::size_t>(floats));  // admission: checked product, clean failure on allocation
     } catch (const std::bad_alloc&) {
-      throw HostAcquireError("host acquisition: not enough memory for one native frame (" + std::to_string(checkedMul(floats, 4)) + " bytes)");
+      throw diagnostic("host acquisition: not enough memory for one native frame (" + std::to_string(checkedMul(floats, 4)) + " bytes)");
     }
   }
   std::vector<std::uint8_t> scratch(fb ? 0 : static_cast<std::size_t>(checkedMul(static_cast<std::uint64_t>(w), kBytesPerNativePixel)));
@@ -557,7 +675,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
     bool nonFinite = false;
     buildAnalysisQ8(fb->data(), 4, static_cast<int>(w), static_cast<int>(h), true, req.q.color, req.q.q8, nonFinite);
     if (tm) tm->qBuild += secondsBetween(tq0, Clock::now());
-    if (nonFinite) throw HostAcquireError("host acquisition: non-finite RGB in frame " + std::to_string(req.frame) + "; analysis refused");
+    if (nonFinite) throw diagnostic("host acquisition: non-finite RGB in frame " + std::to_string(req.frame) + "; analysis refused");
   }
   const Clock::time_point tf0 = Clock::now();
   out.digest = id.finish();

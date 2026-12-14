@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <sstream>
 #include <thread>
 
@@ -32,11 +33,31 @@ int endpoint(Op &op, const char *name) {
           "Follow requires integral movie bounds.");
   return static_cast<int>(value);
 }
+const char *roleName(int role) { return role ? "Source" : "Target"; }
+
+std::string rangeText(std::int64_t first, std::int64_t last) {
+  return std::to_string(first) + ".." + std::to_string(last);
+}
+
+std::string returnedContext(const Op &op) {
+  const auto &ctx = op.outputContext();
+  std::ostringstream message;
+  message << "returned frame " << std::setprecision(17) << ctx.frame() << " view " << ctx.view();
+  return message.str();
+}
+
 void fullScale(Iop &op, std::int64_t frame, int view) {
   const auto &ctx = op.outputContext();
-  require(ctx.frame() == frame && ctx.view() == view && ctx.scale_x() == 1 && ctx.scale_y() == 1 &&
-              !ctx.translate_x() && !ctx.translate_y() && !op.inErrorState() && !op.hasError() && !op.aborted(),
-          "Follow needs the exact input frame and view at full resolution.");
+  if (ctx.frame() != frame || ctx.view() != view || ctx.scale_x() != 1 || ctx.scale_y() != 1 ||
+      ctx.translate_x() || ctx.translate_y()) {
+    std::ostringstream message;
+    message << "Follow needs the exact input frame and view at full resolution (requested frame " << frame << " view "
+            << view << ", " << returnedContext(op) << ", scale " << ctx.scale_x() << " x " << ctx.scale_y()
+            << ", translation " << ctx.translate_x() << ", " << ctx.translate_y() << ").";
+    throw HostAcquireError(message.str());
+  }
+  if (op.inErrorState() || op.hasError() || op.aborted())
+    throw HostAcquireError("Follow input has an upstream error or abort state (" + returnedContext(op) + ").");
 }
 } // namespace
 
@@ -132,19 +153,33 @@ void verifyFollowMovies(const RenderJob &job) {
   const auto &v = *job.view;
   for (int role = 0; role < 2; ++role) {
     auto *image = role ? job.donor[0] : job.target;
-    require(image, "Follow movie disconnected.");
+    const auto requestedFrame = [&] { return role ? job.recipe->donorFrame[0] : job.outFrame; };
+    const auto requested = [&](std::int64_t frame) {
+      return std::string("Follow playback ") + roleName(role) + (role ? " donor" : "") + ", requested frame " +
+             std::to_string(frame) + " view " + std::to_string(job.outView);
+    };
+    if (!image)
+      throw HostAcquireError(requested(requestedFrame()) + ": no image Op was available for the movie check.");
     image->validate(true);
-    const auto frame = role ? job.recipe->donorFrame[0] : job.outFrame;
-    fullScale(*image, frame, job.outView);
-    require(image->first_frame() == (role ? v.sourceFirst : v.targetFirst) &&
-                image->last_frame() == (role ? v.sourceLast : v.targetLast),
-            "Follow movie range changed. Run Analyze again.");
-    const auto live = movieAt(*image, role, frame, job.outView, nullptr);
-    const auto &saved = v.movies[role];
-    require(live.bytes == saved.bytes && live.modified == saved.modified &&
-                live.rate.num == saved.rate.num && live.rate.den == saved.rate.den &&
-                perf::sha256Hex(live.file.data(), live.file.size()) == saved.pathHash,
-            "Follow movie identity or media rate changed. Run Analyze again.");
+    const auto frame = requestedFrame();
+    try {
+      fullScale(*image, frame, job.outView);
+      const auto first = role ? v.sourceFirst : v.targetFirst;
+      const auto last = role ? v.sourceLast : v.targetLast;
+      if (image->first_frame() != first || image->last_frame() != last)
+        throw HostAcquireError("Observed extent " + rangeText(image->first_frame(), image->last_frame()) +
+                               " differs from saved selected bounds " + rangeText(first, last) + ". Run Analyze again.");
+      const auto live = movieAt(*image, role, frame, job.outView, nullptr);
+      const auto &saved = v.movies[role];
+      require(live.bytes == saved.bytes && live.modified == saved.modified,
+              "Movie file identity changed (size or modification time). Run Analyze again.");
+      require(live.rate.num == saved.rate.num && live.rate.den == saved.rate.den,
+              "Movie media rate changed. Run Analyze again.");
+      require(perf::sha256Hex(live.file.data(), live.file.size()) == saved.pathHash,
+              "Movie file identity changed (path). Run Analyze again.");
+    } catch (const std::exception& e) {
+      throw HostAcquireError(requested(frame) + ", " + returnedContext(*image) + ": " + e.what());
+    }
   }
 }
 
@@ -157,12 +192,18 @@ void FollowCapture::inspect(HostFrameAcquirer &acq) {
     fullScale(image, frame, view);
     const auto &fmt = image.format();
     const auto par = hostFpsRational(fmt.pixel_aspect());
-    require(image.first_frame() == clip.display.first && image.last_frame() == clip.display.last &&
-                frame >= clip.display.first && frame <= clip.display.last && !fmt.x() && !fmt.y() &&
-                fmt.width() == g.width && fmt.height() == g.height && par.num == g.par.num && par.den == g.par.den &&
+    if (image.first_frame() != clip.display.first || image.last_frame() != clip.display.last)
+      throw HostAcquireError("Evaluated input extent differs from selected Read bounds " +
+                             rangeText(clip.display.first, clip.display.last) + ".");
+    if (frame < clip.display.first || frame > clip.display.last)
+      throw HostAcquireError("Requested frame is outside selected Read bounds " +
+                             rangeText(clip.display.first, clip.display.last) + ".");
+    require(!fmt.x() && !fmt.y() && fmt.width() == g.width && fmt.height() == g.height &&
+                par.num == g.par.num && par.den == g.par.den &&
                 image.x() >= 0 && image.y() >= 0 && image.r() <= g.width && image.t() <= g.height &&
-                image.r() > image.x() && image.t() > image.y() && image.haveHash(),
-            "Follow input geometry, range or graph identity changed.");
+                image.r() > image.x() && image.t() > image.y(),
+            "Follow input geometry changed (format, pixel aspect or image bounds).");
+    require(image.haveHash(), "Follow input graph identity is unavailable.");
     require(reformat(&image) == clip.reformatted, "Follow input topology changed.");
     const auto live = movieAt(image, role, frame, view, &clip);
     const auto &filename = live.file;
