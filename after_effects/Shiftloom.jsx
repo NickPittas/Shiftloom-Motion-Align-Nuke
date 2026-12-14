@@ -47,17 +47,27 @@
         if(align){
             whole=g.add("checkbox",undefined,"Whole frames");follow=g.add("checkbox",undefined,"Follow performance");
             g=line(parent);g.add("statictext",undefined,"Follow priority");priority=g.add("dropdownlist",undefined,["Face","Lips"]);priority.selection=0;
+            var priorityRow=g;
             g=line(parent);hold=g.add("checkbox",undefined,"Hold after");at=field(g,"Target frame");
         }
+        function visibility(){
+            if(!align)return;
+            priorityRow.enabled=follow.value;
+            hold.enabled=follow.value;
+            at.enabled=follow.value&&hold.value;
+            engine.enabled=!whole.value;
+        }
+        if(align){follow.onClick=hold.onClick=whole.onClick=visibility;visibility();}
         function sync(f){
             engine.selection=f(align?9:1).value-1;cuts.value=!!f(align?5:7).value;
             if(align){whole.value=!!f(6).value;follow.value=!!f(7).value;priority.selection=f(8).value-1;hold.value=!!f(34).value;at.text=String(f(35).value);}
+            visibility();
             status.text="Loaded "+f.name;
         }
         btn(parent,"Apply settings",function(l){
-            var n=align?num(at):0,f=effect(l,name,true);
+            var n=align&&follow.value&&hold.value?num(at):0,f=effect(l,name,true);
             f(align?9:1).setValue(engine.selection.index+1);f(align?5:7).setValue(cuts.value?1:0);
-            if(align){f(6).setValue(whole.value?1:0);f(7).setValue(follow.value?1:0);f(8).setValue(priority.selection.index+1);f(34).setValue(hold.value?1:0);if(hold.value)f(35).setValue(n);}
+            if(align){f(6).setValue(whole.value?1:0);f(7).setValue(follow.value?1:0);if(follow.value){f(8).setValue(priority.selection.index+1);f(34).setValue(hold.value?1:0);if(hold.value)f(35).setValue(n);}}
             sync(f);show(f);
         });
     }

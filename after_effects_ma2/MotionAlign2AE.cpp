@@ -572,30 +572,20 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   return PF_Err_NONE;
 }
 
-// The Follow Performance rows are hidden with AEGP_SetDynamicStreamFlag(HIDDEN). Only the non-undoable form accepts HIDDEN.
-// Values are retained: hiding never changes a stream value. SDK 27: AEGP_SetDynamicStreamFlag is a member of the separate
-// AEGP_DynamicStreamSuite4 (kAEGPDynamicStreamSuite / kAEGPDynamicStreamSuiteVersion4), not of AEGP_StreamSuite7.
+// Keep scriptable controls writable when Follow changes in a single panel action.
+// AE refuses writes to hidden streams until the next Effect Controls redraw.
 void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
   SuiteRef<AEGP_StreamSuite7> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
   SuiteRef<AEGP_DynamicStreamSuite4> dyn(basic, kAEGPDynamicStreamSuite, kAEGPDynamicStreamSuiteVersion4);
   if (!stream || !dyn) return;
-  AEGP_StreamRefH followStream = nullptr;
-  if (stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, ma2::kParamFollow, &followStream) != A_Err_NONE || !followStream) return;
-  AEGP_StreamValue2 value;
-  std::memset(&value, 0, sizeof value);
-  A_Time t = {0, 1};
-  const bool got = stream->AEGP_GetNewStreamValue(g_pluginId, followStream, AEGP_LTimeMode_LayerTime, &t, FALSE, &value) == A_Err_NONE;
-  const bool follow = got && value.val.one_d != 0.0;
-  if (got) stream->AEGP_DisposeStreamValue(&value);
-  stream->AEGP_DisposeStream(followStream);
-
   // Clear stale hidden flags saved by the earlier Follow-only controls.
   for (int index = ma2::kParamPriority; index <= ma2::kParamHoldFrame; ++index) {
-    const bool followOnly = index == ma2::kParamPriority || index == ma2::kParamHoldEnable || index == ma2::kParamHoldFrame;
     AEGP_StreamRefH st = nullptr;
     if (stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, index, &st) != A_Err_NONE || !st) continue;
-    const A_Err setErr = dyn->AEGP_SetDynamicStreamFlag(st, AEGP_DynStreamFlag_HIDDEN, FALSE,
-        followOnly && !follow ? TRUE : FALSE);
+    AEGP_DynStreamFlags flags{};
+    A_Err setErr = dyn->AEGP_GetDynamicStreamFlags(st,&flags);
+    if (!setErr && (flags & AEGP_DynStreamFlag_HIDDEN))
+      setErr = dyn->AEGP_SetDynamicStreamFlag(st, AEGP_DynStreamFlag_HIDDEN, FALSE, FALSE);
     stream->AEGP_DisposeStream(st);
     if (setErr != A_Err_NONE) break;  // best effort: visibility is re-applied on every DRAW; stop at the first failure
   }

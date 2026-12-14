@@ -1,9 +1,10 @@
 # Plug-in issues
 
-- [x] Dathomir Nuke 17.1 RIFE Retimer. Standalone half speed and Source 25.5 rendered. Motion Align exported 100 keys including manual 30 to 1 and fractional 50 to 44.66666667. Frame Repair exported donors 49 and 51 at frame 50. Saved script renders compared in build/storage-live/rt-measure.txt. New inference is not bit-identical.
+- [x] Dathomir Nuke 17.1 RIFE Retimer. Standalone half speed and Source 25.5 rendered. Motion Align exported 100 keys including manual 30 to 1 and fractional 50 to 44.66666667. Frame Repair exported donors 49 and 51 at frame 50. Saved script renders compared in build/storage-live/rt-measure.txt. Standalone Read → RIFE → Write rendered all 100 frames in 92 seconds. Compared against shot 46 in build/storage-live/rt23exr/comparison.txt. All 60 direct frames matched exactly. The 40 regenerated frames had mean absolute RGB error 1.55e-7, maximum 0.001685.
 - [ ] Kamino AE 2026 RIFE Retimer and Motion Align and Frame Repair exports. Built and installed all three effects and the Shiftloom ScriptUI panel. Native verification pending.
 - [ ] Retime performance. Each new fractional render currently opens a worker. Dathomir shot 46 takes about 2.4 seconds per fractional frame.
 - [x] Dathomir normal Nuke profile installed. RIFE CUDA Analyze and Generate passed on shot 46.
+- [ ] AE Follow panel hidden-property error. Rebuilt with scriptable controls kept visible and conditional panel enablement. Verify in AE.
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
 - [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
 - [ ] Host-controlled framing remains open for AE Motion Align. Preserve existing matches.
