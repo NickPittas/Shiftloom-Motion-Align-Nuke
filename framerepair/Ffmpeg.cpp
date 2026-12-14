@@ -72,6 +72,18 @@ Image yuv444ToRgb(const std::vector<std::uint8_t>& data, std::uint32_t w, std::u
   return img;
 }
 
+// Every exit reaps the owned child, then settles its pipe threads.
+struct Settle {
+  ChildProcess& child;
+  std::thread &writer, &reader, &drain;
+  bool exited = false;
+  ~Settle() {
+    if (!exited) child.killAndWait();
+    for (std::thread* t : {&writer, &reader, &drain})
+      if (t->joinable()) t->join();
+  }
+};
+
 // One ffmpeg run: writes `input`, keeps output frames 1..q-1 of `frameBytes`.
 std::vector<std::vector<std::uint8_t>> interpolate(const std::vector<std::uint8_t>& input, std::uint32_t w,
                                                    std::uint32_t h, std::size_t q, std::size_t frameBytes,
@@ -90,17 +102,7 @@ std::vector<std::vector<std::uint8_t>> interpolate(const std::vector<std::uint8_
   std::vector<std::vector<std::uint8_t>> kept;
   std::string readError, tail;
   std::thread writer, reader, drain;
-  // Every exit reaps the owned child, then settles its pipe threads.
-  struct Settle {
-    ChildProcess& child;
-    std::thread &writer, &reader, &drain;
-    bool exited = false;
-    ~Settle() {
-      if (!exited) child.killAndWait();
-      for (std::thread* t : {&writer, &reader, &drain})
-        if (t->joinable()) t->join();
-    }
-  } settle{*child, writer, reader, drain};
+  Settle settle{*child, writer, reader, drain};
 
   writer = std::thread([&] {
     child->writeAll(input.data(), input.size());  // a broken pipe is left to the exit status
@@ -180,24 +182,51 @@ std::vector<std::vector<std::uint8_t>> interpolate(const std::vector<std::uint8_
 
 }  // namespace
 
-void ready() {
+void ready(const CancelFn& cancel) {
   static std::atomic<bool> confirmed{false};
+  if (cancel()) throw cancelledError();
   if (confirmed.load(std::memory_order_acquire)) return;
-  std::unique_ptr<ChildProcess> child = start({"ffmpeg", "-hide_banner", "-filters"}, false);
-  std::string listing, errors;
-  std::thread drain([&] {
+  // Allocate on the owner thread. Keep draining on overflow so the child
+  // cannot block on stdout while the host is waiting for its exit.
+  std::string listing(1024 * 1024, '\0');
+  std::size_t used = 0;
+  bool invalid = false;
+  auto child = start({"ffmpeg", "-hide_banner", "-filters"}, false);
+  std::thread writer, reader, drain;
+  Settle settle{*child, writer, reader, drain};
+  drain = std::thread([&] {
     char buffer[4096];
-    while (child->readStderr(buffer, sizeof buffer) > 0) {
+    while (child->readStderr(buffer, sizeof buffer) > 0) {}
+  });
+  reader = std::thread([&] {
+    char buffer[4096];
+    for (;;) {
+      const long got = child->readStdout(buffer, sizeof buffer);
+      if (got < 0) invalid = true;
+      if (got <= 0) return;
+      const auto count = static_cast<std::size_t>(got);
+      if (count > listing.size() - used) {
+        invalid = true;
+        continue;
+      }
+      std::copy_n(buffer, count, listing.data() + used);
+      used += count;
     }
   });
-  char buffer[4096];
-  for (;;) {
-    const long got = child->readStdout(buffer, sizeof buffer);
-    if (got <= 0) break;
-    listing.append(buffer, static_cast<std::size_t>(got));
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  ExitStatus status;
+  while (!child->tryWait(status)) {
+    if (cancel()) throw cancelledError();
+    if (std::chrono::steady_clock::now() >= deadline)
+      throw engine("FFmpeg did not list its filters within ten seconds");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
   }
-  const ExitStatus status = child->wait();
+  settle.exited = true;
+  reader.join();
   drain.join();
+  if (cancel()) throw cancelledError();
+  if (invalid) throw engine("FFmpeg returned an unreadable or oversized filter list");
+  listing.resize(used);
   if (!status.success) throw engine("FFmpeg could not list its filters; repair duplicates is unavailable");
   if (listing.find("minterpolate") == std::string::npos)
     throw engine("this FFmpeg build has no minterpolate filter; repair duplicates is unavailable");
@@ -223,7 +252,7 @@ std::vector<Image> interpolateAnchors(const Image& a, const Image& b, std::size_
   if (a.empty() || b.empty()) throw engine("an anchor picture is empty");
   if (a.width != b.width || a.height != b.height) throw engine("the anchors differ in geometry");
   const std::size_t returned = checkedInterpolationSize(a.width, a.height, span);
-  ready();
+  ready(cancel);
   if (cancel()) throw cancelledError();
   std::vector<std::uint8_t> input = rgbToYuv444(a);
   if (cancel()) throw cancelledError();

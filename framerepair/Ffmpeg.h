@@ -11,7 +11,7 @@
 namespace shiftloom::fr::ffmpeg {
 
 // FFmpeg on PATH with the minterpolate filter; success is cached.
-void ready();
+void ready(const CancelFn& cancel);
 
 // span - 1, or the named size refusal.
 std::size_t checkedInterpolationSize(std::uint32_t width, std::uint32_t height, std::size_t span);

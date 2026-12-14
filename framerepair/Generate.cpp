@@ -181,7 +181,7 @@ Summary run(Source& source, const Requests& requests, const GenerateOptions& opt
   std::unique_ptr<RifeSession> session;
   const CancelFn cancel = [&job] { return job.cancelled(); };
   if (options.engine == Engine::Ffmpeg)
-    ffmpeg::ready();
+    ffmpeg::ready(cancel);
   else
     session = RifeSession::open(options.rife, options.engine == Engine::RifeCpu ? Backend::Cpu : Backend::Cuda, cancel);
 

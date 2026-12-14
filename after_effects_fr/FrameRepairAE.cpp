@@ -45,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -1035,8 +1036,15 @@ class ProgressJob final : public fr::Job {
   ProgressJob(const ProgressJob&) = delete;
   ProgressJob& operator=(const ProgressJob&) = delete;
 
-  bool cancelled() override { return cancelled_.load(); }
-  // The flag the render poll reads. Set only from progress(), which runs on the UI thread.
+  bool cancelled() override {
+    if (cancelled_.load() || std::this_thread::get_id() != uiThread_) return cancelled_.load();
+    // Model load and interpolation waits have no per-frame progress calls.
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextPoll_) return false;
+    nextPoll_ = now + std::chrono::milliseconds(50);
+    return pollCancel();
+  }
+  // The render poll only reads this flag. Only the UI thread updates it.
   const std::atomic<bool>& cancelFlag() const { return cancelled_; }
   void progress(const char* stage, std::size_t done, std::size_t total) override {
     // T20 finding 4: cancel and other progress errors are handled distinctly. This runs on the UI thread only.
@@ -1079,7 +1087,7 @@ class ProgressJob final : public fr::Job {
       return true;
     }
     if (e != PF_Err_NONE)
-      refuse("the Frame Repair progress dialog reported an error during the result publication checks (host error " +
+      refuse("the Frame Repair progress dialog reported an error while checking for cancellation (host error " +
              std::to_string(static_cast<int>(e)) + "); the operation stops.");
     return cancelled_.load();
   }
@@ -1092,7 +1100,8 @@ class ProgressJob final : public fr::Job {
   bool generating_ = false;
   std::size_t verified_ = 0;
   A_long lastDone_ = 0;
-  A_long lastTotal_ = 0;  // latest progress fraction, kept for pollCancel
+  A_long lastTotal_ = 10000;  // valid even before the first progress tick
+  std::chrono::steady_clock::time_point nextPoll_{};
 };
 
 // ======================================================================================================================
