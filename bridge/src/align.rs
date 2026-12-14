@@ -509,11 +509,52 @@ pub unsafe extern "C" fn sl_follow_solve_v1(p: *const Job, h: Ptr, e: *mut u8, l
         };
         let poll = j.poll.unwrap();
         let cancelled = || poll(j.ctx, -1.) != 0;
-        let decisions = solve(&mut inputs, &options, &cancelled, &|v| {
+        let mut decisions = solve(&mut inputs, &options, &cancelled, &|v| {
             poll(j.ctx, v);
         })
         .map_err(|e| classify(category, e))?;
         check(decisions.len() == n)?;
+        // A gap in the performance track can leave a fill phase
+        // on or beside a lost face. Keep the solver's eligible whole donor for
+        // that unresolved row. Never send an unassociated pair to CUDA.
+        if options.sampling == Sampling::RifeCuda {
+            let associated = |sample: &Sample| {
+                sample.eligible
+                    && sample.flags
+                        & (features::FLAG_AMBIGUOUS
+                            | features::FLAG_UNASSOCIATED
+                            | features::FLAG_DISCONTINUITY)
+                        == 0
+            };
+            for d in &mut decisions {
+                if cancelled() {
+                    return Err(classify(category, shiftloom_engines::align::AlignError::Cancelled));
+                }
+                if d.status != Status::Unresolved || d.anchor {
+                    continue;
+                }
+                let span = &inputs.shots[d.shot].source;
+                let native = &inputs.coverage.native[span.clone()];
+                let Ok(offset) = native.binary_search(&(d.phase.floor() as i64)) else {
+                    continue;
+                };
+                let lo = span.start + offset;
+                let hi = if d.phase.fract() == 0.0 { lo } else { lo + 1 };
+                if hi >= span.end || (hi != lo
+                    && (native[offset].checked_add(1) != Some(native[offset + 1])
+                        || inputs.source_veto[hi]))
+                {
+                    continue;
+                }
+                if associated(&inputs.source_samples[d.donor])
+                    && (!associated(&inputs.source_samples[lo])
+                        || !associated(&inputs.source_samples[hi]))
+                {
+                    d.phase = d.native as f64;
+                    d.clamped = true;
+                }
+            }
+        }
         let samples = if j.sampling == 0 {
             None
         } else {

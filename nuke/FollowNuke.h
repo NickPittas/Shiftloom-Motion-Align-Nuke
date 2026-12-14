@@ -16,11 +16,15 @@ struct Clip {
   std::int64_t modified = 0;
 };
 Clip snapshotClip(DD::Image::Op &owner, int input);
+struct SampleFiles : perf::SlotStore {
+  virtual void publish() = 0;
+};
 struct FollowCapture {
   Clip clips[2];
   HostFrameAcquirer::Probe geometry[2];
   std::uint64_t pixels = 0, rows = 0;
-  std::string record, scratch;
+  std::string record, scratch, results;
+  std::unique_ptr<SampleFiles> samples;
   void inspect(HostFrameAcquirer &acq);
   std::uint64_t budget() const;
 };

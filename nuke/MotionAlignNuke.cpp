@@ -70,6 +70,8 @@
 #include <limits>
 
 #include "nuke/MotionAlignNuke.h"
+#include <filesystem>
+#include <fstream>
 #include "engine/NativeInput.h"
 
 namespace shiftloom::ma::nuke {
@@ -1244,8 +1246,13 @@ std::string describeRecord(const RecordState& st) {
                     " single warp, " + std::to_string(blend) + " blend";
     if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
     if (!v.followRecord.empty()) {
-      t = "Follow Performance: " + t + "; unresolved " + std::to_string(v.unresolved) +
-          "; held " + std::to_string(v.heldCount);
+      if (v.rifeCuda) {
+        t = std::string(v.performance ? "Follow" : "Fast") + " RIFE CUDA: " + std::to_string(blend) +
+            " interpolated, " + std::to_string(direct) + " direct, " + std::to_string(rc.size()) + " Target / " +
+            std::to_string(v.sourceHash.size()) + " Source frames";
+        if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
+      } else t = "Follow Performance: " + t;
+      if (v.performance) t += "; unresolved " + std::to_string(v.unresolved) + "; held " + std::to_string(v.heldCount);
       all += t;
       continue;
     }
@@ -1524,6 +1531,31 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const 
   for (unsigned k = 0; k < e.nd; ++k) {
     readInputFrame(*job.donor[k], "Source donor", e.donor[k].meta, alpha[k], e.donor[k].rgba, cancelled);
     if (mismatch & (2u << k)) verifyFlaggedPixels(job, false, job.donor[k], e.donor[k].meta, rc.donorFrame[k], e.donor[k].rgba, cancelled);
+  }
+  if (job.view->rifeCuda && e.nd == 2) {
+    // All live donor checks have completed. Reuse the first buffer for
+    // the immutable, top-down RGBA sample, flipping it into Nuke row order.
+    const auto &sample = job.view->samples.at(rc.targetFrame);
+    const auto path = std::filesystem::u8path(sample.path);
+    auto &pixels = e.donor[0].rgba;
+    const auto stride = static_cast<std::size_t>(e.donor[0].meta.format[2]) * 4;
+    const auto height = static_cast<std::size_t>(e.donor[0].meta.format[3]);
+    if (pixels.size() != stride * height || !std::filesystem::is_regular_file(path) ||
+        std::filesystem::file_size(path) != pixels.size() * sizeof(float))
+      throw HostAcquireError("Missing or incomplete RIFE sample. Run Analyze again.");
+    std::ifstream file(path, std::ios::binary);
+    Sha256 sha;
+    for (auto y = height; y > 0; --y) {
+      if (cancelled && cancelled()) throw Cancelled{};
+      auto *row = pixels.data() + (y - 1) * stride;
+      if (!file.read(reinterpret_cast<char*>(row), stride * sizeof(float)))
+        throw HostAcquireError("Cannot read RIFE sample. Run Analyze again.");
+      sha.update(row, stride * sizeof(float));
+    }
+    if (toHex(sha.finish()) != sample.digest)
+      throw HostAcquireError("RIFE sample checksum failed. Run Analyze again.");
+    e.kind = OptionKind::Direct;
+    e.nd = 1;
   }
   if (e.kind == OptionKind::Direct) {
     if (mismatch & 1u) {

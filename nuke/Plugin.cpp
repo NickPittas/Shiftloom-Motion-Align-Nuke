@@ -346,7 +346,11 @@ public:
                      "if target is not None and node.input(1) is not None:\n"
                      "    start = target.firstFrame()\n"
 #ifdef SHIFTLOOM_NUKE_FOLLOW
+#ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
+                     "    if node['follow_performance'].value() or (node['rife_cuda'].value() and not node['whole_frames'].value()):\n"
+#else
                      "    if node['follow_performance'].value():\n"
+#endif
                      "        read = target.input(0) if target.Class() == 'Reformat' else target\n"
                      "        if read is not None and read.Class() == 'Read':\n"
                      "            start = int(read['first'].value())\n"
@@ -362,11 +366,16 @@ public:
     Tooltip(f, "Off (default): each of Target and Source is analysed as one single shot. On: shot cuts are detected automatically in both. Used by the next Analyze; an existing result is not changed.");
     Bool_knob(f, &_wholeFrames, "whole_frames", "Keep whole Source frames");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Off (default): uncertain frames may be repaired with a warp or blend of Source frames. On: every Target frame is one unaltered whole Source frame (no warp, no blend); uncertain frames are still listed in Status. Used by the next Analyze; an existing result is not changed.");
+    Tooltip(f, "Overrides interpolation when enabled: every Target frame is one unaltered whole Source frame (no warp, no blend); uncertain frames are still listed in Status. Used by the next Analyze; an existing result is not changed.");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
+#ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
+    Bool_knob(f, &_rife, "rife_cuda", "RIFE CUDA");
+    SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    Tooltip(f, "Generate fractional Source frames on the GPU during Analyze. Use movie Reads. Keep whole Source frames disables interpolation.");
+#endif
     Bool_knob(f, &_follow, "follow_performance", "Follow Performance");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Enable Keep whole Source frames and Analyze to match facial performance. Use movie Reads, optionally through one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
+    Tooltip(f, "Use RIFE CUDA or Keep whole Source frames to match facial performance. Use a direct Source movie Read for RIFE CUDA. Target can use one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
     static const char* const priorities[] = {"Face", "Lips", nullptr};
     Enumeration_knob(f, &_priority, priorities, "priority", "Priority");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
@@ -460,20 +469,27 @@ public:
         _runWholeFrames = live<bool>("whole_frames");
         _runPairs = live<std::string>("pairs");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-        _runFollow = live<bool>("follow_performance");
-        if (_runFollow) {
-          if (!_runWholeFrames) throw mn::HostAcquireError("Enable Keep whole Source frames to use Follow Performance.");
+        const bool follow = live<bool>("follow_performance");
+        bool cuda = false;
+#ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
+        cuda = !_runWholeFrames && live<bool>("rife_cuda");
+#endif
+        _movieCapture = follow || cuda;
+        if (_movieCapture) {
+          if (!_runWholeFrames && !cuda) throw mn::HostAcquireError("Choose RIFE CUDA or Keep whole Source frames for Follow.");
           _clip = {};
-          _clip.scratch = mn::storageFolder(owner(), false);
+          if (follow) _clip.scratch = mn::storageFolder(owner(), false);
+          if (cuda) _clip.results = mn::storageFolder(owner(), true);
           for (int i=0;i<2;++i) _clip.clips[i]=mn::snapshotClip(owner(),i);
           _settings = {};
-          _settings.followPerformance = true;
+          _settings.followPerformance = follow;
+          if (cuda) _settings.performance.sampling = ma::perf::Sampling::RifeCuda;
           _settings.wholeFrames = true;
           _settings.detectCuts = _runDetectCuts;
           int priority = live<int>("priority");
           if (priority<0 || priority>1) throw mn::HostAcquireError("Choose Face or Lips.");
           _settings.performance.priority = static_cast<ma::perf::Priority>(priority);
-          if (live<bool>("hold_enabled")) _settings.performance.holdAfter=live<int>("hold_frame");
+          if (follow && live<bool>("hold_enabled")) _settings.performance.holdAfter=live<int>("hold_frame");
         }
 #endif
       } catch (const std::exception& e) { _startError = e.what(); }
@@ -504,10 +520,10 @@ public:
           if (!DD::Image::root_real_fps) throw mn::HostAcquireError("Script frame rate unavailable.");
           const auto current = analysisRevision();
           if (current.topology != _revision.topology)
-            throw mn::HostAcquireError(_runFollow ? "Follow publication: input topology changed." : "Input connections changed. Analyse again.");
+            throw mn::HostAcquireError(_movieCapture ? "Follow publication: input topology changed." : "Input connections changed. Analyse again.");
           for (int n = 0; n < 3; ++n)
             if (current.inputs[n] != _revision.inputs[n])
-              throw mn::HostAcquireError(_runFollow
+              throw mn::HostAcquireError(_movieCapture
                   ? std::string("Follow publication: ") + input_label(n, nullptr) + " input graph revision changed."
                   : std::string(input_label(n, nullptr)) + " input changed. Analyse again.");
           if (current.settings != _revision.settings || live<std::string>("pairs") != _runPairs ||
@@ -516,7 +532,7 @@ public:
           const auto fps = mn::hostFpsRational(static_cast<double>(DD::Image::root_real_fps()));
           if (fps.num != _fps.num || fps.den != _fps.den) throw mn::HostAcquireError("Frame rate changed. Analyse again.");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-          if (_runFollow) for (int i=0;i<2;++i) {
+          if (_movieCapture) for (int i=0;i<2;++i) {
             const std::string phase = std::string("Follow publication ") + (i == 0 ? "Target" : "Source") + " Read snapshot";
             const std::string noEvaluation = " Evaluated input context and extent unavailable.";
             mn::Clip now;
@@ -573,11 +589,11 @@ public:
         }
       } release{*this};
       std::string why;
-      if (!_runFollow && !mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
+      if (!_movieCapture && !mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
       auto selected = viewsToExecute();
       if (selected.empty()) selected = views();
       if (selected.empty()) selected.insert(outputContext().view());
-      if (_runFollow && selected.size()!=1) throw mn::HostAcquireError("Select exactly one view for Follow.");
+      if (_movieCapture && selected.size()!=1) throw mn::HostAcquireError("Select exactly one view for movie analysis.");
       _viewCount = selected.size();
       _viewIndex = 0;
       for (int view : selected) {
@@ -764,6 +780,9 @@ private:
   }
 
   void releaseInputs() noexcept {
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+    _clip.samples.reset();
+#endif
     _views.clear();
     _frameBuffer = std::vector<float>();
   }
@@ -809,7 +828,11 @@ private:
       settings.append(control->editVersionHash());
     }
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-    for (const char* name : {"follow_performance","priority","hold_enabled","hold_frame"}) {
+    for (const char* name : {
+#ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
+                             "rife_cuda",
+#endif
+                             "follow_performance","priority","hold_enabled","hold_frame"}) {
       const auto* control=node.knob(name);
       if (!control) throw mn::HostAcquireError("Missing Follow controls.");
       settings.append(control->editVersionHash());
@@ -842,7 +865,7 @@ private:
 
   mn::HostFrameAcquirer::Layout captureLayout() const {
     using Layout = mn::HostFrameAcquirer::Layout;
-    return _runFollow ? Layout::Follow : Layout::MotionAlign;
+    return _movieCapture ? Layout::Follow : Layout::MotionAlign;
   }
 
   void solveView(int view) {
@@ -870,7 +893,7 @@ private:
       const auto trigger = outputContext().frame();
       if (!std::isfinite(trigger) || trigger < INT_MIN || trigger > INT_MAX || trigger != std::floor(trigger)) {
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-        if (_runFollow) {
+        if (_movieCapture) {
           std::ostringstream message;
           message << "Follow received an invalid execution trigger at frame " << std::setprecision(17) << trigger
                   << " view " << view << ". Analyse requires an integral Target frame within the supported range.";
@@ -883,7 +906,7 @@ private:
       // Follow is bound to the displayed range of each captured clip.
       std::int64_t frame = static_cast<int>(trigger);
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) frame = _clip.clips[0].display.first;
+      if (_movieCapture) frame = _clip.clips[0].display.first;
 #endif
 #ifdef SHIFTLOOM_NUKE_FOLLOW
       const auto followProbe = [&](const char* phase, std::int64_t requested, const auto& probe) {
@@ -893,13 +916,13 @@ private:
           throw mn::HostAcquireError(followProbeText(phase, requested, view) + ": " + e.what());
         }
       };
-      const auto tp = _runFollow ? followProbe("initial Target probe", frame, [&] { return acq.probe(0, frame, view); })
+      const auto tp = _movieCapture ? followProbe("initial Target probe", frame, [&] { return acq.probe(0, frame, view); })
                                  : acq.probe(0, frame, view);
 #else
       const auto tp = acq.probe(0, frame, view);
 #endif
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) {
+      if (_movieCapture) {
         vj.targetRange = _clip.clips[0].display;
         if (!tp.range.count() || tp.range.first > vj.targetRange.first || tp.range.last < vj.targetRange.last)
           throw mn::HostAcquireError(observedProbeText("initial Target probe", frame, view, tp.range) +
@@ -913,9 +936,9 @@ private:
       }
       std::int64_t sourceProbe = frame;
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) sourceProbe = _clip.clips[1].display.first;
+      if (_movieCapture) sourceProbe = _clip.clips[1].display.first;
       mn::HostRange source;
-      if (_runFollow) {
+      if (_movieCapture) {
         try {
           source = followProbe("first Source probe", sourceProbe, [&] { return acq.rangeOf(1, sourceProbe, view); });
         } catch (const mn::HostAcquireError& e) {
@@ -930,7 +953,7 @@ private:
 #endif
       if (!source.count()) {
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-        if (_runFollow)
+        if (_movieCapture)
           throw mn::HostAcquireError(observedProbeText("first Source probe", sourceProbe, view, source) +
               " is empty. Selected Source bounds " + rangeText(_clip.clips[1].display) + ". " +
               observedProbeText("initial Target probe", frame, view, tp.range) + ".");
@@ -938,7 +961,7 @@ private:
         throw mn::HostAcquireError("The Source range is empty.");
       }
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) {
+      if (_movieCapture) {
         vj.sourceRange = _clip.clips[1].display;
         if (source.first > vj.sourceRange.first || source.last < vj.sourceRange.last)
           throw mn::HostAcquireError(observedProbeText("first Source probe", sourceProbe, view, source) +
@@ -946,7 +969,7 @@ private:
               observedProbeText("initial Target probe", frame, view, tp.range) + ".");
       }
       mn::HostFrameAcquirer::Probe sp;
-      if (_runFollow) {
+      if (_movieCapture) {
         try {
           sp = followProbe("repeat Source probe", sourceProbe, [&] { return acq.probe(1, sourceProbe, view); });
         } catch (const mn::HostAcquireError& e) {
@@ -962,7 +985,7 @@ private:
 #endif
       if (source.first != sp.range.first || source.last != sp.range.last) {
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-        if (_runFollow)
+        if (_movieCapture)
           throw mn::HostAcquireError(observedProbeText("repeat Source probe", sourceProbe, view, sp.range) +
               " differs from the first observation. " + observedProbeText("first Source probe", sourceProbe, view, source) +
               ". " + observedProbeText("initial Target probe", frame, view, tp.range) + ".");
@@ -975,19 +998,19 @@ private:
       (void)ma::makeGeometry(targetGeometry, targetGeometry);
       (void)ma::makeGeometry(sourceGeometry, sourceGeometry);
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (!_runFollow)
+      if (!_movieCapture)
 #endif
         vj.sourceRange = source;
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) {
+      if (_movieCapture) {
         vj.maskWired=acq.maskConnected();
         _settings.matchMask=vj.maskWired;
         _clip.geometry[0]=tp;
         _clip.geometry[1]=sp;
         vj.maskFloats=ma::checkedMul(tp.width,tp.height);
-        progressMessage("Following facial performance");
+        progressMessage(_settings.followPerformance ? "Following facial performance" : "Fast timing and RIFE CUDA");
         const auto start=std::chrono::steady_clock::now();
         try {
           mn::solveFollow(_clip,acq,{vj.target,vj.source,vj.targetMeta,vj.sourceMeta,vj.maskFrames},
@@ -1161,7 +1184,7 @@ private:
     if (analysisStopped()) throw ma::Cancelled{};
     mn::HostFrameAcquirer fresh(this, [this]() { return analysisStopped(); }, captureLayout());
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-    if (_runFollow) _clip.inspect(fresh);
+    if (_movieCapture) _clip.inspect(fresh);
 #endif
     std::vector<mn::ViewRecord> records;
     std::uint64_t total = 0, done = 0;
@@ -1207,7 +1230,7 @@ private:
             row.reserve(saved.width);
           }
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-          if (_runFollow) _clip.budget();
+          if (_movieCapture) _clip.budget();
 #endif
           const auto mf = fresh.acquireMask(vj.targetMeta[i], vj.target.frames[i], vj.view, row, vj.maskFloats, nullptr);
           if (!mf.haveHash || mf.hash != saved.hash || mf.hasAlpha != saved.hasAlpha ||
@@ -1232,7 +1255,7 @@ private:
       vr.sourceDigest = vj.source.frameIdentity;
       vr.result = std::move(vj.result);
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) {
+      if (_movieCapture) {
         _clip.budget();
         vr.followRecord=std::move(_clip.record);
         mn::restoreFollow(vr,_fps);
@@ -1262,6 +1285,9 @@ private:
     std::string msg = mn::describeRecord(*checked) + wholeFramesNote(*checked) + "; detect cuts " + (_runDetectCuts ? "on" : "off") +
                       "; Keep whole Source frames " + (_runWholeFrames ? "on" : "off") + " for this Analyze";
     if (analysisStopped()) throw ma::Cancelled{};
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+    if (_movieCapture && _clip.samples) _clip.samples->publish();
+#endif
     _readyText = std::move(text);
     _encodeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tE0).count();
     if (_repFrames[0] + _repFrames[1] != 0)
@@ -1270,9 +1296,9 @@ private:
     emitFraction(1.0);
   }
 
-  bool _runFollow=false, _workerUnsettled=false;
+  bool _movieCapture=false, _workerUnsettled=false;
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-  bool _follow=false, _hold=false;
+  bool _rife=true, _follow=false, _hold=false;
   int _priority=0, _holdFrame=1;
   mn::FollowCapture _clip;
   ma::perf::Settings _settings;

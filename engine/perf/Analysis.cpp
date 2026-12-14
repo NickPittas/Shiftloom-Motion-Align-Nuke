@@ -343,7 +343,7 @@ std::string serializeWholeAnalysis(const Analysis& analysis) {
   return std::move(a.text);
 }
 
-static bool parseRecord(const std::string& text, Analysis& out, std::string& error, bool bounded) {
+static bool parseRecord(const std::string& text, Analysis& out, std::string& error, bool bounded, bool wholeOnly = false) {
   try {
     const std::string head = std::string(kFormat) + "\n";
     if (text.compare(0, head.size(), head) != 0) refuse("unsupported analysis format");
@@ -356,7 +356,7 @@ static bool parseRecord(const std::string& text, Analysis& out, std::string& err
     Analysis parsed;
     io(a, parsed);
     if (a.at != text.size()) refuse("trailing data");
-    if (bounded) checkWhole(parsed); else validate(parsed);
+    if (wholeOnly) checkWhole(parsed); else validate(parsed);
     out = std::move(parsed);
     return true;
   } catch (const std::exception& e) {
@@ -369,6 +369,9 @@ bool parseAnalysis(const std::string& text, Analysis& out, std::string& error) {
   return parseRecord(text,out,error,false);
 }
 bool parseWholeAnalysis(const std::string& text, Analysis& out, std::string& error) {
+  return parseRecord(text,out,error,true,true);
+}
+bool parseSampledAnalysis(const std::string& text, Analysis& out, std::string& error) {
   return parseRecord(text,out,error,true);
 }
 }  // namespace shiftloom::ma::perf

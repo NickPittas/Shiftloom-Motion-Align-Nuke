@@ -220,6 +220,9 @@ struct ViewRecord {
   // decisions remain intact, including holds immediately after a pin.
   std::map<std::int64_t, FastRecipe> pins;
   std::string followRecord;
+  bool rifeCuda = false, performance = false;
+  struct SampleFile { std::string path, digest; };
+  std::map<std::int64_t, SampleFile> samples;
   bool sourceFraming = false;  // Legacy records render into the Target format.
 #ifdef SHIFTLOOM_NUKE_FOLLOW
   struct MovieIdentity {

@@ -48,6 +48,9 @@ struct Analysis {
 std::string serializeWholeAnalysis(const Analysis& analysis);
 bool parseWholeAnalysis(const std::string& text, Analysis& out, std::string& error);
 
+// Same allocation limits for Nuke's sampled movie records.
+bool parseSampledAnalysis(const std::string& text, Analysis& out, std::string& error);
+
 // Deterministic text; floats and doubles are stored as their bit patterns.
 std::string serializeAnalysis(const Analysis& analysis);
 // Strict parse and structural validation; `out` is untouched on failure.

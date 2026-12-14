@@ -105,6 +105,8 @@ def _shiftloom_storage():
         location = 'Missing local folder reference. Choose Project to relink.'
     elif previous is None and legacy and legacy.getText():
         location = 'Node results folder: ' + legacy.getText()
+    elif node.knob('rife_cuda') and node['rife_cuda'].value() and not node['whole_frames'].value():
+        location = origin + ' RIFE samples: ' + str((Path(base) if base else directory.parent) / 'results' / 'motion-align')
     elif legacy:
         location = origin + ' results: ' + str((Path(base) if base else directory.parent) / 'results')
     else:
