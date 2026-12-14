@@ -4,7 +4,6 @@
 #include "framerepair/Rife.h"
 #include "nuke/NativeJob.h"
 #include <DDImage/Knob.h>
-#include <DDImage/Knobs.h>
 #include <DDImage/MetaData.h>
 #include <DDImage/Read.h>
 #include <DDImage/Reader.h>
@@ -89,19 +88,6 @@ Clip movieAt(Iop &image, int role, std::int64_t frame, int view, const Clip *exp
             << " requires " << field << " = " << required << ", got " << actual << ".";
     throw HostAcquireError(message.str());
   };
-  // Use only the validated Op's local storage here, never a UI knob.
-  int firstType = -1, lastType = -1;
-  const auto *first = rd->field("first", firstType);
-  const auto *last = rd->field("last", lastType);
-  check("first field available", first != nullptr, true);
-  check("last field available", last != nullptr, true);
-  check("first field type", firstType, DD::Image::INT_KNOB);
-  check("last field type", lastType, DD::Image::INT_KNOB);
-  const HostRange display{*static_cast<const int *>(first), *static_cast<const int *>(last)};
-  if (expected) {
-    check("display first", display.first, expected->display.first);
-    check("display last", display.last, expected->display.last);
-  }
   // A validated Read can retain cached metadata after releasing its decoder.
   // Request data preparation once, then require the same live timing evidence.
   if (!rd->getReader()) {
@@ -132,7 +118,6 @@ Clip movieAt(Iop &image, int role, std::int64_t frame, int view, const Clip *exp
   require(std::isfinite(mediaFps) && mediaFps > 0, "Follow cannot establish the movie frame rate.");
   const auto rate = hostFpsRational(mediaFps);
   Clip live;
-  live.display = display;
   live.file = filename;
   live.rate = rate;
   live.bytes = bytes;
@@ -151,12 +136,10 @@ void verifyFollowMovies(const RenderJob &job) {
     image->validate(true);
     const auto frame = role ? job.recipe->donorFrame[0] : job.outFrame;
     fullScale(*image, frame, job.outView);
-    const HostRange display{role ? v.sourceFirst : v.targetFirst, role ? v.sourceLast : v.targetLast};
-    require(image->first_frame() <= display.first && image->last_frame() >= display.last,
-            "Follow movie no longer covers the saved clip. Run Analyze again.");
+    require(image->first_frame() == (role ? v.sourceFirst : v.targetFirst) &&
+                image->last_frame() == (role ? v.sourceLast : v.targetLast),
+            "Follow movie range changed. Run Analyze again.");
     const auto live = movieAt(*image, role, frame, job.outView, nullptr);
-    require(live.display.first == display.first && live.display.last == display.last,
-            "Follow movie trim changed. Run Analyze again.");
     const auto &saved = v.movies[role];
     require(live.bytes == saved.bytes && live.modified == saved.modified &&
                 live.rate.num == saved.rate.num && live.rate.den == saved.rate.den &&
@@ -174,8 +157,7 @@ void FollowCapture::inspect(HostFrameAcquirer &acq) {
     fullScale(image, frame, view);
     const auto &fmt = image.format();
     const auto par = hostFpsRational(fmt.pixel_aspect());
-    require(image.first_frame() == g.range.first && image.last_frame() == g.range.last &&
-                g.range.first <= clip.display.first && g.range.last >= clip.display.last &&
+    require(image.first_frame() == clip.display.first && image.last_frame() == clip.display.last &&
                 frame >= clip.display.first && frame <= clip.display.last && !fmt.x() && !fmt.y() &&
                 fmt.width() == g.width && fmt.height() == g.height && par.num == g.par.num && par.den == g.par.den &&
                 image.x() >= 0 && image.y() >= 0 && image.r() <= g.width && image.t() <= g.height &&

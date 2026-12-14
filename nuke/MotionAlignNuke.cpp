@@ -463,11 +463,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
 
   // Check dimensions before allocating the scanline. The canonical digest
   // also covers bbox, channels, placement, view, pixel aspect and timing.
-  // The Follow inspector already checked the exact Read trim and stable Op extent.
-  const bool rangeMismatch = layout_ == Layout::Follow && inspect_
-      ? iop->first_frame() > req.timing.rangeFirst || iop->last_frame() < req.timing.rangeLast
-      : iop->first_frame() != req.timing.rangeFirst || iop->last_frame() != req.timing.rangeLast;
-  if (expected && (rangeMismatch ||
+  if (expected && (iop->first_frame() != req.timing.rangeFirst || iop->last_frame() != req.timing.rangeLast ||
                    m.format[2] != expected->format[2] || m.format[3] != expected->format[3] ||
                    m.proxy[0].num != 1 || m.proxy[0].den != 1 || m.proxy[1].num != 1 || m.proxy[1].den != 1))
     throw HostAcquireError("Input range, format or proxy changed during analysis.");

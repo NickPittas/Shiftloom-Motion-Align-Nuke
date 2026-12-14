@@ -589,10 +589,7 @@ private:
     Iop* t = to ? to->iop() : nullptr;
     Iop* s = so ? so->iop() : nullptr;
     if (!t || !s) return false;
-    // Follow verifies the underlying Read fields separately in verifyFollowMovies.
-    const bool exact = t->first_frame() == vr.targetFirst && t->last_frame() == vr.targetLast &&
-                       s->first_frame() == vr.sourceFirst && s->last_frame() == vr.sourceLast;
-    return (exact || !vr.followRecord.empty()) &&
+    return t->first_frame() == vr.targetFirst && t->last_frame() == vr.targetLast && s->first_frame() == vr.sourceFirst && s->last_frame() == vr.sourceLast &&
            t->format().width() == vr.targetFormat[0] && t->format().height() == vr.targetFormat[1] && s->format().width() == vr.sourceFormat[0] &&
            s->format().height() == vr.sourceFormat[1];
   }
@@ -759,13 +756,6 @@ private:
 #endif
       const auto tp = acq.probe(0, frame, view);
       vj.targetRange = tp.range;
-#ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) {
-        vj.targetRange = _clip.clips[0].display;
-        if (tp.range.first > vj.targetRange.first || tp.range.last < vj.targetRange.last)
-          throw mn::HostAcquireError("Target operator does not cover the displayed Read range.");
-      }
-#endif
       if (frame != vj.targetRange.first || !vj.targetRange.count())
         throw mn::HostAcquireError("Start Analyse at the first Target frame using the node button.");
       std::int64_t sourceProbe = frame;
@@ -775,14 +765,11 @@ private:
       const auto source = acq.rangeOf(1, sourceProbe, view);
       if (!source.count()) throw mn::HostAcquireError("The Source range is empty.");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow && (source.first > sourceProbe || source.last < _clip.clips[1].display.last))
-        throw mn::HostAcquireError("Source operator does not cover the displayed Read range.");
+      if (_runFollow && (vj.targetRange.last != _clip.clips[0].display.last ||
+                         source.first != sourceProbe || source.last != _clip.clips[1].display.last))
+        throw mn::HostAcquireError("Follow input ranges changed since Analyse started.");
 #endif
-      vj.sourceRange = source;
-#ifdef SHIFTLOOM_NUKE_FOLLOW
-      if (_runFollow) vj.sourceRange = _clip.clips[1].display;
-#endif
-      const auto sp = acq.probe(1, vj.sourceRange.first, view);
+      const auto sp = acq.probe(1, source.first, view);
       if (source.first != sp.range.first || source.last != sp.range.last)
         throw mn::HostAcquireError("The Source frame range changed during analysis.");
       // Use the renderer's exact pixel-aspect rule before reserving or solving.
@@ -793,6 +780,7 @@ private:
       } catch (const ma::GeometryError& e) {
         throw mn::HostAcquireError(std::string("Use Reformat to match Source and Target before Analyze. ") + e.what());
       }
+      vj.sourceRange = source;
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
 #ifdef SHIFTLOOM_NUKE_FOLLOW
