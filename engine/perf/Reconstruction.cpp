@@ -163,7 +163,7 @@ Picture renderRow(const Analysis& a, std::size_t row, RenderSources& s) {
     }
   }
 
-  const std::uint32_t w = a.targetWidth, h = a.targetHeight;
+  const std::uint32_t w = s.sourceFormat ? a.sourceWidth : a.targetWidth, h = s.sourceFormat ? a.sourceHeight : a.targetHeight;
   if (recipe.method == 0 && donor[0].isFormatGrid() && donor[0].width == w && donor[0].height == h) {
     Picture out = std::move(donor[0]);
     out.originX = a.originX;

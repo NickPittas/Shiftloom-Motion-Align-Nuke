@@ -725,7 +725,11 @@ std::vector<ma::Rational> markerRationals(const std::vector<A_Time>& starts) {
 }
 
 // The Engine setting as store settings. The same function feeds Generate's snapshot, its publish check and the Status line.
-st::Settings frSettings(fr::Engine engine) { return {{"engine", fr::engineLabel(engine)}, {"analysis width", "480"}}; }
+st::Settings frSettings(fr::Engine engine, bool protect) {
+  st::Settings settings{{"engine",fr::engineLabel(engine)},{"analysis width","480"}};
+  if (!protect) settings.emplace_back("protect cuts","off");
+  return settings;
+}
 
 // ======================================================================================================================
 // G. Pixels: host worlds <-> fr::Image (top-down straight RGBA float), and the store's input feed (bottom-up LE RGBA32F).
@@ -1620,8 +1624,15 @@ fr::Engine currentEngine(PF_InData* in) {
   return engineFromPopup(value);
 }
 
+bool protectCuts(PF_InData* in) {
+  PF_ParamDef d{};
+  ck(PF_CHECKOUT_PARAM(in, ae::kParamProtect, in->current_time,in->time_step,in->time_scale,&d),"Protect cuts");
+  bool value=d.u.bd.value!=0;
+  ck(PF_CHECKIN_PARAM(in,&d),"Protect cuts check-in");
+  return value;
+}
 st::Settings currentEngineSettings(PF_InData* in) {
-  return frSettings(currentEngine(in));
+  return frSettings(currentEngine(in),protectCuts(in));
 }
 
 // Writes the manifest text into the hidden state parameter (undoable CHANGED_VALUE). Called only after durable publication.
@@ -1667,6 +1678,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
 
   fr::GenerateOptions go;
   go.engine = currentEngine(in);
+  go.protectCuts = protectCuts(in);
   go.firstNumber = tm.k0;  // the layer's first touched native frame is the displayed/native number of ordinal 0
   go.analysisWidth = 480;
   go.rife.workerScript = rifeWorkerPath();
@@ -1701,7 +1713,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   const std::vector<std::uint8_t> recipe = metaRecipe(tm);
   st::Snapshot snap;
   snap.outputs.reserve(outputs);
-  snap.settings = frSettings(go.engine);
+  snap.settings = frSettings(go.engine,go.protectCuts);
   snap.edits.markerStarts = markerRationals(starts);
   snap.maskConnected = false;
   for (const ResultSink::Staged& sg : sink.staged()) {
@@ -1913,13 +1925,14 @@ struct LayerPix {
 };
 
 // Writes the restored picture into the output world in its own format. Only the common overlap is written.
-void writeImage(const PF_EffectWorld* out, const WorldFmt& f, const fr::Image& img) {
-  const std::uint32_t W = std::min<std::uint32_t>(img.width, static_cast<std::uint32_t>(out->width));
-  const std::uint32_t H = std::min<std::uint32_t>(img.height, static_cast<std::uint32_t>(out->height));
+void writeImage(const PF_EffectWorld* out, const WorldFmt& f, const fr::Image& img, std::uint32_t ox=0, std::uint32_t oy=0) {
+  if (ox>img.width || oy>img.height) refuse("Invalid output region");
+  const std::uint32_t W = std::min<std::uint32_t>(img.width-ox, static_cast<std::uint32_t>(out->width));
+  const std::uint32_t H = std::min<std::uint32_t>(img.height-oy, static_cast<std::uint32_t>(out->height));
   for (std::uint32_t y = 0; y < H; ++y) {
     char* row = static_cast<char*>(static_cast<void*>(out->data)) + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(out->rowbytes);
     for (std::uint32_t x = 0; x < W; ++x) {
-      const std::array<float, 4>& p = img.data[static_cast<std::size_t>(y) * img.width + x];
+      const std::array<float, 4>& p = img.data[static_cast<std::size_t>(y+oy) * img.width + x+ox];
       auto clampv = [](float v, float hi) { return v < 0.f ? 0.f : (v > hi ? hi : v); };
       if (f.depth == 8) {
         PF_Pixel8* o = reinterpret_cast<PF_Pixel8*>(row) + x;
@@ -2285,8 +2298,8 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.param_type = PF_Param_POPUP;
   std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Engine");
   def.u.pd.num_choices = 3;
-  def.u.pd.dephault = ae::kEngineFfmpeg;
-  def.u.pd.value = ae::kEngineFfmpeg;
+  def.u.pd.dephault = ae::kEngineRifeCuda;
+  def.u.pd.value = ae::kEngineRifeCuda;
   def.u.pd.u.namesptr = "FFmpeg|RIFE CPU|RIFE CUDA";
   def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
   def.uu.id = ae::kIdEngine;
@@ -2341,6 +2354,14 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   ui.events = PF_CustomEFlag_EFFECT;  // Effect Controls window only
   if (PF_REGISTER_UI(in, &ui) != PF_Err_NONE) throw std::runtime_error("PF_REGISTER_UI failed");
 
+  std::memset(&def,0,sizeof def);
+  def.param_type=PF_Param_CHECKBOX;
+  std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Protect cuts");
+  def.u.bd.value=def.u.bd.dephault=1;
+  def.u.bd.u.nameptr="";
+  def.flags=PF_ParamFlag_CANNOT_TIME_VARY;
+  def.uu.id=ae::kParamProtect;
+  addParamOrThrow(in,def);
   out->num_params = ae::kParamCount;
   return PF_Err_NONE;
 }
@@ -2430,6 +2451,9 @@ PF_Err renderGuard(PF_OutData* out, const std::function<PF_Err()>& body) {
 // ======================================================================================================================
 // Entry points
 // ======================================================================================================================
+#ifdef SHIFTLOOM_RETIME_AE
+#include "RetimeAE.inl"
+#else
 SHIFTLOOM_FR_AE_EXPORT PF_Err PluginDataEntryFunction2(PF_PluginDataPtr inPtr, PF_PluginDataCB2 inPluginDataCallBackPtr, SPBasicSuite* inSPBasicSuitePtr,
                                                        const char* inHostName, const char* inHostVersion) {
   (void)inSPBasicSuitePtr;
@@ -2488,3 +2512,5 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutD
     return PF_Err_INTERNAL_STRUCT_DAMAGED;
   }
 }
+
+#endif

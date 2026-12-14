@@ -14,6 +14,7 @@ struct RenderSources {
   SlotStore* slots = nullptr;  // fractional sampling only
   CancelFn cancelled;
   std::string expectedOpenCvDir;
+  bool sourceFormat = false;
 };
 
 // Frames outside the analysed range return the Source picture of that frame. Inside it the whole Target, every donor

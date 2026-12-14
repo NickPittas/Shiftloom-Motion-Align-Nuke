@@ -39,7 +39,8 @@ enum ParamIndex : int {
   kParamHoldEnable = 34,  // checkbox, conditional
   kParamHoldFrame = 35,   // Target frame for Hold after frame, conditional
   kParamState = 36,       // hidden arbitrary manifest (persistent, undoable)
-  kParamCount = 37
+  kParamExport = 37,
+  kParamCount = 38
 };
 
 constexpr int kPairCount = 8;
@@ -51,7 +52,7 @@ inline int pairSourceIndex(int i) { return kParamPairFirst + 3 * i + 2; }
 // Popup values are 1-based in After Effects.
 enum StatusValue : int { kStNotAnalysed = 1, kStAnalysed, kStRefused, kStCancelled, kStPending, kStUncertain };
 enum PriorityValue : int { kPriorityFace = 1, kPriorityLips };
-enum SamplingValue : int { kSamplingAuto = 1, kSamplingRifeCpu, kSamplingRifeCuda, kSamplingWhole };
+enum SamplingValue : int { kSamplingAuto = 1, kSamplingRifeCpu, kSamplingRifeCuda, kSamplingWhole, kSamplingFfmpeg };
 
 }  // namespace shiftloom::ma2::ae
 

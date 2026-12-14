@@ -24,13 +24,14 @@ constexpr A_long kOutFlags2 = 0x08821400;
 // Parameter order (index 0 is the effect's input layer) and stable on-disk ids. Never renumber: ids are saved in projects.
 enum ParamIndex : int {
   kParamInput = 0,
-  kParamEngine = 1,    // popup: FFmpeg | RIFE CPU | RIFE CUDA (default FFmpeg)
+  kParamEngine = 1,    // popup: FFmpeg | RIFE CPU | RIFE CUDA (default RIFE CUDA)
   kParamAnalyse = 2,   // supervised button
   kParamGenerate = 3,  // supervised button
   kParamState = 4,     // invisible arbitrary data: the active published manifest text ("" = no result)
   kParamStatus = 5,    // read-only custom UI row (PF_Param_NO_DATA, PF_PUI_CONTROL), drawn in PF_Event_DRAW
   kParamResults = 6,   // read-only custom UI row: the Results folder
-  kParamCount = 7
+  kParamProtect = 7,
+  kParamCount = 8
 };
 enum ParamDiskId : int { kIdEngine = 1, kIdAnalyse = 2, kIdGenerate = 3, kIdState = 4, kIdStatus = 5, kIdResults = 6 };
 

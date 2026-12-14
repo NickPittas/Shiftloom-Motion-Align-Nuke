@@ -55,33 +55,38 @@ endif()
 enable_language(RC)
 
 # PiPL: .r --(cl /EP)--> .rr --(PiPLtool)--> .rrc --(cl /EP)--> .rc, all under the build tree (same pipeline as the frozen effect).
-set(_fr_ae_gen "${CMAKE_CURRENT_BINARY_DIR}/ae_fr_pipl")
-file(MAKE_DIRECTORY "${_fr_ae_gen}")
-set(_fr_ae_rr  "${_fr_ae_gen}/FrameRepairPiPL.rr")
-set(_fr_ae_rrc "${_fr_ae_gen}/FrameRepairPiPL.rrc")
-set(_fr_ae_rc  "${_fr_ae_gen}/FrameRepairPiPL.rc")
-add_custom_command(
-  OUTPUT "${_fr_ae_rc}"
-  COMMAND "${CMAKE_CXX_COMPILER}" /nologo /D MSWindows /EP /P "/I${SHIFTLOOM_AE_HEADERS_DIR}" "/Fi${_fr_ae_rr}" /Tp "${SHIFTLOOM_FR_AE_PIPL_SOURCE}"
-  COMMAND "${SHIFTLOOM_AE_PIPLTOOL}" "${_fr_ae_rr}" "${_fr_ae_rrc}"
-  COMMAND "${CMAKE_CXX_COMPILER}" /nologo /D MSWindows /EP /P "/Fi${_fr_ae_rc}" /Tp "${_fr_ae_rrc}"
-  DEPENDS "${SHIFTLOOM_FR_AE_PIPL_SOURCE}" "${SHIFTLOOM_AE_PIPLTOOL}"
-  WORKING_DIRECTORY "${_fr_ae_gen}"
-  COMMENT "Generating After Effects Frame Repair PiPL resource"
-  VERBATIM)
-set_source_files_properties("${_fr_ae_rc}" PROPERTIES GENERATED TRUE LANGUAGE RC)
+foreach(_effect FrameRepair Retime)
+  set(_pipl "${PROJECT_SOURCE_DIR}/after_effects_fr/${_effect}PiPL.r")
+  set(_fr_ae_gen "${CMAKE_CURRENT_BINARY_DIR}/ae_${_effect}_pipl")
+  file(MAKE_DIRECTORY "${_fr_ae_gen}")
+  set(_fr_ae_rr  "${_fr_ae_gen}/${_effect}PiPL.rr")
+  set(_fr_ae_rrc "${_fr_ae_gen}/${_effect}PiPL.rrc")
+  set(_fr_ae_rc  "${_fr_ae_gen}/${_effect}PiPL.rc")
+  add_custom_command(
+    OUTPUT "${_fr_ae_rc}"
+    COMMAND "${CMAKE_CXX_COMPILER}" /nologo /D MSWindows /EP /P "/I${SHIFTLOOM_AE_HEADERS_DIR}" "/Fi${_fr_ae_rr}" /Tp "${_pipl}"
+    COMMAND "${SHIFTLOOM_AE_PIPLTOOL}" "${_fr_ae_rr}" "${_fr_ae_rrc}"
+    COMMAND "${CMAKE_CXX_COMPILER}" /nologo /D MSWindows /EP /P "/Fi${_fr_ae_rc}" /Tp "${_fr_ae_rrc}"
+    DEPENDS "${_pipl}" "${SHIFTLOOM_AE_PIPLTOOL}"
+    WORKING_DIRECTORY "${_fr_ae_gen}"
+    COMMENT "Generating After Effects ${_effect} PiPL resource"
+    VERBATIM)
+  set_source_files_properties("${_fr_ae_rc}" PROPERTIES GENERATED TRUE LANGUAGE RC)
 
-# MODULE (DLL) named ShiftloomFrameRepairAE.aex. The engine comes only from the shared core and store targets.
-add_library(ShiftloomFrameRepairAE MODULE "${SHIFTLOOM_FR_AE_ADAPTER_SOURCE}" "${_fr_ae_rc}")
-set_target_properties(ShiftloomFrameRepairAE PROPERTIES PREFIX "" SUFFIX ".aex" OUTPUT_NAME "ShiftloomFrameRepairAE")
-target_include_directories(ShiftloomFrameRepairAE PRIVATE "${PROJECT_SOURCE_DIR}")
-target_include_directories(ShiftloomFrameRepairAE SYSTEM PRIVATE
-  "${SHIFTLOOM_AE_HEADERS_DIR}" "${SHIFTLOOM_AE_HEADERS_DIR}/SP" ${_fr_ae_win_inc} "${SHIFTLOOM_AE_UTIL_DIR}")
-target_compile_definitions(ShiftloomFrameRepairAE PRIVATE MSWindows)
-target_compile_options(ShiftloomFrameRepairAE PRIVATE /EHsc)
-target_link_libraries(ShiftloomFrameRepairAE PRIVATE shiftloom_fr_core shiftloom_store)
-# /MD and /fp:strict come from the shared policy.
-shiftloom_ma_apply_policy(ShiftloomFrameRepairAE)
+  # MODULE (DLL) named Shiftloom${_effect}AE.aex. The engine comes only from the shared core and store targets.
+  add_library(Shiftloom${_effect}AE MODULE "${SHIFTLOOM_FR_AE_ADAPTER_SOURCE}" "${_fr_ae_rc}")
+  set_target_properties(Shiftloom${_effect}AE PROPERTIES PREFIX "" SUFFIX ".aex" OUTPUT_NAME "Shiftloom${_effect}AE")
+  target_include_directories(Shiftloom${_effect}AE PRIVATE "${PROJECT_SOURCE_DIR}")
+  target_include_directories(Shiftloom${_effect}AE SYSTEM PRIVATE
+    "${SHIFTLOOM_AE_HEADERS_DIR}" "${SHIFTLOOM_AE_HEADERS_DIR}/SP" ${_fr_ae_win_inc} "${SHIFTLOOM_AE_UTIL_DIR}")
+  target_compile_definitions(Shiftloom${_effect}AE PRIVATE MSWindows)
+  target_compile_options(Shiftloom${_effect}AE PRIVATE /EHsc)
+  target_link_libraries(Shiftloom${_effect}AE PRIVATE shiftloom_fr_core shiftloom_store)
+  # /MD and /fp:strict come from the shared policy.
+  shiftloom_ma_apply_policy(Shiftloom${_effect}AE)
+endforeach()
+target_compile_definitions(ShiftloomRetimeAE PRIVATE SHIFTLOOM_RETIME_AE)
+unset(_pipl)
 unset(_fr_ae_win_inc)
 unset(_fr_ae_gen)
 unset(_fr_ae_rr)
@@ -96,5 +101,8 @@ unset(_fr_ae_rc)
 set(_fr_ae_staging_dir "${CMAKE_BINARY_DIR}/staging/AfterEffects")
 include(${CMAKE_CURRENT_LIST_DIR}/AfterEffectsResources.cmake)
 shiftloom_ae_set_output_dirs(ShiftloomFrameRepairAE "${_fr_ae_staging_dir}")
+shiftloom_ae_set_output_dirs(ShiftloomRetimeAE "${_fr_ae_staging_dir}")
 shiftloom_ae_stage_tools(ShiftloomFrameRepairAE "${_fr_ae_staging_dir}" rife_worker.py)
+configure_file("${PROJECT_SOURCE_DIR}/after_effects/Shiftloom.jsx"
+  "${CMAKE_BINARY_DIR}/staging/ScriptUI Panels/Shiftloom.jsx" COPYONLY)
 unset(_fr_ae_staging_dir)

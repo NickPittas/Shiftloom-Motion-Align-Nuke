@@ -472,7 +472,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
       // Effect Controls custom UI row, drawn in PF_Cmd_EVENT / PF_Event_DRAW (the value stays the popup's state).
       def.ui_flags = PF_PUI_CONTROL;
       def.ui_width = 300;  // pixels; the text is truncated to fit the row
-      def.ui_height = 22;
+      def.ui_height = index == ma2::kParamStatus ? 78 : 22;
     } else if (readOnly) {
       def.ui_flags = PF_PUI_DISABLED;
     }
@@ -522,10 +522,10 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   popup("Results folder", g_resultsChoice.c_str(), ma2::kParamResults, 1, true, false, true);
 
   checkbox("Detect cuts", ma2::kParamDetectCuts);
-  checkbox("Automatic: keep whole frames", ma2::kParamKeepWhole);
+  checkbox("Whole frames", ma2::kParamKeepWhole);
   checkbox("Follow Performance", ma2::kParamFollow);
   popup("Priority", "Face|Lips", ma2::kParamPriority, ma2::kPriorityFace, false, false);
-  popup("Sampling", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames", ma2::kParamSampling, ma2::kSamplingAuto, false, false);
+  popup("Engine", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames|FFmpeg", ma2::kParamSampling, ma2::kSamplingRifeCuda, false, false);
   for (int i = 0; i < ma2::kPairCount; ++i) {
     const std::string n = std::to_string(i + 1);
     checkbox("Pair " + n + " enabled", ma2::pairEnableIndex(i));
@@ -555,6 +555,12 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
     def.u.arb_d.refconPV = nullptr;
     add(def, ma2::kParamState);
   }
+  std::memset(&def,0,sizeof def);
+  def.param_type=PF_Param_BUTTON;
+  std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Retime");
+  def.u.button_d.u.namesptr="Create RIFE Retimer";
+  def.flags=PF_ParamFlag_SUPERVISE;
+  add(def,ma2::kParamExport);
   // Custom UI for the drawn Status and Results rows (PF_PUI_CONTROL): Effect Controls window only. The PF_Cmd_EVENT /
   // PF_Event_DRAW handler captures the applied instance identity from the draw, which supervised Analyse uses to identify the effect.
   PF_CustomUIInfo ui;
@@ -694,6 +700,7 @@ Options readOptions(PF_ParamDef* params[]) {
   o.followPerformance = params[ma2::kParamFollow]->u.bd.value != 0;
   o.priority = params[ma2::kParamPriority]->u.pd.value;
   o.sampling = params[ma2::kParamSampling]->u.pd.value;
+  if (o.keepWhole) o.sampling = ma2::kSamplingWhole;
   o.holdEnabled = params[ma2::kParamHoldEnable]->u.bd.value != 0;
   o.holdFrame = params[ma2::kParamHoldFrame]->u.sd.value;
   for (int i = 0; i < ma2::kPairCount; ++i) {
@@ -734,7 +741,12 @@ store::Edits editsOf(const Options& o) {
 //     Read-only parameter checkout in DRAW is balanced even on refusal; nothing is ever written, no engine runs, and
 //     every DRAWBOT object is released before the draw returns.
 // ======================================================================================================================
+struct MappingPoint {
+  double source;
+  bool between, manual, uncertain;
+};
 struct SurfaceText {
+  std::vector<MappingPoint> mapping;
   std::string status;
   std::string results;
 };
@@ -817,6 +829,22 @@ SurfaceText surfaceText(PF_InData* in) {
     std::int64_t solved = 0;
     std::vector<std::int64_t> uncertain;
     for (const store::OutputRecord& o : m.snapshot.outputs) {
+      if (o.required.size()>=2) {
+        const auto first=o.required[1].frame;
+        const bool between=o.required.size()>2 && o.required[2].role==store::Role::Source;
+        double source=static_cast<double>(first);
+        if (between) {
+          const std::string recipe(o.recipe.begin(),o.recipe.end());
+          auto at=recipe.find("\nfraction=");
+          if(at!=std::string::npos) {
+            double fraction=std::stod(recipe.substr(at+10));
+            if(fraction>=0 && fraction<=1) source+=(double(o.required[2].frame)-source)*fraction;
+          }
+        }
+        bool manual=std::any_of(m.snapshot.edits.pairs.begin(),m.snapshot.edits.pairs.end(),
+          [&](const auto& pair){return pair.first==o.frame;});
+        r.mapping.push_back({source,between,manual,o.state!=store::OutputState::Resolved});
+      }
       if (o.state == store::OutputState::Resolved)
         ++solved;
       else
@@ -849,7 +877,7 @@ std::wstring utf8ToWide(const std::string& s) {
 }
 
 // Draws one line of text into the row (window coordinates from PF_EffectWindowInfo). Every DRAWBOT object is released.
-void drawSurfaceText(PF_InData* in, const PF_EventExtra* ev, const std::string& text) {
+void drawSurfaceText(PF_InData* in, const PF_EventExtra* ev, const std::string& text, const std::vector<MappingPoint>* mapping=nullptr) {
   SuiteRef<PF_EffectCustomUISuite2> cui(in->pica_basicP, kPFEffectCustomUISuite, kPFEffectCustomUISuiteVersion2);
   SuiteRef<DRAWBOT_DrawbotSuite1> db(in->pica_basicP, kDRAWBOT_DrawSuite, kDRAWBOT_DrawSuite_Version1);
   SuiteRef<DRAWBOT_SupplierSuite1> sup(in->pica_basicP, kDRAWBOT_SupplierSuite, kDRAWBOT_SupplierSuite_Version1);
@@ -880,6 +908,21 @@ void drawSurfaceText(PF_InData* in, const PF_EventExtra* ev, const std::string& 
   if (surf->DrawString(surfRef, brush, font, reinterpret_cast<const A_UTF16Char*>(w.c_str()), &origin, kDRAWBOT_TextAlignment_Left,
                        kDRAWBOT_TextTruncation_PathEllipsis, width) != 0)
     refuse("DRAWBOT could not draw the Motion Align 2 row");
+  if(!mapping || mapping->empty() || r.bottom-r.top<60) return;
+  const auto& points=*mapping;
+  const auto range=std::minmax_element(points.begin(),points.end(),[](auto& a,auto& b){return a.source<b.source;});
+  const double low=range.first->source, span=std::max(1.0,range.second->source-low);
+  const float dx=width/points.size(), y=float(r.bottom)-15.f;
+  const DRAWBOT_ColorRGBA direct{.23f,.84f,.77f,1}, synth{.4f,.68f,1,1}, pin{1,.72f,.24f,1}, warn{1,.4f,.48f,1};
+  for(std::size_t i=0;i<points.size();++i) {
+    auto& p=points[i];
+    const auto& color=p.manual?pin:p.uncertain?warn:p.between?synth:direct;
+    float x=origin.x+i*dx;
+    DRAWBOT_RectF32 dot{x,y-6-float((p.source-low)/span)*30,std::max(1.f,dx),2};
+    DRAWBOT_RectF32 bar{x,y,std::max(1.f,dx-1),9};
+    surf->PaintRect(surfRef,&color,&dot);
+    surf->PaintRect(surfRef,&color,&bar);
+  }
 }
 
 // PF_Cmd_EVENT. Only PF_Event_DRAW on the Status and Results rows is handled; errors are shown in the row, never thrown
@@ -893,7 +936,7 @@ PF_Err handleEvent(PF_InData* in, PF_OutData* out, void* extra) {
   captureIdentity(in);  // section B: identifiers and Follow visibility, disposed before the draw
   try {
     const SurfaceText t = surfaceText(in);
-    drawSurfaceText(in, e, index == ma2::kParamStatus ? t.status : t.results);
+    drawSurfaceText(in, e, index == ma2::kParamStatus ? t.status : t.results, index==ma2::kParamStatus ? &t.mapping : nullptr);
     e->evt_out_flags |= PF_EO_HANDLED_EVENT;
   } catch (const std::exception& ex) {
     try {
@@ -1561,6 +1604,7 @@ class AeFrameReader : public perf::FrameReader {
 
 // The effect instance found again from the captured identity (project -> comp -> layer -> effect with this Detect cuts stream).
 struct Reacquired {
+  A_long index = 0;
   AEGP_LayerH layer = nullptr;
   AEGP_CompH comp = nullptr;
   AEGP_EffectRefH effect = nullptr;
@@ -1634,6 +1678,7 @@ Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
     ck(stream->AEGP_GetUniqueStreamID(st, &sid), "AEGP_GetUniqueStreamID");
     if (sid != u.detectCutsStreamId) continue;
     if (found.effect) refuse("more than one Motion Align 2 effect matches this instance; Analyse refused as ambiguous");
+    found.index = ei;
     found.effect = eh;
     eh = nullptr;
   }
@@ -1787,7 +1832,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   AnalyzeProgress progress(in);
   progress.pump(0, 1, true);
   RoleTime tg = resolveRole(in->pica_basicP, targetLayer, "target");
-  const bool direct=opt.followPerformance && (opt.sampling==ma2::kSamplingRifeCpu || opt.sampling==ma2::kSamplingRifeCuda);
+  const bool direct=opt.followPerformance && (opt.sampling==ma2::kSamplingRifeCpu || opt.sampling==ma2::kSamplingRifeCuda || opt.sampling==ma2::kSamplingFfmpeg);
   RoleTime sg = resolveRole(in->pica_basicP, re.layer, "source",direct);
   if (tg.compItemId != sg.compItemId) refuse("the Target layer belongs to another composition");
 
@@ -1828,9 +1873,9 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     request.fastBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
   }
   request.settings.detectCuts = opt.detectCuts;
-  if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingWhole)
+  if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingFfmpeg)
     refuse("Choose a supported sampling method.");
-  request.sampleFast = opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda;
+  request.sampleFast = opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda || opt.sampling == ma2::kSamplingFfmpeg;
   request.settings.wholeFrames = opt.sampling == ma2::kSamplingWhole ||
                                  (opt.sampling == ma2::kSamplingAuto && opt.keepWhole);
   request.settings.matchMask = false;
@@ -1839,7 +1884,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   request.settings.performance.priority = opt.priority == ma2::kPriorityLips ? perf::Priority::Lips : perf::Priority::Face;
   for (const auto& p : opt.pairs) request.settings.performance.anchors.push_back(perf::Anchor{p.first, p.second});
   if (opt.followPerformance && opt.holdEnabled) request.settings.performance.holdAfter = opt.holdFrame;
-  request.settings.performance.sampling = opt.sampling == ma2::kSamplingRifeCuda   ? perf::Sampling::RifeCuda
+  request.settings.performance.sampling = opt.sampling == ma2::kSamplingFfmpeg ? perf::Sampling::Ffmpeg
+                                          : opt.sampling == ma2::kSamplingRifeCuda   ? perf::Sampling::RifeCuda
                                           : opt.sampling == ma2::kSamplingRifeCpu ? perf::Sampling::RifeCpu
                                                                                   : perf::Sampling::Whole;
   request.target = targetT;
@@ -1954,6 +2000,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     // The Source frames and saved slots this row's render actually reads (engine/perf/Reconstruction.cpp renderRow):
     // a fractional row resolves its Hold alias to the active row, Direct reads exactly its one donor, Between reads
     // both Source proof frames plus its own slot payload. No unrelated donor or slot is declared for this row.
+    double fraction = r.method==2 ? 1-r.weight : 0;
     std::vector<std::int64_t> donorOrdinals;
     std::vector<std::uint32_t> rowSlots;
     if (!analysis.sampled) {
@@ -1976,6 +2023,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
         const perf::Slot& sampleSlot = analysis.samples.slots[sample.index];
         donorOrdinals.push_back(sampleSlot.proof[0].graph);
         donorOrdinals.push_back(sampleSlot.proof[1].graph);
+        std::memcpy(&fraction,&sampleSlot.fractionBits,sizeof fraction);
         rowSlots.push_back(sample.index);
       } else {
         refuse("internal: the analysis sample operation is not supported");
@@ -1988,6 +2036,10 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     const Q endQ = qAdd(qFromTime(cs), tg.fd);
     std::ostringstream recipe;
     recipe << "start=" << cs.value << "/" << cs.scale << "\n";
+    recipe.imbue(std::locale::classic());
+    recipe.precision(17);
+    recipe << "fraction=" << fraction << "\n";
+    if (analysis.sampled) recipe << "source-format=1\n";
     recipe << "end=" << endQ.n << "/" << endQ.d << "\n";
     recipe << "target=" << encodeMeta(frameMeta(tg, r.targetFrame)) << "\n";
     for (const std::int64_t ordinal : donorOrdinals) {
@@ -2171,6 +2223,7 @@ struct DonorPlan {
   ma::FrameMeta meta;
 };
 struct RenderPlan {
+  bool sourceFormat = false;
   store::Manifest active;                 // the parsed active snapshot (immutable)
   store::OutputRecord row;                // the matched Target row
   ma::FrameMeta targetMeta;               // saved Target metadata for the row
@@ -2264,7 +2317,9 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
   }
 
   const PF_LRect rq = x->input->output_request.rect;
-  const PF_LRect full = match ? nativeRect(targetMeta) : PF_LRect{0, 0, in->width, in->height};
+  if (match && !plan->donors.empty())
+    plan->sourceFormat = std::string(match->recipe.begin(),match->recipe.end()).find("\nsource-format=1\n")!=std::string::npos;
+  const PF_LRect full = match ? nativeRect(plan->sourceFormat ? plan->donors.front().meta : targetMeta) : PF_LRect{0, 0, in->width, in->height};
   PF_LRect res;
   res.left = std::max<A_long>(rq.left, full.left);
   res.top = std::max<A_long>(rq.top, full.top);
@@ -2520,6 +2575,7 @@ PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
   identity.metas[store::InputKey{store::Role::Target, plan->row.frame, "main"}] = plan->targetMeta;
 
   perf::RenderSources sources;
+  sources.sourceFormat=plan->sourceFormat;
   sources.reader = &engineReader;
   sources.identity = &identity;
   sources.slots = &slots;
@@ -2557,9 +2613,18 @@ PF_Err globalSetup(PF_InData* in, PF_OutData* out) {
   return PF_Err_NONE;
 }
 
+#include "ExportRetime.inl"
 PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
   const PF_UserChangedParamExtra* ux = static_cast<const PF_UserChangedParamExtra*>(extra);
   if (!ux) return PF_Err_NONE;
+  if (ux->param_index == ma2::kParamExport) {
+    try {
+      SuiteRef<PF_HandleSuite1> hs(in->pica_basicP,kPFHandleSuite,kPFHandleSuiteVersion1);
+      if (!hs) refuse("Missing handle suite");
+      exportRetime(in,readUi(hs.get(),static_cast<PF_Handle>(in->sequence_data)));
+    } catch (const std::exception& e) { setMessage(out,e.what()); }
+    return PF_Err_NONE;
+  }
   if (ux->param_index == ma2::kParamAnalyze) {
     SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
     if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
