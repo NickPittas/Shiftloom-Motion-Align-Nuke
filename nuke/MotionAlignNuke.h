@@ -118,6 +118,7 @@ public:
     bool haveHash = false;
     std::uint64_t hash = 0;
     HostRange range;
+    Rational par;
     std::int64_t width = 0, height = 0;
   };
   Probe probe(int opInput, std::int64_t frame, int view);

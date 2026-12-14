@@ -302,9 +302,12 @@ public:
     String_knob(f, &_status, "status", "Status");
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY);
     PyScript_knob(f, "node = nuke.thisNode()\ntarget = node.input(0)\nif target is not None and node.input(1) is not None:\n    nuke.execute(node, target.firstFrame(), target.firstFrame(), 1)\nelse:\n    node['status'].setValue('Connect Target and Source before analysing.')\n", "analyze", "Analyze");
+    SetFlags(f, Knob::STARTLINE);
+    Tooltip(f, "Connect the original clip to Target and the clip to retime to Source. Analyze the full Target range, then select an output range. A successful solve replaces the saved mapping.");
     Button(f, "abort", "Abort");
+    Tooltip(f, "Stop this analysis and keep the last saved mapping.");
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
-    SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Off (default): each of Target and Source is analysed as one single shot. On: shot cuts are detected automatically in both. Used by the next Analyze; an existing result is not changed.");
     Bool_knob(f, &_wholeFrames, "whole_frames", "Keep whole Source frames");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
@@ -343,7 +346,9 @@ public:
   // Exactly one capture per execution. The trigger time never selects a
   // subset of the solve, even if the host requests extra frames or views.
   ExecMode execFrameMode() override { return WriteMany; }
-  ExecMode execViewMode() override { return WriteMany; }
+  // Nuke rejects WriteMany when the requested view set differs from a
+  // writer's declared views. This is a non-writer using Nuke's requested views.
+  ExecMode execViewMode() override { return WriteAny; }
   unsigned getFrameProgress() const override { return _percent.load(); }
   bool isWrite() const override { return false; }
 
@@ -431,7 +436,8 @@ public:
         std::string why;
         if (!mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
       }
-      auto selected = views();
+      auto selected = viewsToExecute();
+      if (selected.empty()) selected = views();
       if (selected.empty()) selected.insert(outputContext().view());
       _viewCount = selected.size();
       _viewIndex = 0;
@@ -603,6 +609,19 @@ private:
     ViewJob& vj = _views[view];
     vj.view = view;
     vj.viewName = OutputContext::viewname(view);
+    const auto geometry = [](const mn::HostFrameAcquirer::Probe& p) {
+      ma::FrameMeta m{};
+      m.format[2] = p.width;
+      m.format[3] = p.height;
+      m.par = p.par;
+      return m;
+    };
+    ma::FrameMeta targetGeometry, sourceGeometry;
+    const auto checkFormat = [](const ma::FrameMeta& actual, const ma::FrameMeta& expected) {
+      if (actual.format[2] != expected.format[2] || actual.format[3] != expected.format[3] ||
+          actual.par.num != expected.par.num || actual.par.den != expected.par.den)
+        throw mn::HostAcquireError("Input format changed. Use Reformat to keep the format fixed throughout the shot.");
+    };
     {
       const auto trigger = outputContext().frame();
       if (!std::isfinite(trigger) || trigger < INT_MIN || trigger > INT_MAX || trigger != std::floor(trigger))
@@ -617,6 +636,14 @@ private:
       const auto sp = acq.probe(1, source.first, view);
       if (source.first != sp.range.first || source.last != sp.range.last)
         throw mn::HostAcquireError("The Source frame range changed during analysis.");
+      // Use the renderer's exact pixel-aspect rule before reserving or solving.
+      targetGeometry = geometry(tp);
+      sourceGeometry = geometry(sp);
+      try {
+        (void)ma::makeGeometry(targetGeometry, sourceGeometry);
+      } catch (const ma::GeometryError& e) {
+        throw mn::HostAcquireError(std::string("Use Reformat to match Source and Target before Analyze. ") + e.what());
+      }
       vj.sourceRange = source;
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
@@ -680,6 +707,7 @@ private:
         req.q.color = _color.color;
         req.q.frameBuffer = &_frameBuffer;
         const mn::AcquiredFrame af = acq.acquire(req);
+        checkFormat(af.meta, sourceGeometry);
         vj.source.add(af);
         vj.sourceMeta.push_back(af.meta);
         viewProgress(0.4 * static_cast<double>(idx + 1) / total);
@@ -699,6 +727,7 @@ private:
       req.q.color = _color.color;
       req.q.frameBuffer = &_frameBuffer;
       const mn::AcquiredFrame af = acq.acquire(req);
+      checkFormat(af.meta, targetGeometry);
       vj.target.add(af);
       vj.targetMeta.push_back(af.meta);
       if (vj.maskWired) {
@@ -853,7 +882,7 @@ private:
     emitFraction(1.0);
   }
 
-  std::string _status = "Target shown until the first successful analysis";
+  std::string _status = "Connect Target and Source, then click Analyze.";
   std::string _recipe, _pairs, _runPairs;
   int _rangeMode = 1, _rangeStart = 1, _rangeEnd = 100;
   bool _detectCuts = false;     // saved knob; Nuke default is one single shot

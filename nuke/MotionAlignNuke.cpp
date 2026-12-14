@@ -196,6 +196,7 @@ HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t fram
   p.range.last = iop->last_frame();
   p.width = iop->format().width();
   p.height = iop->format().height();
+  p.par = exactPositiveRational(iop->format().pixel_aspect(), "pixel aspect");
   return p;
 }
 
@@ -1323,7 +1324,7 @@ void verifyFlaggedPixels(const RenderJob& job, bool isTarget, DD::Image::Iop* io
   if (got != digests[static_cast<std::size_t>(idx)]) {
     char b[96];
     std::snprintf(b, sizeof b, "saved graph hash 0x%016" PRIx64 ", live 0x%016" PRIx64, hashes[static_cast<std::size_t>(idx)], static_cast<std::uint64_t>(iop->hash().value()));
-    throw HostAcquireError(std::string(isTarget ? "Target" : "Source") + " frame " + std::to_string(frame) + " (" + b + "; saved pixel identity " + toHex(digests[static_cast<std::size_t>(idx)]) +
+    throw HostAcquireError(std::string(isTarget ? "Target" : "Source") + " frame " + std::to_string(frame) + " (host frame " + std::to_string(live.frame) + "; " + b + "; saved pixel identity " + toHex(digests[static_cast<std::size_t>(idx)]) +
                            ", live " + toHex(got) + "): pixels or geometry changed since the analysis; run Analyze again");
   }
   if (!job.record->fallbackLogged.exchange(true))
@@ -1343,9 +1344,8 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const 
   for (unsigned k = 0; k < e.nd; ++k) {
     if (!job.donor[k]) throw HostAcquireError("render: a Source donor input is unavailable");
     describeInput(job.donor[k], "source", e.donor[k].meta, alpha[k]);
-    if (e.donor[k].meta.frame != rc.donorFrame[k])
-      throw HostAcquireError("render: the Source donor context is frame " + std::to_string(e.donor[k].meta.frame) + " but the analysis selected frame " +
-                             std::to_string(rc.donorFrame[k]) + "; run Analyze again");
+    if (e.donor[k].meta.frame != rc.donorFrame[k] && !(mismatch & (2u << k)))
+      throw HostAcquireError("Source context changed during render");
   }
   if (e.nd == 2 && e.donor[0].meta.channels != e.donor[1].meta.channels)
     throw HostAcquireError("render: the two Source donors have different channel sets (RGB vs RGBA); mixed donors are refused");
@@ -1462,12 +1462,15 @@ unsigned verifyLiveBindings(const RenderJob& job) {
   auto check = [&](DD::Image::Iop* i, const std::vector<std::uint64_t>& saved, const std::vector<Digest>& digests, std::int64_t first, std::int64_t frame, const char* what, unsigned bit) {
     if (!i) throw HostAcquireError(std::string("render: the ") + what + " input is not connected");
     i->validate(true);
-    if (i->outputContext().frame() != static_cast<double>(frame) || i->outputContext().view() != job.outView)
+    const double actual = i->outputContext().frame();
+    if (!std::isfinite(actual) || actual != std::floor(actual) || i->outputContext().view() != job.outView)
       throw HostAcquireError(std::string("Unexpected ") + what + " frame or view. Check the upstream timing.");
     const std::int64_t idx = frame - first;
     if (idx < 0 || idx >= static_cast<std::int64_t>(saved.size())) throw HostAcquireError(std::string("the ") + what + " frame " + std::to_string(frame) + " is outside the analysed range; run Analyze again");
     if (!i->haveHash()) throw HostAcquireError(std::string("the ") + what + " input has no usable hash; the analysis cannot be validated");
-    if (i->hash().value() != saved[static_cast<std::size_t>(idx)]) {
+    // A representative Op can carry a different time even for identical
+    // output. Require a full saved-frame digest before using those pixels.
+    if (actual != static_cast<double>(frame) || i->hash().value() != saved[static_cast<std::size_t>(idx)]) {
       if (digests.size() != saved.size() || digests.empty())  // v2: no pixel identity to fall back on
         throw HostAcquireError(std::string("the ") + what + " changed since the analysis at frame " + std::to_string(frame) + "; run Analyze again");
       mask |= bit;  // v3: the render proves the live pixels equal the saved digest
@@ -1485,6 +1488,7 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
   const FastRecipe& rcp = *job.recipe;
   std::string key = job.nodeKey + "|" + job.record->id + "|" + std::to_string(job.outFrame) + "|" + std::to_string(job.outView) + "|t" + std::to_string(job.target->hash().value());
   for (unsigned k = 0; k < (rcp.method == FastMethod::DoubleWarp ? 2u : 1u); ++k) key += "|d" + std::to_string(rcp.donorFrame[k]) + ":" + std::to_string(job.donor[k]->hash().value());
+  key += "|verify" + std::to_string(mismatch);
   std::shared_ptr<FrameEntry> entry;
   for (;;) {
     if (cancelled && cancelled()) throw Cancelled{};
