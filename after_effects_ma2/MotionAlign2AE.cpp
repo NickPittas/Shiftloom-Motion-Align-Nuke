@@ -1429,12 +1429,38 @@ class SampleSlots : public perf::SlotStore {
 };
 
 // Reads one native frame of a role through the AEGP render chain. Receipts are checked in on every path. UI thread only.
+// Request project precision for both roles. Hash the same precision
+// during analysis and the independent publication pass, without rounding it.
+struct ProjectPrecision {
+  AEGP_ProjectH project;
+  AEGP_WorldType world;
+};
+
+ProjectPrecision projectPrecision(SPBasicSuite* basic) {
+  SuiteRef<AEGP_ProjSuite6> suite(basic, kAEGPProjSuite, kAEGPProjSuiteVersion6);
+  if (!suite) refuse("the project suite is unavailable");
+  A_long count = 0;
+  ck(suite->AEGP_GetNumProjects(&count), "AEGP_GetNumProjects");
+  if (count != 1) refuse("Analyse requires one open project");
+  AEGP_ProjectH project = nullptr;
+  ck(suite->AEGP_GetProjectByIndex(0, &project), "AEGP_GetProjectByIndex");
+  if (!project) refuse("the current project is unavailable");
+  AEGP_ProjBitDepth depth = AEGP_ProjBitDepth_NUM_VALID_DEPTHS;
+  ck(suite->AEGP_GetProjectBitDepth(project, &depth), "AEGP_GetProjectBitDepth");
+  switch (depth) {
+    case AEGP_ProjBitDepth_8: return {project, AEGP_WorldType_8};
+    case AEGP_ProjBitDepth_16: return {project, AEGP_WorldType_16};
+    case AEGP_ProjBitDepth_32: return {project, AEGP_WorldType_32};
+    default: refuse("unsupported project bit depth");
+  }
+}
+
 class AeFrameReader : public perf::FrameReader {
  public:
   std::uint64_t followLimit=0;
-  AeFrameReader(SPBasicSuite* basic, const RoleTime& target, const RoleTime& source, AEGP_EffectRefH effect, AnalyzeProgress& progress,
+  AeFrameReader(SPBasicSuite* basic, const RoleTime& target, const RoleTime& source, AEGP_EffectRefH effect, AEGP_WorldType precision, AnalyzeProgress& progress,
                 std::atomic<bool>& cancelFlag, std::atomic<std::uint64_t>& done, std::uint64_t total)
-      : basic_(basic), target_(target), source_(source), effect_(effect), progress_(progress), cancelFlag_(cancelFlag), done_(done), total_(total) {}
+      : basic_(basic), target_(target), source_(source), effect_(effect), precision_(precision), progress_(progress), cancelFlag_(cancelFlag), done_(done), total_(total) {}
 
   bool read(perf::Role role, std::int64_t frame, perf::Picture& out, std::string& error) override {
     try {
@@ -1465,7 +1491,7 @@ class AeFrameReader : public perf::FrameReader {
       } optsGuard{opts.get(), options};
 
       ck(opts->AEGP_SetTime(options, r.compTime[static_cast<std::size_t>(i)]), "AEGP_SetTime");
-      ck(opts->AEGP_SetWorldType(options, AEGP_WorldType_32), "AEGP_SetWorldType");
+      ck(opts->AEGP_SetWorldType(options, precision_), "AEGP_SetWorldType");
       ck(opts->AEGP_SetDownsampleFactor(options, 1, 1), "AEGP_SetDownsampleFactor");
 
       AEGP_FrameReceiptH receipt = nullptr;
@@ -1481,6 +1507,8 @@ class AeFrameReader : public perf::FrameReader {
       ck(render->AEGP_GetReceiptWorld(receipt, &worldH), "AEGP_GetReceiptWorld");
       AEGP_WorldType type = AEGP_WorldType_8;
       ck(world->AEGP_GetType(worldH, &type), "AEGP_GetType(world)");
+      if (type != precision_)
+        refuse(r.name + " frame " + std::to_string(frame) + " returned a different pixel depth from the project");
       A_long wl = 0, hl = 0;
       ck(world->AEGP_GetSize(worldH, &wl, &hl), "AEGP_GetSize(world)");
       if (static_cast<std::int64_t>(wl) != r.width || static_cast<std::int64_t>(hl) != r.height)
@@ -1524,6 +1552,7 @@ class AeFrameReader : public perf::FrameReader {
   const RoleTime& target_;
   const RoleTime& source_;
   AEGP_EffectRefH effect_;
+  const AEGP_WorldType precision_;
   AnalyzeProgress& progress_;
   std::atomic<bool>& cancelFlag_;
   std::atomic<std::uint64_t>& done_;
@@ -1693,6 +1722,12 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   if (in->downsample_x.num != in->downsample_x.den || in->downsample_y.num != in->downsample_y.den)
     refuse("the composition is not at Full resolution; set Resolution to Full before Analyse (the analysis needs native pixels)");
 
+  const auto precision = projectPrecision(in->pica_basicP);
+  const auto checkProject = [&] {
+    const auto now = projectPrecision(in->pica_basicP);
+    if (now.project != precision.project || now.world != precision.world)
+      throw store::StoreError(store::Code::InputsChanged, "Project or bit depth changed during Analyse.");
+  };
   const Reacquired re = reacquire(in->pica_basicP, ui);
   struct EffGuard {
     SPBasicSuite* basic;
@@ -1822,7 +1857,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   constexpr std::uint64_t solved = 7500;
   std::atomic<bool> cancelFlag{false};
   std::atomic<std::uint64_t> done{0};
-  AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
+  AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, precision.world, progress, cancelFlag, done, total);
   if(opt.followPerformance)reader.followLimit=request.followBudgetBytes;
   AeIdentity identity(tg, sg);
   store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
@@ -1984,7 +2019,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     const perf::Role role = key.role == store::Role::Target ? perf::Role::Target : perf::Role::Source;
     perf::Picture pic;
     std::string err;
-    AeFrameReader publishReader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
+    AeFrameReader publishReader(in->pica_basicP, tg, sg, re.effect, precision.world, progress, cancelFlag, done, total);
     publishReader.followLimit=reader.followLimit;
     if (!publishReader.read(role, key.frame, pic, err)) {
       if (cancelFlag.load()) throw Aborted();  // the read was refused by cancellation, not by the host
@@ -2003,6 +2038,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // time - because a layer whose interval or timing changed describes different inputs even when its pixels are
   // identical. The freshly resolved roles serve the publication reads below.
   const auto refreshRoles = [&] {
+    checkProject();
     AEGP_StreamValue2 val2;
     std::memset(&val2, 0, sizeof val2);
     AEGP_LayerParamStage stage2 = AEGP_LayerParamStage_SOURCE;
@@ -2058,6 +2094,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   callbacks.cancelled = [&]() {
     pollCancel();
     if (cancelFlag.load()) return true;
+    checkProject();
     // The host can dispatch pixel edits even after the last digest read.
     // The SDK timestamp covers render-affecting changes across the project.
     AEGP_TimeStamp now{};
