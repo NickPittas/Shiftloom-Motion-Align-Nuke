@@ -75,8 +75,6 @@ struct ViewJob {
   std::vector<std::uint8_t> targetQ, sourceQ;
   mn::HostRoleCapture target, source;
   std::uint64_t scratchFloats = 0, maskFloats = 0;
-  bool sourceDone = false;
-  bool solved = false;
   // Match mask (optional): wiring snapshot at the first frame of this view, one 640x360 top-down uint8 plane per Target ordinal
   // (borrowed by fastSolve, freed right after), and the per-ordinal graph hash rechecked before publication.
   bool maskWired = false;
@@ -303,7 +301,7 @@ public:
     Tab_knob(f, "Motion Align");
     String_knob(f, &_status, "status", "Status");
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY);
-    PyScript_knob(f, "node = nuke.thisNode()\ntarget = node.input(0)\nif target is not None and node.input(1) is not None:\n    nuke.execute(node, target.firstFrame(), target.lastFrame(), 1)\nelse:\n    node['status'].setValue('Connect Target and Source before analysing.')\n", "analyze", "Analyze");
+    PyScript_knob(f, "node = nuke.thisNode()\ntarget = node.input(0)\nif target is not None and node.input(1) is not None:\n    nuke.execute(node, target.firstFrame(), target.firstFrame(), 1)\nelse:\n    node['status'].setValue('Connect Target and Source before analysing.')\n", "analyze", "Analyze");
     Button(f, "abort", "Abort");
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
@@ -342,11 +340,17 @@ public:
   Executable* executable() override { return this; }
   // Nuke owns execute() scheduling. No knob writes or Qt access there.
   bool isExecuteThreadSafe() const override { return true; }
+  // Exactly one capture per execution. The trigger time never selects a
+  // subset of the solve, even if the host requests extra frames or views.
+  ExecMode execFrameMode() override { return WriteMany; }
+  ExecMode execViewMode() override { return WriteMany; }
+  unsigned getFrameProgress() const override { return _percent.load(); }
   bool isWrite() const override { return false; }
 
   void beginExecuting() override {
     Executable::beginExecuting();
-    _cancel.store(false);
+    _started.store(false);
+    _percent.store(0);
     _startEpoch = owner()._cancelEpoch.load();
     _ended = false;  // a new execution: the cancel/failure terminal state of a previous one no longer applies
     _views.clear();
@@ -417,9 +421,7 @@ public:
   }
 
   void execute() override {
-    std::unique_lock<std::mutex> lock(_stepMutex, std::try_to_lock);
-    if (!lock.owns_lock()) { _cancel.store(true); return; }
-    if (_ended) return;
+    if (_started.exchange(true)) return;
     try {
       if (Thread::OnMainThread()) throw mn::HostAcquireError("Nuke scheduled analysis on the UI thread. Choose a background-capable render.");
       if (!_startError.empty()) throw mn::HostAcquireError(_startError);
@@ -429,7 +431,16 @@ public:
         std::string why;
         if (!mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
       }
-      step();
+      auto selected = views();
+      if (selected.empty()) selected.insert(outputContext().view());
+      _viewCount = selected.size();
+      _viewIndex = 0;
+      for (int view : selected) {
+        if (cancelled()) throw ma::Cancelled{};
+        solveView(view);
+        ++_viewIndex;
+      }
+      stageRecord();
       return;
     } catch (const ma::Cancelled&) {
       _outcome = "Cancelled. Previous result unchanged.";
@@ -569,32 +580,34 @@ private:
     return k->get<T>(&outputContext());
   }
 
-  bool stopRequested() const { return _cancel.load() || owner()._cancelEpoch.load() != _startEpoch; }
+  bool stopRequested() const { return owner()._cancelEpoch.load() != _startEpoch; }
   bool cancelled() const { return stopRequested() || aborted(); }
 
   // Monotonic: the bar never moves backwards (also across views).
   void emitFraction(double f) {
     if (f > _lastFraction) {
       _lastFraction = f;
+      _percent.store(static_cast<unsigned>(f * 100));
       progressFraction(f);
     }
   }
 
-  void step() {
-    if (!_acq) throw mn::HostAcquireError("analysis was not started");
-    const OutputContext& oc = outputContext();
-    const int view = oc.view();
-    const double fd = oc.frame();
-    if (fd != std::floor(fd)) throw mn::HostAcquireError("analysis frames must be integral");
-    const std::int64_t frame = static_cast<std::int64_t>(fd);
+  void viewProgress(double fraction) {
+    emitFraction((0.9 * _viewIndex + fraction) / _viewCount);
+  }
 
+  void solveView(int view) {
+    if (!_acq) throw mn::HostAcquireError("analysis was not started");
     ViewJob& vj = _views[view];
-    if (vj.targetRange.count() == 0) {
-      vj.view = view;
-      vj.viewName = OutputContext::viewname(view);
-      vj.targetRange = _acq->rangeOf(0, frame, view);
+    vj.view = view;
+    vj.viewName = OutputContext::viewname(view);
+    {
+      const auto trigger = outputContext().frame();
+      if (!std::isfinite(trigger) || trigger < INT_MIN || trigger > INT_MAX)
+        throw mn::HostAcquireError("invalid analysis context");
+      vj.targetRange = _acq->rangeOf(0, static_cast<int>(trigger), view);
+      const auto frame = vj.targetRange.first;
       vj.sourceRange = _acq->rangeOf(1, frame, view);
-      if (frame != vj.targetRange.first) throw mn::HostAcquireError("analysis must run over the whole Target range starting at its first frame");
       const mn::HostFrameAcquirer::Probe tp = _acq->probe(0, frame, view);
       const mn::HostFrameAcquirer::Probe sp = _acq->probe(1, frame, view);
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
@@ -639,13 +652,13 @@ private:
     const std::int64_t scount = vj.sourceRange.count();
     const double total = static_cast<double>(tcount + scount);
 
-    // Bound the reused conversion storage even when views interleave.
+    // Bound the conversion buffer for this view.
     // Release before growing, and check every real frame against admission.
     if (_frameBuffer.capacity() != vj.scratchFloats) {
       std::vector<float>().swap(_frameBuffer);
       _frameBuffer.reserve(vj.scratchFloats);
     }
-    if (!vj.sourceDone) {
+    {
       progressMessage("Reading Source frames");
       for (std::int64_t f = vj.sourceRange.first; f <= vj.sourceRange.last; ++f) {
         const std::int64_t idx = f - vj.sourceRange.first;
@@ -661,14 +674,12 @@ private:
         const mn::AcquiredFrame af = _acq->acquire(req);
         vj.source.add(af);
         vj.sourceMeta.push_back(af.meta);
-        emitFraction(0.4 * static_cast<double>(idx + 1) / total);
+        viewProgress(0.4 * static_cast<double>(idx + 1) / total);
       }
-      vj.sourceDone = true;
     }
-    if (frame != vj.targetRange.first + static_cast<std::int64_t>(vj.target.frames.size()))
-      throw mn::HostAcquireError("Target frames must be analysed once each in ascending order");
-    progressMessage("Reading Target frame %d", static_cast<int>(frame));
-    {
+    for (std::int64_t frame = vj.targetRange.first; frame <= vj.targetRange.last; ++frame) {
+      if (cancelled()) throw ma::Cancelled{};
+      progressMessage("Reading Target frame %d", static_cast<int>(frame));
       const std::int64_t idx = frame - vj.targetRange.first;
       mn::HostFrameRequest req;
       req.isTarget = true;
@@ -688,9 +699,9 @@ private:
             _acq->acquireMask(af.meta, frame, view, _frameBuffer, vj.maskFloats, vj.targetMask.data() + static_cast<std::size_t>(idx) * ma::kFastTimingMaskBytes);
         vj.maskHash.push_back(mf.hash);
       }
-      emitFraction(0.4 * static_cast<double>(scount + idx + 1) / total);
+      viewProgress(0.4 * static_cast<double>(scount + idx + 1) / total);
     }
-    if (static_cast<std::int64_t>(vj.target.frames.size()) < tcount) return;
+
 
     // ---- whole range captured for this view: solve --------------------------------------------------------------
     progressMessage("Preparing the solve");
@@ -737,7 +748,7 @@ private:
         if (const char* label = solveStageLabel(st)) progressMessage("%s", label);
       }
       const std::uint64_t d = std::min(prog.done.load(std::memory_order_relaxed), solveUnits);
-      emitFraction(0.4 + 0.5 * static_cast<double>(d) / static_cast<double>(solveUnits));  // real cumulative units, ends at 0.9, never 100%
+      viewProgress(0.4 + 0.5 * static_cast<double>(d) / static_cast<double>(solveUnits));  // real cumulative units, ends at 0.9, never 100%
       return cancelled();
     }, [&]() { r = ma::fastSolve(ti, si, opt); });
     _solveSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tSolve0).count();
@@ -749,20 +760,10 @@ private:
     }
     if (!r.timing.empty() && static_cast<std::int64_t>(r.timing.size()) != tcount) throw mn::HostAcquireError("the solver returned incomplete timing data");
     vj.result = std::move(r);
-    vj.solved = true;
     vj.targetMask = std::vector<std::uint8_t>();
     vj.targetQ = std::vector<std::uint8_t>();
     vj.sourceQ = std::vector<std::uint8_t>();
-    emitFraction(0.9);
-
-    const std::set<int>& expected = views();
-    bool all = !expected.empty() ? true : (_views.size() == 1);
-    for (int v : expected) {
-      auto it = _views.find(v);
-      if (it == _views.end() || !it->second.solved) all = false;
-    }
-    if (!all) return;
-    stageRecord();
+    viewProgress(0.9);
   }
 
   // Stage a verified record for endExecuting. Never mutate the DAG from execute().
@@ -854,7 +855,9 @@ private:
   bool _runWholeFrames = false;  // snapshot taken at beginExecuting
   std::atomic<std::uint64_t> _cancelEpoch{0};
   std::uint64_t _startEpoch = 0;
-  std::atomic<bool> _cancel{false};
+  std::atomic<bool> _started{false};
+  std::atomic<unsigned> _percent{0};
+  std::size_t _viewCount = 1, _viewIndex = 0;
   mutable std::atomic<bool> _analyzing{false};
   std::unique_ptr<mn::HostFrameAcquirer> _acq;
   mn::HostTimers _timers;
@@ -866,7 +869,6 @@ private:
   std::map<int, ViewJob> _views;
   std::vector<float> _frameBuffer;
   mn::AnalysisColorBinding _color;
-  std::mutex _stepMutex;
   bool _ownsCapture = false;
   std::uint64_t _revision = 0;
   std::string _readyText, _outcome, _startError;
