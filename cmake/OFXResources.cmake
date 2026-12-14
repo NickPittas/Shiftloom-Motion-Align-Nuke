@@ -47,7 +47,7 @@ function(shiftloom_ofx_stage_tools target bundle_dir)
     set(_src "${SHIFTLOOM_OFX_TOOLS_DIR}/${_script}")
     # The OFX RIFE client uses f32-extended-1. Pin its matching worker independently of the app.
     if(_script STREQUAL "rife_worker.py")
-      set(_src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../ofx/common/rife_worker.py")
+      set(_src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../framerepair/rife_worker.py")
     endif()
     set(_dst "${_res_dir}/${_script}")
     if(NOT EXISTS "${_src}")

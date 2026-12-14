@@ -2,12 +2,10 @@
 #
 # Included by cmake/AfterEffectsFrameRepair.cmake and cmake/AfterEffectsMotionAlign2.cmake.
 #
-# SHIFTLOOM_AE_TOOLS_DIR: a directory supplied by the separate build owner that holds the bundled runtime worker
-# scripts: rife_worker.py (Frame Repair, staged beside its .aex), and rife_worker.py, motion_align_face.py and
-# motion-align-face-lock.txt (Motion Align 2, staged under tools/ beside its .aex). It is an explicit input only;
-# no application or developer path is hardcoded here and nothing is copied into git. Empty (the default) builds
-# the .aex without staged worker scripts and prints a warning, so a source-only checkout still compiles. Such a
-# build is NOT a packaged effect. When the directory IS supplied, a missing script is a hard configure error.
+# SHIFTLOOM_AE_TOOLS_DIR enables packaging and supplies the face worker and lock.
+# Rife.cpp uses the shared plug-in worker bundled with its sources. The app
+# worker uses another transport and cannot be substituted by basename.
+# An empty tools directory setting selects a compile-only build.
 #
 # Staging copies each script exactly (verbatim original bytes) beside/under the target's .aex output directory
 # with copy_if_different. The copy is tracked as an OUTPUT of a custom command that depends on the source script,
@@ -18,7 +16,7 @@
 include_guard(GLOBAL)
 
 set(SHIFTLOOM_AE_TOOLS_DIR "" CACHE PATH
-  "Directory with the AE worker scripts (rife_worker.py; plus motion_align_face.py and motion-align-face-lock.txt for Motion Align 2). Empty = no staging (compile-only).")
+  "Directory with motion_align_face.py and motion-align-face-lock.txt for Motion Align 2. Empty = no staging (compile-only).")
 
 # shiftloom_ae_set_output_dirs(<target> <aex_dir>)
 # Places the .aex directly in <aex_dir> for every configuration. Multi-config generators (Visual Studio) would
@@ -35,11 +33,7 @@ function(shiftloom_ae_set_output_dirs target aex_dir)
 endfunction()
 
 # shiftloom_ae_stage_tools(<target> <aex_dir> <script>...)
-# <script> is a path relative to <aex_dir> (e.g. rife_worker.py or tools/rife_worker.py); each script is copied
-# verbatim from ${SHIFTLOOM_AE_TOOLS_DIR}/<file name of script> to <aex_dir>/<script>. SHIFTLOOM_AE_TOOLS_DIR is a
-# flat directory: every script resides directly inside it under its file name, even when the staged relative path
-# carries a tools/ prefix (Motion Align 2 supplies tools/rife_worker.py while the directory already IS the tools
-# directory), so the source is resolved by file name only and the output keeps the full relative path.
+# Each staged path is relative to the AEX output directory.
 function(shiftloom_ae_stage_tools target aex_dir)
   set(_scripts ${ARGN})
   if(NOT SHIFTLOOM_AE_TOOLS_DIR)
@@ -55,11 +49,15 @@ function(shiftloom_ae_stage_tools target aex_dir)
   set(_outputs)
   foreach(_script IN LISTS _scripts)
     get_filename_component(_src_name "${_script}" NAME)
-    set(_src "${SHIFTLOOM_AE_TOOLS_DIR}/${_src_name}")
+    if(_src_name STREQUAL "rife_worker.py")
+      set(_src "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../framerepair/rife_worker.py")
+    else()
+      set(_src "${SHIFTLOOM_AE_TOOLS_DIR}/${_src_name}")
+    endif()
     set(_dst "${aex_dir}/${_script}")
     if(NOT EXISTS "${_src}")
       message(FATAL_ERROR
-        "${target}: required worker script is missing from SHIFTLOOM_AE_TOOLS_DIR: ${_src}")
+        "${target}: required worker script is missing: ${_src}")
     endif()
     get_filename_component(_dst_dir "${_dst}" DIRECTORY)
     add_custom_command(
