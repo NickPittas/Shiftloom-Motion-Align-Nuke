@@ -303,9 +303,7 @@ public:
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY);
     PyScript_knob(f, "node = nuke.thisNode()\ntarget = node.input(0)\nif target is not None and node.input(1) is not None:\n    nuke.execute(node, target.firstFrame(), target.firstFrame(), 1)\nelse:\n    node['status'].setValue('Connect Target and Source before analysing.')\n", "analyze", "Analyze");
     SetFlags(f, Knob::STARTLINE);
-    Tooltip(f, "Connect the original clip to Target and the clip to retime to Source. Analyze the full Target range, then select an output range. A successful solve replaces the saved mapping.");
-    Button(f, "abort", "Abort");
-    Tooltip(f, "Stop this analysis and keep the last saved mapping.");
+    Tooltip(f, "Connect the original clip to Target and the clip to retime to Source. Analyze the full Target range, then select an output range. Use Cancel in Nuke's Progress panel to stop and keep the previous mapping.");
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Off (default): each of Target and Source is analysed as one single shot. On: shot cuts are detected automatically in both. Used by the next Analyze; an existing result is not changed.");
@@ -331,11 +329,6 @@ public:
 
   int knob_changed(Knob* k) override {
     if (k == &Knob::showPanel && !_analyzing.load() && refreshStatusFromRecord()) return 1;  // Status rebuilt from the saved record
-    if (k && std::string(k->name()) == "abort") {
-      owner()._cancelEpoch.fetch_add(1);
-      // Job-local cancellation. Op::abort() would abort unrelated trees.
-      return 1;
-    }
     return Iop::knob_changed(k);
   }
 
@@ -356,7 +349,6 @@ public:
     Executable::beginExecuting();
     _started.store(false);
     _percent.store(0);
-    _startEpoch = owner()._cancelEpoch.load();
     _ended = false;  // a new execution: the cancel/failure terminal state of a previous one no longer applies
     _views.clear();
     _readyText.clear();
@@ -575,7 +567,7 @@ private:
 
   MotionAlignNuke& owner() const {
     // The NDK routes knob_changed to the first Op, even when Execute
-    // uses another Op for this node. Keep Abort scoped to that node.
+    // uses another Op for this node.
     return *static_cast<MotionAlignNuke*>(firstOp());
   }
 
@@ -585,8 +577,7 @@ private:
     return k->get<T>(&outputContext());
   }
 
-  bool stopRequested() const { return owner()._cancelEpoch.load() != _startEpoch; }
-  bool cancelled() const { return stopRequested() || aborted(); }
+  bool cancelled() const { return aborted(); }
 
   // Monotonic: the bar never moves backwards (also across views).
   void emitFraction(double f) {
@@ -604,7 +595,7 @@ private:
   void solveView(int view) {
     // Execute owns graph locks. Construct, use and destroy it inside
     // this execution callback, including on cancellation and exceptions.
-    mn::HostFrameAcquirer acq(this, [this]() { return stopRequested(); });
+    mn::HostFrameAcquirer acq(this);
     acq.setTimers(&_timers);
     ViewJob& vj = _views[view];
     vj.view = view;
@@ -889,8 +880,6 @@ private:
   bool _runDetectCuts = false;  // snapshot taken at beginExecuting
   bool _wholeFrames = false;     // saved knob "whole_frames": every Target frame becomes one whole Source frame
   bool _runWholeFrames = false;  // snapshot taken at beginExecuting
-  std::atomic<std::uint64_t> _cancelEpoch{0};
-  std::uint64_t _startEpoch = 0;
   std::atomic<bool> _started{false};
   std::atomic<unsigned> _percent{0};
   std::size_t _viewCount = 1, _viewIndex = 0;
