@@ -9,13 +9,13 @@
 //
 // Analyze (Executable): per Target frame, one native traversal of the generateOp-returned Iop feeds both the MA1E content
 // identity and the private 640x360 analysis plane (MotionAlignNuke.cpp). After the last Target frame the shared fastSolve runs;
-// before publication the graph hashes/range/geometry/policy/attempt token are rechecked (no second pixel read) and the
+// before publication the evaluated pixels, mask, graph hashes, range, geometry and settings are checked again and the
 // immutable record is published together with the saved automatic record knob. Abort, errors or an edit keep the previous
 // record untouched.
 //
 // Render: the recipe selects direct / single-warp / blend donors; selected fields are regenerated from the same Q conversion,
 // digest-verified, shared across rows of the active frame and sampled by the engine's native renderDecision. Output
-// channels follow the Source. Target passes through before the first solve. Corrupt records are errors.
+// channels follow the Source. Before the first solve no output channels are produced. Corrupt records are errors.
 
 static const char* const CLASS = "ShiftloomMotionAlign";
 static const char* const HELP =
@@ -79,7 +79,7 @@ struct ViewJob {
   // (borrowed by fastSolve, freed right after), and the per-ordinal graph hash rechecked before publication.
   bool maskWired = false;
   std::vector<std::uint8_t> targetMask;
-  std::vector<std::uint64_t> maskHash;
+  std::vector<mn::HostFrameAcquirer::MaskFrame> maskFrames;
   ma::FastSolveResult result;
 };
 
@@ -137,9 +137,6 @@ void runOnHelper(std::atomic<bool>& cancel, P&& pump, F&& work) {
 class MotionAlignNuke : public Iop, Executable {
 public:
   explicit MotionAlignNuke(Node* node) : Iop(node), Executable(this) {}
-  ~MotionAlignNuke() override {
-    if (_ownsCapture) captureBusy.clear();
-  }
 
   // Three visible node inputs; the third (Match mask) is optional (inputs from optional_input() up to minimum_inputs() are drawn optional).
   int minimum_inputs() const override { return 3; }
@@ -353,6 +350,7 @@ public:
     _views.clear();
     _readyText.clear();
     _outcome.clear();
+    _runLifetime.reset();
     _revision = 0;
     _startError.clear();
     if (!Thread::OnMainThread()) _startError = "Analysis setup requires the Nuke main thread.";
@@ -371,6 +369,8 @@ public:
     _lastFraction = 0.0;
     if (_startError.empty()) {
       try {
+        _runLifetime = owner()._lifetime;
+        _runGeneration = _runLifetime->load();
         _revision = nodeEditVersionHash().value();
         _runDetectCuts = live<bool>("detect_cuts");
         _runWholeFrames = live<bool>("whole_frames");
@@ -383,8 +383,11 @@ public:
   void endExecuting() override {
     // All pixel work, verification and serialization have finished. Only
     // this lifecycle callback can publish. Never retain a host pointer.
-    _analyzing.store(false);
-    if (Thread::OnMainThread()) {
+    if (!_analyzing.exchange(false)) return;
+    if (detached()) {
+      // The node was removed during capture. Do not look up or write knobs.
+      _readyText.clear();
+    } else if (Thread::OnMainThread()) {
       try {
         if (cancelled()) _outcome = "Cancelled. Previous result unchanged.";
         else if (!_readyText.empty() && !_ended) {
@@ -411,7 +414,6 @@ public:
     }
     std::string().swap(_readyText);
     cleanup();
-    if (_ownsCapture) { captureBusy.clear(); _ownsCapture = false; }
     Executable::endExecuting();
   }
 
@@ -422,12 +424,18 @@ public:
     try {
       if (Thread::OnMainThread()) throw mn::HostAcquireError("Nuke scheduled analysis on the UI thread. Choose a background-capable render.");
       if (!_startError.empty()) throw mn::HostAcquireError(_startError);
-      if (!_ownsCapture) {
-        if (captureBusy.test_and_set()) throw mn::HostAcquireError("Another Motion Align analysis is running.");
-        _ownsCapture = true;
-        std::string why;
-        if (!mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
-      }
+      if (captureBusy.test_and_set()) throw mn::HostAcquireError("Another Motion Align analysis is running.");
+      // Keep the permit and all large buffers local to this callback. The
+      // host may discard the Op without calling endExecuting after a cancel.
+      struct ReleaseCapture {
+        MotionAlignNuke& op;
+        ~ReleaseCapture() {
+          op.releaseInputs();
+          captureBusy.clear();
+        }
+      } release{*this};
+      std::string why;
+      if (!mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
       auto selected = viewsToExecute();
       if (selected.empty()) selected = views();
       if (selected.empty()) selected.insert(outputContext().view());
@@ -561,6 +569,10 @@ private:
 
   void cleanup() {
     _ended = true;  // terminal for this execution (cancel or diagnosed failure); cleared only by the next beginExecuting()
+    releaseInputs();
+  }
+
+  void releaseInputs() noexcept {
     _views.clear();
     _frameBuffer = std::vector<float>();
   }
@@ -577,7 +589,8 @@ private:
     return k->get<T>(&outputContext());
   }
 
-  bool cancelled() const { return aborted(); }
+  bool detached() const { return _runLifetime && _runLifetime->load() != _runGeneration; }
+  bool cancelled() const { return detached() || aborted(); }
 
   // Monotonic: the bar never moves backwards (also across views).
   void emitFraction(double f) {
@@ -589,13 +602,13 @@ private:
   }
 
   void viewProgress(double fraction) {
-    emitFraction((0.9 * _viewIndex + fraction) / _viewCount);
+    emitFraction(0.65 * (_viewIndex + fraction / 0.9) / _viewCount);
   }
 
   void solveView(int view) {
     // Execute owns graph locks. Construct, use and destroy it inside
     // this execution callback, including on cancellation and exceptions.
-    mn::HostFrameAcquirer acq(this);
+    mn::HostFrameAcquirer acq(this, [this]() { return detached(); });
     acq.setTimers(&_timers);
     ViewJob& vj = _views[view];
     vj.view = view;
@@ -725,7 +738,7 @@ private:
         // Same native Target frame/view; the alpha plane and its graph hash are captured for the timing stage and the publication recheck.
         const mn::HostFrameAcquirer::MaskFrame mf =
             acq.acquireMask(af.meta, frame, view, _frameBuffer, vj.maskFloats, vj.targetMask.data() + static_cast<std::size_t>(idx) * ma::kFastTimingMaskBytes);
-        vj.maskHash.push_back(mf.hash);
+        vj.maskFrames.push_back(mf);
       }
       viewProgress(0.4 * static_cast<double>(scount + idx + 1) / total);
     }
@@ -799,6 +812,12 @@ private:
     if (cancelled()) throw ma::Cancelled{};
     mn::HostFrameAcquirer fresh(this, [this]() { return cancelled(); });
     std::vector<mn::ViewRecord> records;
+    std::uint64_t total = 0, done = 0;
+    for (const auto& entry : _views) {
+      const auto& v = entry.second;
+      total += v.target.frames.size() + v.source.frames.size() + v.maskFrames.size();
+    }
+    const auto checkedFrame = [&]() { emitFraction(0.65 + 0.34 * ++done / total); };
     for (auto& kv : _views) {
       ViewJob& vj = kv.second;
       const auto tW0 = std::chrono::steady_clock::now();
@@ -810,20 +829,34 @@ private:
           if (cap.frames[i] != range.first + static_cast<std::int64_t>(i))
             throw mn::HostAcquireError(std::string("the ") + (isTarget ? "Target" : "Source") + " capture is out of order; nothing was published");
         for (std::size_t i = 0; i < cap.frames.size(); ++i) {
-          const mn::HostFrameAcquirer::Witness w = fresh.publicationWitness(opInput, cap.frames[i], vj.view, metas[i], range, cap.local[i].haveHash, cap.local[i].hash);
-          if (w.representativeFrame) ++_repFrames[isTarget ? 0 : 1];  // counted once per frame in the report
+          mn::HostFrameRequest req;
+          req.isTarget = isTarget;
+          req.opInput = opInput;
+          req.frame = cap.frames[i];
+          req.view = vj.view;
+          req.timing = mn::makeTiming(range, req.frame, _fps);
+          if (fresh.verifyFrame(req, metas[i], cap.local[i], cap.frameIdentity[i]))
+            ++_repFrames[isTarget ? 0 : 1];
+          checkedFrame();
         }
       };
       check(true, 0, vj.targetRange, vj.target, vj.targetMeta);
       check(false, 1, vj.sourceRange, vj.source, vj.sourceMeta);
-      // Match mask: still wired as captured and every Target ordinal's graph hash unchanged (graph only, no pixel read).
-      if (fresh.maskConnected() != vj.maskWired) throw mn::HostAcquireError("the Match mask connection changed during analysis; nothing was published");
+      if (fresh.maskConnected() != vj.maskWired) throw mn::HostAcquireError("The Match mask connection changed during analysis.");
       if (vj.maskWired) {
-        if (vj.maskHash.size() != vj.target.frames.size()) throw mn::HostAcquireError("the Match mask capture is incomplete; nothing was published");
+        if (vj.maskFrames.size() != vj.target.frames.size()) throw mn::HostAcquireError("The Match mask capture is incomplete.");
+        const auto bytes = ma::checkedAdd(ma::kFastTimingMaskBytes, ma::checkedMul(vj.maskFloats, 2 * sizeof(float)));
+        if (bytes > analysisAllowance()) throw mn::HostAcquireError("Insufficient memory to recheck the Match mask.");
+        std::vector<float> raster;
+        raster.reserve(vj.maskFloats);
+        std::vector<std::uint8_t> plane(ma::kFastTimingMaskBytes);
         for (std::size_t i = 0; i < vj.target.frames.size(); ++i) {
-          const mn::HostFrameAcquirer::MaskFrame mf = fresh.probeMask(vj.target.frames[i], vj.view);
-          if (!mf.haveHash || mf.hash != vj.maskHash[i])
-            throw mn::HostAcquireError("the Match mask changed at Target frame " + std::to_string(vj.target.frames[i]) + " during analysis; nothing was published");
+          const auto& saved = vj.maskFrames[i];
+          const auto mf = fresh.acquireMask(vj.targetMeta[i], vj.target.frames[i], vj.view, raster, vj.maskFloats, plane.data());
+          if (!mf.haveHash || mf.hash != saved.hash || mf.hasAlpha != saved.hasAlpha ||
+              mf.width != saved.width || mf.height != saved.height || mf.alphaDigest != saved.alphaDigest)
+            throw mn::HostAcquireError("The Match mask changed at Target frame " + std::to_string(vj.target.frames[i]) + " during analysis.");
+          checkedFrame();
         }
       }
       _witnessSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tW0).count();
@@ -868,7 +901,7 @@ private:
     _readyText = std::move(text);
     _encodeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tE0).count();
     if (_repFrames[0] + _repFrames[1] != 0)
-      msg += "; " + std::to_string(_repFrames[0] + _repFrames[1]) + " frame(s) returned a representative frame (graph checks passed)";
+      msg += "; " + std::to_string(_repFrames[0] + _repFrames[1]) + " representative frame(s) verified by pixels";
     _outcome = msg + "; colour: Nuke linear only";
     emitFraction(1.0);
   }
@@ -880,6 +913,9 @@ private:
   bool _runDetectCuts = false;  // snapshot taken at beginExecuting
   bool _wholeFrames = false;     // saved knob "whole_frames": every Target frame becomes one whole Source frame
   bool _runWholeFrames = false;  // snapshot taken at beginExecuting
+  const std::shared_ptr<std::atomic<std::uint64_t>> _lifetime = std::make_shared<std::atomic<std::uint64_t>>(0);
+  std::shared_ptr<std::atomic<std::uint64_t>> _runLifetime;
+  std::uint64_t _runGeneration = 0;
   std::atomic<bool> _started{false};
   std::atomic<unsigned> _percent{0};
   std::size_t _viewCount = 1, _viewIndex = 0;
@@ -893,7 +929,6 @@ private:
   std::map<int, ViewJob> _views;
   std::vector<float> _frameBuffer;
   mn::AnalysisColorBinding _color;
-  bool _ownsCapture = false;
   std::uint64_t _revision = 0;
   std::string _readyText, _outcome, _startError;
   ma::Rational _fps{0, 1};

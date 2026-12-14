@@ -206,51 +206,14 @@ namespace {
 void describeInput(DD::Image::Iop* iop, const char* role, FrameMeta& m, bool& hasAlpha);
 }  // namespace
 
-HostFrameAcquirer::Witness HostFrameAcquirer::publicationWitness(int opInput, std::int64_t frame, int view, const FrameMeta& cap, const HostRange& capRange,
-                                                                 bool savedHaveHash, std::uint64_t savedHash) {
-  using namespace DD::Image;
-  const bool isTarget = opInput == 0;
-  checkRoleAndIndex(owner_, isTarget, opInput);
-  if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
-  ResetGuard guard{exec_};
-  Op* op = exec_.generateOp(owner_, opInput, acquisitionContext(owner_, frame, view));
-  if (!op) throw HostAcquireError("publication witness: generateOp returned no op (role " + std::string(isTarget ? "target" : "source") + ", op input " + std::to_string(opInput) +
-                                  ", requested frame " + std::to_string(frame) + " view " + std::to_string(view) + ")");
-  Iop* iop = op->iop();
-  if (!iop) throw HostAcquireError("publication witness: the returned op is not an image op (" + contextDiagnostic(op, isTarget, opInput, frame, view, "op type") + ")");
-  op->validate(true);
-  if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
-  auto fail = [&](const std::string& field) -> HostAcquireError {
-    return HostAcquireError("publication witness failed (" + contextDiagnostic(op, isTarget, opInput, frame, view, field) + ")");
-  };
-  if (op->inErrorState() || op->hasError() || op->aborted()) throw fail("error/abort state of the returned op");
-  const OutputContext& ctx = op->outputContext();
-  if (ctx.view() != view) throw fail("view: requested " + std::to_string(view) + " returned " + std::to_string(ctx.view()));
-  if (!savedHaveHash || !op->haveHash()) throw fail(std::string("hash availability: saved ") + (savedHaveHash ? "true" : "false") + ", returned " + (op->haveHash() ? "true" : "false"));
-  if (op->hash().value() != savedHash) {
-    char b[96];
-    std::snprintf(b, sizeof b, "hash: saved 0x%016" PRIx64 " returned 0x%016" PRIx64, savedHash, static_cast<std::uint64_t>(op->hash().value()));
-    throw fail(b);
-  }
-  if (iop->first_frame() != capRange.first || iop->last_frame() != capRange.last)
-    throw fail("range: saved " + std::to_string(capRange.first) + ".." + std::to_string(capRange.last) + " returned " + std::to_string(iop->first_frame()) + ".." + std::to_string(iop->last_frame()));
-  FrameMeta now;
-  bool alpha = false;
-  describeInput(iop, isTarget ? "target" : "source", now, alpha);  // geometry/channels/proxy of the returned op (throws on its own error)
-  auto fmtv = [](const std::int64_t* v) { return std::to_string(v[0]) + "," + std::to_string(v[1]) + "," + std::to_string(v[2]) + "," + std::to_string(v[3]); };
-  for (int i = 0; i < 4; ++i)
-    if (now.format[i] != cap.format[i]) throw fail("format: saved " + fmtv(cap.format) + " returned " + fmtv(now.format));
-  for (int i = 0; i < 4; ++i)
-    if (now.bbox[i] != cap.bbox[i]) throw fail("bbox: saved " + fmtv(cap.bbox) + " returned " + fmtv(now.bbox));
-  if (now.par.num != cap.par.num || now.par.den != cap.par.den)
-    throw fail("pixel aspect: saved " + std::to_string(cap.par.num) + "/" + std::to_string(cap.par.den) + " returned " + std::to_string(now.par.num) + "/" + std::to_string(now.par.den));
-  if (now.channels != cap.channels) throw fail("channel set: saved " + cap.channels + " returned " + now.channels);
-  for (int i = 0; i < 2; ++i)
-    if (now.proxy[i].num != 1 || now.proxy[i].den != 1 || cap.proxy[i].num != 1 || cap.proxy[i].den != 1) throw fail("proxy: not full resolution 1/1");
-  if (ctx.translate_x() != 0.0f || ctx.translate_y() != 0.0f) throw fail("proxy translation is not zero");
-  Witness w;
-  w.representativeFrame = ctx.frame() != static_cast<double>(frame);  // accepted only here, only after every check above
-  return w;
+bool HostFrameAcquirer::verifyFrame(const HostFrameRequest& req, const FrameMeta& captured,
+                                    const HostLocalIdentity& local, const Digest& digest) {
+  bool representative = false;
+  const auto current = read(req, {}, &captured, representative);
+  if (!local.haveHash || current.local.hash != local.hash || current.digest != digest)
+    throw HostAcquireError(std::string(req.isTarget ? "Target" : "Source") + " changed at frame " +
+                           std::to_string(req.frame) + " during analysis. Analyze again.");
+  return representative;
 }
 
 bool HostFrameAcquirer::maskConnected() const {
@@ -362,12 +325,24 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm,
   }
   if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error after reading");
   bool nonFinite = false;
+  Sha256 alpha;
+  for (std::int64_t y = 0; y < h; ++y) {
+    if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
+    alpha.update(buf.data() + y * w, static_cast<std::size_t>(w) * sizeof(float));
+  }
+  mf.alphaDigest = alpha.finish();
   buildMaskPlane8(buf.data(), static_cast<int>(w), static_cast<int>(h), true, plane, nonFinite);
   if (nonFinite) throw HostAcquireError(at + ": the Match mask alpha is not finite");
   return mf;
 }
 
 AcquiredFrame HostFrameAcquirer::acquire(const HostFrameRequest& req, const NativeRowSink& sink) {
+  bool representative = false;
+  return read(req, sink, nullptr, representative);
+}
+
+AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeRowSink& sink,
+                                      const FrameMeta* expected, bool& representative) {
   using namespace DD::Image;
   {
     const std::uint16_t one = 1;
@@ -393,9 +368,11 @@ AcquiredFrame HostFrameAcquirer::acquire(const HostFrameRequest& req, const Nati
   Iop* iop = op->iop();
   if (!iop) throw HostAcquireError("host acquisition: the generated op is not an image op");
 
-  // The context actually generated must be the one requested.
+  // Only a publication reread has a previously measured pixel identity.
   const OutputContext& ctx = op->outputContext();
-  if (ctx.frame() != static_cast<double>(req.frame) || ctx.view() != req.view) {
+  representative = ctx.frame() != static_cast<double>(req.frame);
+  if ((representative && !expected) || ctx.view() != req.view || !std::isfinite(ctx.frame()) ||
+      ctx.frame() != std::floor(ctx.frame())) {
     // Diagnostic only: values already held by the returned op; no extra frames, rows or graph changes.
     char v[160];
     std::snprintf(v, sizeof v, "%s: requested %.17g returned %.17g", ctx.view() != req.view ? "view" : "frame",
@@ -457,6 +434,12 @@ AcquiredFrame HostFrameAcquirer::acquire(const HostFrameRequest& req, const Nati
     throw HostAcquireError(std::string("host acquisition: invalid frame context: ") + e.what());
   }
 
+  // Check dimensions before allocating the scanline. The canonical digest
+  // also covers bbox, channels, placement, view, pixel aspect and timing.
+  if (expected && (iop->first_frame() != req.timing.rangeFirst || iop->last_frame() != req.timing.rangeLast ||
+                   m.format[2] != expected->format[2] || m.format[3] != expected->format[3] ||
+                   m.proxy[0].num != 1 || m.proxy[0].den != 1 || m.proxy[1].num != 1 || m.proxy[1].den != 1))
+    throw HostAcquireError("Input range, format or proxy changed during analysis.");
   out.local.haveHash = true;
   out.local.hash = op->hash().value();
   out.local.opInput = req.opInput;

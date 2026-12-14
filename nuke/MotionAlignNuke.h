@@ -123,16 +123,10 @@ public:
   };
   Probe probe(int opInput, std::int64_t frame, int view);
 
-  // Graph-only publication witness (no pixel reads, no donor selection). generateOp on the exact saved role/connector at the
-  // requested frame/view; the returned op must be valid, hold the exact saved hash (both hashes meaningful), report the exact
-  // requested view and match the captured range, full format, bbox, PAR, channel set and full-resolution proxy (1/1, zero
-  // translation). Only this operation accepts a different representative returned frame (`representativeFrame`), and only after
-  // every other check passed. Throws HostAcquireError with a full diagnostic naming the first mismatched field.
-  struct Witness {
-    bool representativeFrame = false;
-  };
-  Witness publicationWitness(int opInput, std::int64_t frame, int view, const FrameMeta& captured, const HostRange& capturedRange,
-                             bool savedHaveHash, std::uint64_t savedHash);
+  // Publication rereads stream through the same row reader as capture.
+  // A representative Op is allowed only with matching graph and pixel identities.
+  bool verifyFrame(const HostFrameRequest& req, const FrameMeta& captured,
+                   const HostLocalIdentity& local, const Digest& digest);
 
   // ---- Match mask: optional third NODE input (graph input 2; split to zero op inputs, so op inputs stay Target 0 / donors 1,2) ----
   // The mask is reached ONLY through Execute::generateOpGraphForInput(owner, 2, ctx), never through flat generateOp(2) (flat 2 is donor B).
@@ -140,6 +134,7 @@ public:
   // True when node input 2 is connected (graph lookup only; no evaluation, no pixel read).
   bool maskConnected() const;
   struct MaskFrame {
+    Digest alphaDigest{};
     bool haveHash = false;
     std::uint64_t hash = 0;
     bool hasAlpha = false;
@@ -157,6 +152,8 @@ public:
   void setTimers(HostTimers* t) { timers_ = t; }
 
 private:
+  AcquiredFrame read(const HostFrameRequest& req, const NativeRowSink& sink,
+                     const FrameMeta* expected, bool& representative);
   DD::Image::Op* owner_;
   std::function<bool()> cancelled_;
   HostTimers* timers_ = nullptr;
