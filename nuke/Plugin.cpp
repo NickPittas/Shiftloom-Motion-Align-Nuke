@@ -358,7 +358,7 @@ public:
     _readyText.clear();
     _outcome.clear();
     _runLifetime.reset();
-    _revision = 0;
+    _revision = {};
     _startError.clear();
     if (!Thread::OnMainThread()) _startError = "Analysis setup requires the Nuke main thread.";
     else if (auto* nodeOwner = static_cast<MotionAlignNuke*>(firstOp())) {
@@ -380,7 +380,7 @@ public:
     _lastFraction = 0.0;
     if (_startError.empty()) {
       try {
-        _revision = nodeEditVersionHash().value();
+        _revision = analysisRevision();
         _runDetectCuts = live<bool>("detect_cuts");
         _runWholeFrames = live<bool>("whole_frames");
         _runPairs = live<std::string>("pairs");
@@ -402,11 +402,18 @@ public:
         else if (!_readyText.empty() && !_ended) {
           mn::AnalysisColorBinding now;
           std::string why;
-          if (!mn::readRootColorBinding(this, now, why) || now.identity != _color.identity ||
-              !DD::Image::root_real_fps || nodeEditVersionHash().value() != _revision ||
-              live<std::string>("pairs") != _runPairs || live<bool>("whole_frames") != _runWholeFrames ||
-              live<bool>("detect_cuts") != _runDetectCuts)
-            throw mn::HostAcquireError("Inputs or settings changed. Analyse again.");
+          if (!mn::readRootColorBinding(this, now, why) || now.identity != _color.identity)
+            throw mn::HostAcquireError("Working colour settings changed. Analyse again.");
+          if (!DD::Image::root_real_fps) throw mn::HostAcquireError("Script frame rate unavailable.");
+          const auto current = analysisRevision();
+          if (current.topology != _revision.topology)
+            throw mn::HostAcquireError("Input connections changed. Analyse again.");
+          for (int n = 0; n < 3; ++n)
+            if (current.inputs[n] != _revision.inputs[n])
+              throw mn::HostAcquireError(std::string(input_label(n, nullptr)) + " input changed. Analyse again.");
+          if (current.settings != _revision.settings || live<std::string>("pairs") != _runPairs ||
+              live<bool>("whole_frames") != _runWholeFrames || live<bool>("detect_cuts") != _runDetectCuts)
+            throw mn::HostAcquireError("Analysis settings or saved mapping changed. Analyse again.");
           const auto fps = mn::hostFpsRational(static_cast<double>(DD::Image::root_real_fps()));
           if (fps.num != _fps.num || fps.den != _fps.den) throw mn::HostAcquireError("Frame rate changed. Analyse again.");
           Knob* rk = knob("recipe");
@@ -596,6 +603,38 @@ private:
     const Knob* k = owner().knob(name);
     if (!k) throw mn::HostAcquireError(std::string("Missing setting: ") + name);
     return k->get<T>(&outputContext());
+  }
+
+  // Main thread only. Watch all upstream edits, including the unsplit mask,
+  // but exclude local panel state, selection, status and delivery controls.
+  // Never retain an input Op or sample it at the UI playhead.
+  struct AnalysisRevision {
+    std::uint64_t topology = 0, inputs[3]{}, settings = 0;
+  };
+
+  AnalysisRevision analysisRevision() const {
+    AnalysisRevision revision;
+    auto& node = owner();
+    revision.topology = node.nodeTopologyHash().value();
+    for (int n = 0; n < 3; ++n) {
+      if (!node.node_input(n, Op::OUTPUT_OP)) {
+        if (n != 2) throw mn::HostAcquireError("Connect Target and Source before analysing.");
+        continue;
+      }
+      // Ask Nuke for the current upstream tree, not the execution clone.
+      // Its edit state is independent of the frame sampled by ANY_CONTEXT.
+      auto* upstream = node.node_input(n, Op::ANY_CONTEXT);
+      if (!upstream) throw mn::HostAcquireError("Cannot verify the input graph.");
+      revision.inputs[n] = upstream->editVersionHash().value();
+    }
+    Hash settings;
+    for (const char* name : {"detect_cuts", "whole_frames", "pairs", "recipe"}) {
+      const auto* control = node.knob(name);
+      if (!control) throw mn::HostAcquireError(std::string("Missing setting: ") + name);
+      settings.append(control->editVersionHash());
+    }
+    revision.settings = settings.value();
+    return revision;
   }
 
   bool detached() const { return !_runLifetime || _runLifetime->load() != _runGeneration; }
@@ -940,7 +979,7 @@ private:
   std::map<int, ViewJob> _views;
   std::vector<float> _frameBuffer;
   mn::AnalysisColorBinding _color;
-  std::uint64_t _revision = 0;
+  AnalysisRevision _revision{};
   std::string _readyText, _outcome, _startError;
   ma::Rational _fps{0, 1};
   std::atomic<bool> _errorReported{false};
