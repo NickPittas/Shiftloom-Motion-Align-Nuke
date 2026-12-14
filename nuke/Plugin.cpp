@@ -184,6 +184,7 @@ public:
     copy_info();  // Target geometry, format, PAR, frame range (validates input 0)
     _state.reset();
     _stateWhy.clear();
+    _errorReported.store(false);
     _directRows = false;
     if (_recipe.empty()) {
       // Only before the first publication. A damaged record must never look
@@ -239,6 +240,10 @@ public:
     }
   }
 
+  void reportRenderError(const char* reason) {
+    if (!aborted() && !_errorReported.exchange(true)) error("Motion Align: %s", reason);
+  }
+
   void _request(int x, int y, int r, int t, ChannelMask channels, int count) override {
     if (!_state) return;
     mn::RenderJob job;
@@ -247,21 +252,21 @@ public:
       if (_directRows) job.donor[0]->request(x, y, r, t, channels, count);
       else mn::requestRenderInputs(job, count);
     } catch (const std::exception& e) {
-      error("Motion Align: %s", e.what());
+      reportRenderError(e.what());
     }
   }
 
   void engine(int y, int x, int r, ChannelMask channels, Row& out) override {
     if (!_state) {
       out.erase(channels);
-      error("Motion Align: %s", _stateWhy.empty() ? "analysis required" : _stateWhy.c_str());
+      reportRenderError(_stateWhy.empty() ? "analysis required" : _stateWhy.c_str());
       return;
     }
     mn::RenderJob job;
     std::string why;
     if (!locate(*_state, outputContext(), job, &why)) {
       out.erase(channels);
-      error("Motion Align: %s", why.c_str());
+      reportRenderError(why.c_str());
       return;
     }
     try {
@@ -271,7 +276,7 @@ public:
       return;  // aborted render: nothing is cached as a result
     } catch (const std::exception& e) {
       out.erase(channels);
-      error("Motion Align: %s", e.what());
+      reportRenderError(e.what());
     }
   }
 
@@ -669,6 +674,7 @@ private:
     si.q = vj.sourceQ.data();
     ti.analysisIdentity = _color.identity;
     si.analysisIdentity = _color.identity;
+    std::vector<float>().swap(_frameBuffer);  // all input planes for this view have been captured
     ma::FastSolveOptions opt;
     // FastSolve checks its scratch peak separately from the input planes.
     std::uint64_t planes = 0;
@@ -838,6 +844,7 @@ private:
   std::uint64_t _revision = 0;
   std::string _readyText, _outcome, _startError;
   ma::Rational _fps{0, 1};
+  std::atomic<bool> _errorReported{false};
   bool _directRows = false;
   StatePtr _state;
   std::string _stateWhy;

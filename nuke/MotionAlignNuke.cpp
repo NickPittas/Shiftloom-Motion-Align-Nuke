@@ -35,10 +35,12 @@
 //       its own frame range from its returned Iop but shares the root fps (Nuke has one script rate).
 
 #include <DDImage/Box.h>
+#include <DDImage/Memory.h>
 #include <DDImage/Enumeration_KnobI.h>
 #include <DDImage/Knob.h>
 #include <DDImage/Read.h>
 #include <chrono>
+#include <exception>
 #include <cinttypes>
 #include <DDImage/ChannelSet.h>
 #include <DDImage/Execute.h>
@@ -1202,7 +1204,17 @@ void readInputFrame(DD::Image::Iop& iop, const char* role, const FrameMeta& m, b
   if (iop.inErrorState() || iop.hasError()) throw HostAcquireError("render: an upstream error occurred while reading input rows");
 }
 
+// Include frames still in use after eviction, across views and nodes.
+// Reserve before allocating pixels. Never wait for another render to finish.
+std::atomic<std::uint64_t> renderBytes{0};
+struct PixelReservation {
+  std::uint64_t bytes = 0;
+  ~PixelReservation() { renderBytes.fetch_sub(bytes); }
+};
+
 struct FrameEntry {
+  PixelReservation pixels;  // destroyed after the pictures
+  std::exception_ptr failure;
   std::chrono::steady_clock::time_point used = std::chrono::steady_clock::now();
   std::mutex m;
   bool ready = false;
@@ -1234,6 +1246,22 @@ std::shared_ptr<FrameEntry> frameEntry(const std::string& key) {
   g_frames.emplace_front(key, std::make_shared<FrameEntry>());
   while (g_frames.size() > 3) g_frames.pop_back();
   return g_frames.front().second;
+}
+
+void reservePixels(PixelReservation& reservation, std::uint64_t bytes) {
+  using DD::Image::Memory;
+  const std::uint64_t cap = Memory::max_usage(), used = Memory::current_usage();
+  const auto limit = std::min<std::uint64_t>({Memory::total_ram_64() / 8, 1024ULL * 1024 * 1024,
+                                              cap > used ? (cap - used) / 2 : 0});
+  std::lock_guard<std::mutex> lk(g_frameMu);
+  auto fits = [&] { return bytes <= limit && renderBytes.load() <= limit - bytes; };
+  for (auto it = g_frames.end(); !fits() && it != g_frames.begin();) {
+    --it;
+    if (it->second.use_count() == 1) it = g_frames.erase(it);
+  }
+  if (!fits()) throw HostAcquireError("Insufficient Nuke cache headroom for the requested motion frames.");
+  renderBytes.fetch_add(bytes);
+  reservation.bytes = bytes;
 }
 
 // A failed or interrupted entry is removed so the same frame can be prepared again from scratch.
@@ -1323,6 +1351,16 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const 
   describeInput(job.target, "target", e.targetMeta, tAlpha);
   // Fail on unsupported geometry before any pixel is read.
   for (unsigned k = 0; k < e.nd; ++k) makeGeometry(e.targetMeta, e.donor[k].meta);
+  const auto rgbaBytes = [](const FrameMeta& m) { return checkedMul(checkedMul(m.format[2], m.format[3]), 16); };
+  std::uint64_t keep = 0;
+  for (unsigned k = 0; k < e.nd; ++k) {
+    keep = checkedAdd(keep, rgbaBytes(e.donor[k].meta));
+    if (e.kind != OptionKind::Direct) keep = checkedAdd(keep, kFieldFloats * sizeof(float));
+  }
+  reservePixels(e.pixels, keep);
+  PixelReservation scratch;
+  if (e.kind != OptionKind::Direct || (mismatch & 1u))
+    reservePixels(scratch, checkedAdd(rgbaBytes(e.targetMeta), 2ULL * kProxyWidth * kProxyHeight));
   for (unsigned k = 0; k < e.nd; ++k) {
     readInputFrame(*job.donor[k], "Source donor", e.donor[k].meta, alpha[k], e.donor[k].rgba, cancelled);
     if (mismatch & (2u << k)) verifyFlaggedPixels(job, false, job.donor[k], e.donor[k].meta, rc.donorFrame[k], e.donor[k].rgba, cancelled);
@@ -1448,16 +1486,17 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
   std::shared_ptr<FrameEntry> entry = frameEntry(key);
   {
     std::lock_guard<std::mutex> lk(entry->m);
+    if (entry->failure) std::rethrow_exception(entry->failure);
     if (!entry->ready) {
       try {
         prepareEntry(*entry, job, mismatch, cancelled);
         entry->ready = true;
-      } catch (const Cancelled&) {
-        dropEntry(key, entry);  // interrupted: never promoted, same-frame retry starts clean
-        throw;
-      } catch (const std::exception& e) {
+      } catch (...) {
+        // Waiting rows see the same failure. A new request may retry
+        // using a new entry, never the partially populated one.
+        entry->failure = std::current_exception();
         dropEntry(key, entry);
-        throw HostAcquireError(e.what());
+        throw;
       }
     }
   }
