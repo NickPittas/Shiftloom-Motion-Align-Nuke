@@ -696,6 +696,7 @@ bool ensureFastPolicy(std::string& why) {
 namespace {
 
 const char kRecordMagic[] = "shiftloom.motion_alignment.nuke_record v3";
+const char kRecordMagicV5[] = "shiftloom.motion_alignment.nuke_record v5";
 const char kRecordMagicV4[] = "shiftloom.motion_alignment.nuke_record v4";  // v3 + one strict per-view timing line (tier + guided per Target frame)
 const char kRecordMagicV2[] = "shiftloom.motion_alignment.nuke_record v2";
 const char kRecordMagicV1[] = "shiftloom.motion_alignment.nuke_record v1";
@@ -781,17 +782,37 @@ bool timingFromChar(char c, FastTiming& t) {
 
 }  // namespace
 
+bool ViewRecord::pin(std::int64_t t, std::int64_t s) {
+  if (t < targetFirst || t > targetLast || s < sourceFirst || s > sourceLast) return false;
+  const auto ordinal = static_cast<std::size_t>(t - targetFirst);
+  if (ordinal >= result.recipes.size()) return false;
+  const auto& original = result.recipes[ordinal];
+  if (original.targetFrame != t || original.sourceShot >= result.sourceShots.size()) return false;
+  const auto& shot = result.sourceShots[original.sourceShot];
+  const auto donor = static_cast<std::uint32_t>(s - sourceFirst);
+  if (donor < shot.begin || donor >= shot.end) return false;
+  FastRecipe direct;
+  direct.targetIndex = original.targetIndex;
+  direct.targetFrame = t;
+  direct.targetShot = original.targetShot;
+  direct.sourceShot = original.sourceShot;
+  direct.donorIndex[0] = direct.displayDonor = donor;
+  direct.donorFrame[0] = direct.donorFrame[1] = s;
+  return pins.emplace(t, direct).second;
+}
+
 std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, const Rational& fps, const std::vector<ViewRecord>& views) {
   std::ostringstream o;
-  bool anyTiming = false;
+  bool anyPins = false, anyTiming = false;
   for (const ViewRecord& v : views) {
+    anyPins |= !v.pins.empty();
     if (v.result.timing.empty()) continue;
     if (v.result.timing.size() != v.result.recipes.size()) throw std::runtime_error("record: timing data does not cover every Target frame");
     for (const FastTiming& t : v.result.timing)
       if (t.tier == FastTimingTier::NotRun) throw std::runtime_error("record: timing tier not set");
     anyTiming = true;
   }
-  o << (anyTiming ? kRecordMagicV4 : kRecordMagic) << "\n";  // an unmasked/no-timing result keeps writing the existing v3 text
+  o << (anyPins ? kRecordMagicV5 : anyTiming ? kRecordMagicV4 : kRecordMagic) << "\n";  // an unmasked/no-timing result keeps writing the existing v3 text
   o << "color " << static_cast<int>(color) << " " << pctEscape(colorIdentity) << "\n";
   o << "fps " << fps.num << " " << fps.den << "\n";
   o << "views " << views.size() << "\n";
@@ -812,10 +833,15 @@ std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, 
       for (const Digest& d : ds) o << " " << toHex(d);
       o << "\n";
     }
-    if (anyTiming) {
+    if (anyTiming || anyPins) {
       o << "timing " << v.result.timing.size() << " ";
       if (v.result.timing.empty()) o << "-";
       for (const FastTiming& t : v.result.timing) o << timingChar(t);
+      o << "\n";
+    }
+    if (anyPins) {
+      o << "pins " << v.pins.size();
+      for (const auto& pin : v.pins) o << " " << pin.first << " " << pin.second.donorFrame[0];
       o << "\n";
     }
   }
@@ -864,7 +890,8 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
   };
   if (!std::getline(is, line)) return bad("unsupported format");
   if (line == kRecordMagicV1) return bad("it carries no input bindings");
-  const bool v4 = line == kRecordMagicV4;
+  const bool v5 = line == kRecordMagicV5;
+  const bool v4 = v5 || line == kRecordMagicV4;
   const bool v3 = v4 || line == kRecordMagic;  // v4 carries everything v3 does (fps, digests) plus the timing line
   if (!v3 && line != kRecordMagicV2) return bad("unsupported format");
   auto st = std::make_shared<RecordState>();
@@ -984,6 +1011,18 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
         }
       }
     }
+    if (v5) {
+      if (!std::getline(is, line)) return bad("missing manual matches");
+      std::istringstream pairs(line);
+      std::string tag;
+      std::size_t count;
+      if (!(pairs >> tag >> count) || tag != "pins" || count > v.result.recipes.size()) return bad("manual match count");
+      for (std::size_t i = 0; i < count; ++i) {
+        std::int64_t t, s;
+        if (!(pairs >> t >> s) || !v.pin(t, s)) return bad("duplicate, out-of-range or cross-cut manual match");
+      }
+      if (!(pairs >> std::ws).eof()) return bad("extra manual match data");
+    }
     if (st->views.count(v.view)) return bad("duplicate view");
     const int key = v.view;
     st->views.emplace(key, std::move(v));
@@ -1033,6 +1072,7 @@ std::string describeRecord(const RecordState& st) {
     const std::vector<FastRecipe>& rc = v.result.recipes;
     std::uint64_t direct = 0, single = 0, blend = 0, flagged = 0;
     for (const FastRecipe& r : rc) {
+      if (v.pins.count(r.targetFrame)) { ++direct; continue; }
       if (r.method == FastMethod::Direct) ++direct;
       else if (r.method == FastMethod::SingleWarp) ++single;
       else ++blend;
@@ -1043,12 +1083,14 @@ std::string describeRecord(const RecordState& st) {
     std::string t = (st.views.size() > 1 ? v.viewName + ": " : std::string()) + "analysed " + std::to_string(rc.size()) + " Target / " +
                     std::to_string(v.sourceLast - v.sourceFirst + 1) + " Source frames: " + std::to_string(direct) + " direct, " + std::to_string(single) +
                     " single warp, " + std::to_string(blend) + " blend";
+    if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
     if (!tiers) t += " (" + std::to_string(flagged) + " flagged)";  // legacy flag count only where there are no timing tiers
     if (tiers) {
       std::uint64_t reliable = 0, guidedCount = 0;
       std::vector<std::int64_t> approx, filled, held, unguided;
       for (std::size_t i = 0; i < tm.size(); ++i) {
         const std::int64_t f = rc[i].targetFrame;
+        if (v.pins.count(f)) continue;
         switch (tm[i].tier) {
           case FastTimingTier::Accepted:
           case FastTimingTier::Timed: ++reliable; break;

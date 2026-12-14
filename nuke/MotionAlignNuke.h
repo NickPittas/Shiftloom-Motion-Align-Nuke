@@ -207,9 +207,13 @@ struct ViewRecord {
   // v3 only (empty in v2): MA1E pixel identity of every captured frame (same index as the hashes). Lets a render accept a changed
   // graph hash only when the live pixels/geometry reproduce the saved identity.
   std::vector<Digest> targetDigest, sourceDigest;
-  // recipes + policy + shots (parsed/serialized with serializeFastRecipe). `result.timing` is carried only by v4 records (one entry per
+  // recipes + policy + shots (parsed/serialized with serializeFastRecipe). `result.timing` is carried by v4 and later records (one entry per
   // Target ordinal; `held` is rebuilt from the recipes on load); it is empty for v2/v3 records and when the timing stage did not run.
   FastSolveResult result;
+  // v5 stores sparse manual pairs separately. The original timing and repair
+  // decisions remain intact, including holds immediately after a pin.
+  std::map<std::int64_t, FastRecipe> pins;
+  bool pin(std::int64_t target, std::int64_t source);
 };
 
 struct RecordState {

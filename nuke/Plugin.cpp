@@ -37,6 +37,7 @@ static const char* const HELP =
 #include <map>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -149,19 +150,23 @@ public:
   // context stay at the node's own context; during Analyze the context is never altered.
   const OutputContext& inputContext(int n, int m, OutputContext& scratch) const override {
     scratch = outputContext();
-    if (n == 1 && !_analyzing.load()) {
+    if ((n == 0 || n == 1) && !_analyzing.load()) {
       std::string why;
       mn::RenderJob job;
       std::shared_ptr<const mn::RecordState> st = recordNow(why);
       if (st && locate(*st, outputContext(), job)) {
         const unsigned k = (m > 0 && job.recipe->method == ma::FastMethod::DoubleWarp) ? 1u : 0u;
-        scratch.setFrame(static_cast<double>(job.recipe->donorFrame[k]));
+        scratch.setFrame(static_cast<double>(n == 0 ? job.recipe->targetFrame : job.recipe->donorFrame[k]));
       }
     }
     return scratch;
   }
 
-  // Output follows the Target's geometry/timing; channels follow the Source.
+  const OutputContext* inputUIContext(int, OutputContext&) const override {
+    return &outputContext();  // Fetching a donor must not change the artist's playhead.
+  }
+
+  // Output follows Target geometry, selected delivery range and Source channels.
   void _validate(bool for_real) override {
     copy_info();  // Target geometry, format, PAR, frame range (validates input 0)
     _state.reset();
@@ -182,8 +187,21 @@ public:
       info_.channels(out);
     }
     set_out_channels(info_.channels());
-    if (!for_real) return;
+    if (!for_real && (_rangeMode == 1 || _analyzing.load())) return;
     _state = recordNow(_stateWhy);
+    if (_state && !_analyzing.load()) {
+      const auto view = _state->views.find(outputContext().view());
+      if (view != _state->views.end()) {
+        const auto range = delivery(view->second);
+        if (!range.count()) {
+          _stateWhy = "Output range ends before it starts";
+          _state.reset();
+          return;
+        }
+        info_.setFrameRange(static_cast<int>(range.first), static_cast<int>(range.last));
+      }
+    }
+    if (!for_real) return;
     if (_state) {
       mn::RenderJob job;
       std::string stale;
@@ -242,11 +260,24 @@ public:
     PyScript_knob(f, "nukescripts.render_panel([nuke.thisNode()], False)\n", "analyze", "Analyze");
     Button(f, "abort", "Abort");
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
-    SetFlags(f, Knob::NO_ANIMATION);
+    SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Off (default): each of Target and Source is analysed as one single shot. On: shot cuts are detected automatically in both. Used by the next Analyze; an existing result is not changed.");
     Bool_knob(f, &_wholeFrames, "whole_frames", "Keep whole Source frames");
-    SetFlags(f, Knob::NO_ANIMATION);
+    SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Off (default): uncertain frames may be repaired with a warp or blend of Source frames. On: every Target frame is one unaltered whole Source frame (no warp, no blend); uncertain frames are still listed in Status. Used by the next Analyze; an existing result is not changed.");
+    static const char* const ranges[] = {"Source", "Target", "User Defined", nullptr};
+    Enumeration_knob(f, &_rangeMode, ranges, "shiftloomRange", "Output range");
+    SetFlags(f, Knob::NO_ANIMATION | Knob::EARLY_STORE);
+    Tooltip(f, "Fit the saved alignment to Source, Target or a custom interval. The first and last output frames use the first and last solved rows. A single-frame interval uses the first row. No new solve is required.");
+    Int_knob(f, &_rangeStart, "rangeStart", "Start");
+    SetFlags(f, Knob::NO_ANIMATION | Knob::EARLY_STORE);
+    Tooltip(f, "First delivered frame for User Defined. Manual matches remain in Target time.");
+    Int_knob(f, &_rangeEnd, "rangeEnd", "End");
+    SetFlags(f, Knob::NO_ANIMATION | Knob::EARLY_STORE);
+    Tooltip(f, "Last delivered frame, inclusive. For 100 frames starting at 1001 use 1100.");
+    String_knob(f, &_pairs, "pairs", "Manual matches");
+    SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    Tooltip(f, "Enter Target:Source frame numbers separated by spaces, for example 1001:1012 1015:1020. Analyse applies each match only to that Target frame. Clear the matches and analyse again to restore automatic timing.");
     String_knob(f, &_recipe, "recipe");  // saved automatic record (base64 text); written only by a complete Analyze
     SetFlags(f, Knob::INVISIBLE);
   }
@@ -255,7 +286,7 @@ public:
     if (k == &Knob::showPanel && !_analyzing.load() && refreshStatusFromRecord()) return 1;  // Status rebuilt from the saved record
     if (k && std::string(k->name()) == "abort") {
       _cancel.store(true);
-      abort();  // cooperative: aborted() is polled on every acquired row and by the solver
+      // Job-local cancellation. Op::abort() would abort unrelated trees.
       return 1;
     }
     return Iop::knob_changed(k);
@@ -284,6 +315,7 @@ public:
     _lastFraction = 0.0;
     _runDetectCuts = _detectCuts;  // the mode bound for this whole Analyze (later edits apply to the next one)
     _runWholeFrames = _wholeFrames;
+    _runPairs = _pairs;
     _analyzing.store(true);
   }
 
@@ -326,6 +358,12 @@ private:
     return mn::loadRecord(t ? t : "", why);
   }
 
+  mn::HostRange delivery(const mn::ViewRecord& v) const {
+    if (_analyzing.load() || _rangeMode == 1) return {v.targetFirst, v.targetLast};
+    if (_rangeMode == 0) return {v.sourceFirst, v.sourceLast};
+    return {_rangeStart, _rangeEnd};
+  }
+
   // Resolves the recipe for an output context; fills the render inputs from the op inputs (Target 0, donors 1/2).
   bool locate(const mn::RecordState& st, const OutputContext& oc, mn::RenderJob& job, std::string* whyOut = nullptr) const {
     auto fail = [&](const std::string& m) {
@@ -333,17 +371,24 @@ private:
       return false;
     };
     const double fd = oc.frame();
-    if (fd != std::floor(fd)) return fail("only whole frames can be rendered");
-    const std::int64_t frame = static_cast<std::int64_t>(fd);
+    if (!std::isfinite(fd) || fd != std::floor(fd)) return fail("only whole frames can be rendered");
     const auto it = st.views.find(oc.view());
     if (it == st.views.end()) return fail("this view was not analysed; run Analyze");
     const mn::ViewRecord& vr = it->second;
-    if (frame < vr.targetFirst || frame > vr.targetLast) return fail("frame " + std::to_string(frame) + " is outside the analysed Target range");
-    const std::size_t ord = static_cast<std::size_t>(frame - vr.targetFirst);
+    const auto range = delivery(vr);
+    if (!range.count() || fd < range.first || fd > range.last) return fail("frame outside the selected output range");
+    // Discrete nearest-row delivery. Both extents are signed 32-bit endpoints,
+    // so the unsigned product plus half a denominator fits in 64 bits.
+    const auto offset = static_cast<std::uint64_t>(static_cast<std::int64_t>(fd) - range.first);
+    const auto extent = static_cast<std::uint64_t>(range.last - range.first);
+    const auto targetExtent = static_cast<std::uint64_t>(vr.targetLast - vr.targetFirst);
+    const std::size_t ord = extent ? (offset * targetExtent + extent / 2) / extent : 0;
+    const auto frame = vr.targetFirst + static_cast<std::int64_t>(ord);
     if (ord >= vr.result.recipes.size() || vr.result.recipes[ord].targetFrame != frame) return fail("the saved record does not cover this frame; run Analyze");
     job.record = &st;
     job.view = &vr;
-    job.recipe = &vr.result.recipes[ord];
+    const auto pin = vr.pins.find(frame);
+    job.recipe = pin == vr.pins.end() ? &vr.result.recipes[ord] : &pin->second;
     job.outFrame = frame;
     job.outView = oc.view();
     job.nodeKey = node_name();
@@ -654,6 +699,17 @@ private:
       vr.targetDigest = vj.target.frameIdentity;
       vr.sourceDigest = vj.source.frameIdentity;
       vr.result = std::move(vj.result);
+      std::istringstream matches(_runPairs);
+      std::string token;
+      while (matches >> token) {
+        std::istringstream pair(token);
+        std::int64_t target, source;
+        char separator;
+        if (!(pair >> target >> separator >> source) || separator != ':' || !pair.eof())
+          throw mn::HostAcquireError("Use Target:Source for each manual match");
+        if (!vr.pin(target, source))
+          throw mn::HostAcquireError("Check manual match " + token + " for a duplicate Target, out-of-range frame or cut");
+      }
       records.push_back(std::move(vr));
     }
     if (cancelled()) throw ma::Cancelled{};
@@ -675,6 +731,9 @@ private:
                       "; Keep whole Source frames " + (_runWholeFrames ? "on" : "off") + " for this Analyze";
     Knob* rk = knob("recipe");
     if (!rk) throw mn::HostAcquireError("the record knob is unavailable");
+    if (cancelled()) throw ma::Cancelled{};
+    if (_pairs != _runPairs || _wholeFrames != _runWholeFrames || _detectCuts != _runDetectCuts || _attempt != g_attemptCounter.load())
+      throw mn::HostAcquireError("analysis settings changed; analyse again");
     rk->set_text(text.c_str());
     mn::releaseRenderCaches();
     _encodeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tE0).count();
@@ -686,7 +745,8 @@ private:
   }
 
   std::string _status = "analysis required";
-  std::string _recipe;
+  std::string _recipe, _pairs, _runPairs;
+  int _rangeMode = 1, _rangeStart = 1, _rangeEnd = 100;
   bool _detectCuts = false;     // saved knob; Nuke default is one single shot
   bool _runDetectCuts = false;  // snapshot taken at beginExecuting
   bool _wholeFrames = false;     // saved knob "whole_frames": every Target frame becomes one whole Source frame
