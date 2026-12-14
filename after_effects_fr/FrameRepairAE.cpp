@@ -795,15 +795,11 @@ void feedFrame(const fr::Frame& f, std::int64_t native, const Timing& tm, st::Fr
   meta.channels = "RGBA";
   c.image(meta);
 
-  std::vector<std::uint8_t> row(static_cast<std::size_t>(W) * 16);
-  for (std::uint32_t yy = 0; yy < H; ++yy) {
-    const std::uint32_t y = H - 1 - yy;  // bottom-to-top
-    for (std::uint32_t x = 0; x < W; ++x) {
-      const std::array<float, 4>& px = f.image.data[static_cast<std::size_t>(y) * W + x];
-      std::memcpy(row.data() + static_cast<std::size_t>(x) * 16, px.data(), 16);  // host little-endian
-    }
-    c.pixels(row.data(), W);
-  }
+  static_assert(sizeof(std::array<float, 4>) == 16, "Store requires packed RGBA32F");
+  if (f.image.data.size() != static_cast<std::size_t>(W) * H || !W || !H)
+    refuse("Frame Repair: incomplete frame during verification.");
+  for (std::size_t y = H; y-- > 0;)
+    c.pixels(reinterpret_cast<const std::uint8_t*>(f.image.data.data() + y * W), W);
 }
 
 // ======================================================================================================================
@@ -1009,7 +1005,7 @@ std::vector<A_Time> readMarkerStarts(Suites& s, AEGP_LayerH layer) {
 // ======================================================================================================================
 class ProgressJob final : public fr::Job {
  public:
-  explicit ProgressJob(Suites& s) : s_(s) {
+  explicit ProgressJob(Suites& s, bool generating = false) : s_(s), generating_(generating) {
     if (!s_.app) refuse("the PF AE App Suite is unavailable; the supervised progress dialog is required.");
     static const A_UTF16Char kTitle[] = {'S', 'h', 'i', 'f', 't', 'l', 'o', 'o', 'm', ' ', 'F', 'r', 'a', 'm', 'e', ' ', 'R', 'e', 'p', 'a', 'i', 'r', 0};
     dlg_ = nullptr;
@@ -1035,10 +1031,19 @@ class ProgressJob final : public fr::Job {
   bool cancelled() override { return cancelled_.load(); }
   // The flag the render poll reads. Set only from progress(), which runs on the UI thread.
   const std::atomic<bool>& cancelFlag() const { return cancelled_; }
-  void progress(const char* /*stage*/, std::size_t done, std::size_t total) override {
+  void progress(const char* stage, std::size_t done, std::size_t total) override {
     // T20 finding 4: cancel and other progress errors are handled distinctly. This runs on the UI thread only.
-    lastDone_ = static_cast<A_long>(done);
-    lastTotal_ = static_cast<A_long>(total);
+    if (generating_) {
+      // Generate scans, interpolates, then re-reads the evaluated inputs.
+      // Keep one progress scale until the host accepts the saved result.
+      const bool scan = std::strcmp(stage, "analysing") == 0;
+      const double fraction = total ? static_cast<double>(std::min(done, total)) / total : 0;
+      lastDone_ = static_cast<A_long>((scan ? 0 : 3500) + (scan ? 3500 : 4000) * fraction);
+      lastTotal_ = 10000;
+    } else {
+      lastDone_ = static_cast<A_long>(done);
+      lastTotal_ = static_cast<A_long>(total);
+    }
     const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
     if (e == PF_Interrupt_CANCEL) {
       cancelled_.store(true);
@@ -1054,6 +1059,11 @@ class ProgressJob final : public fr::Job {
   // from the last engine progress update. The update keeps the latest progress fraction. Cancel and other
   // dialog errors stay distinct. The SDK requires these calls from the AE main/UI thread only: off that thread
   // (a solver lane) the cached flag is read and the host is never called.
+  void verifiedInput(std::size_t count) {
+    ++verified_;
+    lastDone_ = 7500 + static_cast<A_long>(2499.0 * std::min(count, verified_) / std::max<std::size_t>(1, count));
+    lastTotal_ = 10000;
+  }
   bool pollCancel() {
     if (std::this_thread::get_id() != uiThread_) return cancelled_.load();
     const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
@@ -1072,6 +1082,8 @@ class ProgressJob final : public fr::Job {
   PF_AppProgressDialogP dlg_ = nullptr;
   std::atomic<bool> cancelled_{false};
   std::thread::id uiThread_ = std::this_thread::get_id();  // the UI thread that created the dialog
+  bool generating_ = false;
+  std::size_t verified_ = 0;
   A_long lastDone_ = 0;
   A_long lastTotal_ = 0;  // latest progress fraction, kept for pollCancel
 };
@@ -1471,8 +1483,18 @@ fr::Engine engineFromPopup(int value) {
   switch (value) {
     case ae::kEngineRifeCpu: return fr::Engine::RifeCpu;
     case ae::kEngineRifeCuda: return fr::Engine::RifeCuda;
-    default: return fr::Engine::Ffmpeg;
+    case ae::kEngineFfmpeg: return fr::Engine::Ffmpeg;
+    default: refuse("Frame Repair: select a supported engine.");
   }
+}
+
+// The parameter array supplied at Generate time can be stale after a dialog update.
+st::Settings currentEngineSettings(PF_InData* in) {
+  PF_ParamDef def{};
+  ck(PF_CHECKOUT_PARAM(in, ae::kParamEngine, in->current_time, in->time_step, in->time_scale, &def), "Frame Repair engine checkout");
+  const int value = def.u.pd.value;
+  ck(PF_CHECKIN_PARAM(in, &def), "Frame Repair engine check-in");
+  return frSettings(engineFromPopup(value));
 }
 
 // Writes the manifest text into the hidden state parameter (undoable CHANGED_VALUE). Called only after durable publication.
@@ -1521,7 +1543,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   go.analysisWidth = 480;
   go.rife.workerScript = rifeWorkerPath();
 
-  ProgressJob job(s);
+  ProgressJob job(s, true);
   UpstreamSource source(s, inst.effect, tm, &job.cancelFlag());
   st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
   ResultSink sink(pub);
@@ -1572,11 +1594,12 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
     if (k.frame < tm.k0 || k.frame >= tm.k0 + tm.count) refuse("Frame Repair: an input frame is outside the layer range");
     const fr::Frame f = source.read(static_cast<std::size_t>(k.frame - tm.k0));
     feedFrame(f, k.frame, tm, c);
+    job.verifiedInput(source.count());
   };
 
   st::PublishCallbacks cb;
   cb.reader = reader;
-  cb.settings = [&]() -> st::Settings { return frSettings(engineFromPopup(params[ae::kParamEngine]->u.pd.value)); };
+  cb.settings = [&]() -> st::Settings { return currentEngineSettings(in); };
   cb.edits = [&]() -> st::Edits {
     st::Edits e;
     // T20 finding 3: the live timing is re-read before the publication switch; a changed frame model refuses the
@@ -1595,7 +1618,16 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
       throw st::StoreError(st::Code::InputsChanged, "Project changed during Generate. The previous result stays active.");
     return false;
   };
+  // Marker edits need not affect rendered pixels. Check them independently
+  // after the last dialog pump on each side of the durable rename.
+  const auto confirmLive = [&] {
+    if (currentEngineSettings(in) != snap.settings || !sameTiming(readTiming(s, inst.layer), tm) ||
+        !sameStarts(readMarkerStarts(s, inst.layer), starts))
+      throw st::StoreError(st::Code::InputsChanged, "Frame Repair inputs or markers changed. Generate again.");
+  };
+  cb.beforeRename = confirmLive;
   cb.switchManifest = [&](const std::string& text) -> bool {
+    confirmLive();
     switchManifest(in, params, text);
     return true;
   };
@@ -1913,17 +1945,6 @@ void captureInstanceIdentity(PF_InData* in) {
   s.handle->host_unlock_handle(in->sequence_data);
 }
 
-// The current Engine value as store settings, read in the Status DRAW only (checked out and back in before returning).
-st::Settings currentSettingsForStatus(PF_InData* in) {
-  PF_ParamDef def;
-  std::memset(&def, 0, sizeof def);
-  const PF_Err e = PF_CHECKOUT_PARAM(in, ae::kParamEngine, in->current_time, in->time_step, in->time_scale, &def);
-  if (e != PF_Err_NONE) refuse("the Engine setting could not be read for the Status line (host error " + std::to_string(static_cast<int>(e)) + ")");
-  const fr::Engine engine = engineFromPopup(def.u.pd.value);
-  PF_CHECKIN_PARAM(in, &def);
-  return frSettings(engine);
-}
-
 // Pending-edit comparison (store::pendingChanges): the exact ordered Source marker starts against the published identity.
 // Read-only, from this DRAW's own effect reference. Nothing is retained, inserted, deleted or written.
 st::Pending currentPending(PF_InData* in, const st::Manifest& m) {
@@ -1933,7 +1954,7 @@ st::Pending currentPending(PF_InData* in, const st::Manifest& m) {
   ck(s.pfi->AEGP_GetEffectLayer(in->effect_ref, &layer), "AEGP_GetEffectLayer");
   st::Edits edits;
   edits.markerStarts = markerRationals(readMarkerStarts(s, layer));
-  return st::pendingChanges(m, currentSettingsForStatus(in), edits);
+  return st::pendingChanges(m, currentEngineSettings(in), edits);
 }
 
 // Text of the two read-only rows, from the active snapshot in the state parameter. Reads nothing else except, for the
