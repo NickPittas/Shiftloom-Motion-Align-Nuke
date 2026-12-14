@@ -176,11 +176,15 @@ FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancell
   }
   checkCancel(cancelled_);
   std::string error;
-  if (!process_.start({python.u8string(), "-I", "-B", "-u", provision.worker, "--model", provision.model}, env, error))
-    broke("Could not start the face worker: " + error);
-  if (isCancelled(cancelled_)) {
+  try {
+    if (!process_.start({python.u8string(), "-I", "-B", "-u", provision.worker, "--model", provision.model}, env, error))
+      broke("Could not start the face worker: " + error);
+    checkCancel(cancelled_);
+  } catch (...) {
+    // start can throw after acquiring the child. The caller does not own
+    // a completed FaceSession yet, so check settlement here before unwinding.
     stop();
-    cancelledError();
+    throw;
   }
 }
 
