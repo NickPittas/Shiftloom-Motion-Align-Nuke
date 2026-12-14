@@ -74,6 +74,7 @@ struct ViewJob {
   std::vector<ma::FrameMeta> targetMeta, sourceMeta;
   std::vector<std::uint8_t> targetQ, sourceQ;
   mn::HostRoleCapture target, source;
+  std::uint64_t scratchFloats = 0, maskFloats = 0;
   bool sourceDone = false;
   bool solved = false;
   // Match mask (optional): wiring snapshot at the first frame of this view, one 640x360 top-down uint8 plane per Target ordinal
@@ -333,7 +334,7 @@ public:
     _views.clear();
     _readyText.clear();
     _outcome.clear();
-    _revision = editVersionHash().value();
+    _revision = nodeEditVersionHash().value();
     _startError.clear();
     if (!Thread::OnMainThread()) _startError = "Analysis setup requires the Nuke main thread.";
     else if (!mn::readRootColorBinding(this, _color, _startError) && _startError.empty())
@@ -373,7 +374,7 @@ public:
           mn::AnalysisColorBinding now;
           std::string why;
           if (!mn::readRootColorBinding(this, now, why) || now.identity != _color.identity ||
-              !DD::Image::root_real_fps || editVersionHash().value() != _revision ||
+              !DD::Image::root_real_fps || nodeEditVersionHash().value() != _revision ||
               live<std::string>("pairs") != _runPairs || live<bool>("whole_frames") != _runWholeFrames ||
               live<bool>("detect_cuts") != _runDetectCuts)
             throw mn::HostAcquireError("Inputs or settings changed. Analyse again.");
@@ -601,6 +602,8 @@ private:
         maskBytes = ma::checkedMul(static_cast<std::uint64_t>(vj.targetRange.count()), ma::kFastTimingMaskBytes);
         maskRasters = ma::checkedMul(ma::checkedMul(ma::checkedMul(static_cast<std::uint64_t>(mp.width), static_cast<std::uint64_t>(mp.height)), 4), 2);
       }
+      vj.maskFloats = maskRasters / (2 * sizeof(float));
+      vj.scratchFloats = std::max(frameBytes / sizeof(float), vj.maskFloats);
       const std::uint64_t need = ma::checkedAdd(ma::checkedAdd(ma::checkedAdd(retained, qBytes), ma::checkedAdd(maskBytes, maskRasters)), frameBytes);
       if (need > analysisAllowance())
         throw mn::HostAcquireError("not enough memory for this analysis (" + std::to_string(need) + " bytes of analysis planes and frame buffer)");
@@ -618,6 +621,12 @@ private:
     const std::int64_t scount = vj.sourceRange.count();
     const double total = static_cast<double>(tcount + scount);
 
+    // Bound the reused conversion storage even when views interleave.
+    // Release before growing, and check every real frame against admission.
+    if (_frameBuffer.capacity() != vj.scratchFloats) {
+      std::vector<float>().swap(_frameBuffer);
+      _frameBuffer.reserve(vj.scratchFloats);
+    }
     if (!vj.sourceDone) {
       progressMessage("Reading Source frames");
       for (std::int64_t f = vj.sourceRange.first; f <= vj.sourceRange.last; ++f) {
@@ -658,7 +667,7 @@ private:
       if (vj.maskWired) {
         // Same native Target frame/view; the alpha plane and its graph hash are captured for the timing stage and the publication recheck.
         const mn::HostFrameAcquirer::MaskFrame mf =
-            _acq->acquireMask(af.meta, frame, view, _frameBuffer, vj.targetMask.data() + static_cast<std::size_t>(idx) * ma::kFastTimingMaskBytes);
+            _acq->acquireMask(af.meta, frame, view, _frameBuffer, vj.maskFloats, vj.targetMask.data() + static_cast<std::size_t>(idx) * ma::kFastTimingMaskBytes);
         vj.maskHash.push_back(mf.hash);
       }
       emitFraction(0.4 * static_cast<double>(scount + idx + 1) / total);

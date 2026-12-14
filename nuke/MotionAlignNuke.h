@@ -151,7 +151,7 @@ public:
   // frame/view into `rasterScratch` (caller-owned, reused), area-resamples to the 640x360 top-down uint8 `plane` (kProxyWidth*kProxyHeight
   // bytes, written fully: all zeros when the mask carries no alpha). The mask format may differ from the Target's if the display aspect
   // (format x pixel aspect) is equal (makeGeometry rule; otherwise HostAcquireError). Throws ma::Cancelled / HostAcquireError.
-  MaskFrame acquireMask(const FrameMeta& targetMeta, std::int64_t frame, int view, std::vector<float>& rasterScratch, std::uint8_t* plane);
+  MaskFrame acquireMask(const FrameMeta& targetMeta, std::int64_t frame, int view, std::vector<float>& rasterScratch, std::uint64_t maxFloats, std::uint8_t* plane);
 
   void setTimers(HostTimers* t) { timers_ = t; }
 

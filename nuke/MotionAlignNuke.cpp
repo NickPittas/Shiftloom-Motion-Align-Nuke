@@ -294,7 +294,7 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::probeMask(std::int64_t frame, in
   return m;
 }
 
-HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm, std::int64_t frame, int view, std::vector<float>& buf, std::uint8_t* plane) {
+HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm, std::int64_t frame, int view, std::vector<float>& buf, std::uint64_t maxFloats, std::uint8_t* plane) {
   using namespace DD::Image;
   if (!plane) throw HostAcquireError("Match mask: no destination plane");
   ResetGuard guard{exec_};  // runs last, after the Interest below is gone
@@ -326,6 +326,7 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm,
   if (w > std::numeric_limits<int>::max() / 4 || h > std::numeric_limits<int>::max() / 4) throw HostAcquireError(at + ": the Match mask extent exceeds the supported range");
   const std::uint64_t floats = checkedMul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h));
   try {
+    if (floats > maxFloats || floats > buf.capacity()) throw HostAcquireError(at + ": mask exceeds the reserved dimensions");
     buf.assign(static_cast<std::size_t>(floats), 0.0f);
   } catch (const std::bad_alloc&) {
     throw HostAcquireError(at + ": not enough memory for the Match mask (" + std::to_string(checkedMul(floats, 4)) + " bytes)");
@@ -477,6 +478,7 @@ AcquiredFrame HostFrameAcquirer::acquire(const HostFrameRequest& req, const Nati
       throw HostAcquireError("host acquisition: frame extent exceeds the analysis conversion range");
     const std::uint64_t floats = checkedMul(checkedMul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h)), 4);
     try {
+      if (floats > fb->capacity()) throw HostAcquireError("Frame exceeds the reserved analysis dimensions.");
       fb->resize(static_cast<std::size_t>(floats));  // admission: checked product, clean failure on allocation
     } catch (const std::bad_alloc&) {
       throw HostAcquireError("host acquisition: not enough memory for one native frame (" + std::to_string(checkedMul(floats, 4)) + " bytes)");
@@ -1483,10 +1485,22 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
   const FastRecipe& rcp = *job.recipe;
   std::string key = job.nodeKey + "|" + job.record->id + "|" + std::to_string(job.outFrame) + "|" + std::to_string(job.outView) + "|t" + std::to_string(job.target->hash().value());
   for (unsigned k = 0; k < (rcp.method == FastMethod::DoubleWarp ? 2u : 1u); ++k) key += "|d" + std::to_string(rcp.donorFrame[k]) + ":" + std::to_string(job.donor[k]->hash().value());
-  std::shared_ptr<FrameEntry> entry = frameEntry(key);
-  {
-    std::lock_guard<std::mutex> lk(entry->m);
-    if (entry->failure) std::rethrow_exception(entry->failure);
+  std::shared_ptr<FrameEntry> entry;
+  for (;;) {
+    if (cancelled && cancelled()) throw Cancelled{};
+    entry = frameEntry(key);
+    std::unique_lock<std::mutex> lk(entry->m);
+    if (entry->failure) {
+      try {
+        std::rethrow_exception(entry->failure);
+      } catch (const Cancelled&) {
+        // Only the producer was cancelled. A still-live consumer must
+        // reacquire the replacement entry and produce its own row.
+        lk.unlock();
+        entry.reset();
+        continue;
+      }
+    }
     if (!entry->ready) {
       try {
         prepareEntry(*entry, job, mismatch, cancelled);
@@ -1499,6 +1513,7 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
         throw;
       }
     }
+    break;
   }
   out.erase(channels);
   const FrameMeta& tm = entry->targetMeta;
