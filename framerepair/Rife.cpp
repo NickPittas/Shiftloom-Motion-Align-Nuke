@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -907,7 +908,126 @@ RifeSession::~RifeSession() = default;
 const RifeProfile& RifeSession::profile() const { return impl_->profile; }
 const RifeIdentity& RifeSession::identity() const { return impl_->identity; }
 
+namespace {
+// One caller at a time. Never retain host worlds, cancellation callbacks or
+// frame buffers between requests. Only the CUDA session stays warm.
+class RetimeWorker {
+ public:
+  using Session = std::unique_ptr<RifeSession>;
+  using Task = std::packaged_task<Image(Session&)>;
+  std::timed_mutex admission;
+
+  ~RetimeWorker() { stop(); }
+
+  void stop() {
+    if (!thread_.joinable()) return;
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_one();
+    thread_.join();
+    stopping_ = false;
+  }
+
+  Image run(Task task, std::atomic<bool>& abort, const CancelFn& cancel) {
+    auto result = task.get_future();
+    if (!thread_.joinable()) thread_ = std::thread([this] { loop(); });
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      pending_ = std::move(task);
+    }
+    wake_.notify_one();
+    // Always join the request before the caller's images leave scope.
+    try {
+      while (result.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
+        if (cancel()) abort = true;
+    } catch (...) {
+      abort = true;
+      result.wait();
+      throw;
+    }
+    auto image = result.get();
+    if (abort || cancel()) throw cancelledError();
+    return image;
+  }
+
+ private:
+  void loop() {
+    Session session;
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+      auto ready = [&] { return stopping_ || pending_.valid(); };
+      if (session) wake_.wait_for(lock, std::chrono::seconds(10), ready);
+      else wake_.wait(lock, ready);
+      if (!pending_.valid()) {
+        lock.unlock();
+        if (session) {
+          try { session->shutdownChecked([] { return false; }); }
+          catch (...) { /* Destruction reaps a spent worker and enforces the permit. */ }
+          session.reset();
+        }
+        lock.lock();
+        if (stopping_) return;
+        continue;
+      }
+      Task job = std::move(pending_);
+      lock.unlock();
+      job(session);
+      lock.lock();
+    }
+  }
+
+  std::thread thread_;
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  Task pending_;
+  bool stopping_ = false;
+};
+
+RetimeWorker& retimer() {
+  static RetimeWorker instance;
+  return instance;
+}
+
+std::unique_lock<std::timed_mutex> acquireRetime(const CancelFn& cancel) {
+  std::unique_lock<std::timed_mutex> lock(retimer().admission, std::defer_lock);
+  do {
+    if (cancel()) throw cancelledError();
+  } while (!lock.try_lock_for(std::chrono::milliseconds(20)));
+  return lock;
+}
+}  // namespace
+
+Image RifeSession::retimeFrame(const Image& a, const Image& b, double phase, const fs::path& worker, const CancelFn& cancel) {
+  auto guard = acquireRetime(cancel);
+  std::atomic<bool> abort{false};
+  return retimer().run(RetimeWorker::Task([&](RetimeWorker::Session& session) {
+    const CancelFn stopped = [&] { return abort.load(); };
+    try {
+      if (!session) session = openExclusive({{}, worker}, Backend::Cuda, stopped);
+      return session->interpolate(a, b, phase, stopped);
+    } catch (...) {
+      session.reset();
+      throw;
+    }
+  }), abort, cancel);
+}
+
+void RifeSession::stopRetime() {
+  std::lock_guard<std::timed_mutex> lock(retimer().admission);
+  retimer().stop();
+}
+
 std::unique_ptr<RifeSession> RifeSession::open(const RifeConfig& config, Backend backend, const CancelFn& cancel) {
+  // Analyze and Generate own their own checked batch lifetime. A warm
+  // interactive model must relinquish the single process permit first.
+  auto guard = acquireRetime(cancel);
+  retimer().stop();
+  return openExclusive(config, backend, cancel);
+}
+
+std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config, Backend backend, const CancelFn& cancel) {
   const fs::path dataDir = config.dataDir.empty() ? defaultDataDir() : config.dataDir;
   auto impl = std::make_unique<Impl>();
   impl->profile = loadRifeProfile(dataDir, backend);  // re-read on every open

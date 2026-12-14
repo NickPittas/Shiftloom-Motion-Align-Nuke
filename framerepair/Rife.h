@@ -81,7 +81,13 @@ public:
   // close, wait for exit 0 and a clean end of output, within the cleanup deadline.
   void shutdownChecked(const CancelFn& cancel);
 
+  // Serializes interactive frames on one session owner. Host callbacks stay on the caller.
+  static Image retimeFrame(const Image& a, const Image& b, double phase,
+                           const std::filesystem::path& worker, const CancelFn& cancel);
+  static void stopRetime();
+
 private:
+  static std::unique_ptr<RifeSession> openExclusive(const RifeConfig&, Backend, const CancelFn&);
   struct Impl;
   explicit RifeSession(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;

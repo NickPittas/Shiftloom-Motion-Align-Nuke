@@ -143,6 +143,9 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
                                          PF_LayerDef *, void *extra) {
   try {
     switch (cmd) {
+    case PF_Cmd_GLOBAL_SETDOWN:
+      fr::RifeSession::stopRetime();
+      break;
     case PF_Cmd_GLOBAL_SETUP:
       out->my_version = ae::kEffectVersion;
       out->out_flags = 0x02000006;
