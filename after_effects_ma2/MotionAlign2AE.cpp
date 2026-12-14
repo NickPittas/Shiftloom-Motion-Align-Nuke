@@ -279,9 +279,14 @@ std::string readHandleText(const PF_HandleSuite1* hs, PF_Handle h) {
 // ======================================================================================================================
 // B. Transient UI identity (sequence data). Captured at the permitted DRAW event; identifiers only, never raw handles.
 // ======================================================================================================================
+// If AE cannot even lock the sequence handle, no field in it can invalidate the
+// last draw. Retire that generation of transient captures until each redraws.
+// Keep the sequence layout unchanged. Zero always means invalid.
+std::atomic<std::uint32_t> uiGeneration{1};
+
 struct UiIdentity {
   std::uint32_t magic = 0x4D413249;     // "MA2I"
-  std::uint32_t valid = 0;              // 1 only after a DRAW captured the identity of this instance
+  std::uint32_t valid = 0;              // generation of the last successful DRAW
   std::int64_t compItemId = 0;          // comp item ID of the layer that carries this effect
   std::int64_t layerId = 0;             // layer ID of the Source layer (this effect's layer)
   std::int32_t detectCutsStreamId = 0;  // AEGP_GetUniqueStreamID of this instance's Detect cuts stream
@@ -294,7 +299,7 @@ UiIdentity readUi(const PF_HandleSuite1* hs, PF_Handle h) {
   if (!p) return UiIdentity();
   std::memcpy(&u, p, sizeof u);
   hs->host_unlock_handle(h);
-  if (u.magic != 0x4D413249) return UiIdentity();
+  if (u.magic != 0x4D413249 || u.valid != uiGeneration.load()) return UiIdentity();
   return u;
 }
 bool writeUi(const PF_HandleSuite1* hs, PF_Handle h, const UiIdentity& u) {
@@ -512,10 +517,10 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   popup("Results folder", g_resultsChoice.c_str(), ma2::kParamResults, 1, true, false, true);
 
   checkbox("Detect cuts", ma2::kParamDetectCuts);
-  checkbox("Keep whole Source frames", ma2::kParamKeepWhole);
+  checkbox("Automatic: keep whole frames", ma2::kParamKeepWhole);
   checkbox("Follow Performance", ma2::kParamFollow);
   popup("Priority", "Face|Lips", ma2::kParamPriority, ma2::kPriorityFace, false, false);
-  popup("Sampling", "Whole Frames|RIFE CPU|RIFE CUDA", ma2::kParamSampling, ma2::kSamplingWhole, false, false);
+  popup("Sampling", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames", ma2::kParamSampling, ma2::kSamplingAuto, false, false);
   for (int i = 0; i < ma2::kPairCount; ++i) {
     const std::string n = std::to_string(i + 1);
     checkbox("Pair " + n + " enabled", ma2::pairEnableIndex(i));
@@ -573,16 +578,13 @@ void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
   if (got) stream->AEGP_DisposeStreamValue(&value);
   stream->AEGP_DisposeStream(followStream);
 
-  std::vector<int> conditional = {ma2::kParamPriority, ma2::kParamSampling, ma2::kParamHoldEnable, ma2::kParamHoldFrame};
-  for (int i = 0; i < ma2::kPairCount; ++i) {
-    conditional.push_back(ma2::pairEnableIndex(i));
-    conditional.push_back(ma2::pairTargetIndex(i));
-    conditional.push_back(ma2::pairSourceIndex(i));
-  }
-  for (int index : conditional) {
+  // Clear stale hidden flags saved by the earlier Follow-only controls.
+  for (int index = ma2::kParamPriority; index <= ma2::kParamHoldFrame; ++index) {
+    const bool followOnly = index == ma2::kParamPriority || index == ma2::kParamHoldEnable || index == ma2::kParamHoldFrame;
     AEGP_StreamRefH st = nullptr;
     if (stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eff, index, &st) != A_Err_NONE || !st) continue;
-    const A_Err setErr = dyn->AEGP_SetDynamicStreamFlag(st, AEGP_DynStreamFlag_HIDDEN, FALSE, follow ? FALSE : TRUE);
+    const A_Err setErr = dyn->AEGP_SetDynamicStreamFlag(st, AEGP_DynStreamFlag_HIDDEN, FALSE,
+        followOnly && !follow ? TRUE : FALSE);
     stream->AEGP_DisposeStream(st);
     if (setErr != A_Err_NONE) break;  // best effort: visibility is re-applied on every DRAW; stop at the first failure
   }
@@ -594,9 +596,11 @@ void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
 // is invalidated before the capture is attempted, so a failed acquisition can never leave it reusable.
 void captureIdentity(PF_InData* in) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
-  if (!hs) return;
-  // Invalidate first: any failure below leaves the identity invalid, and Analyse then asks for a fresh draw.
-  writeUi(hs.get(), static_cast<PF_Handle>(in->sequence_data), UiIdentity());
+  if (!hs || !writeUi(hs.get(), static_cast<PF_Handle>(in->sequence_data), UiIdentity())) {
+    ++uiGeneration;
+    return;
+  }
+  const auto generation = uiGeneration.load();
   SuiteRef<AEGP_PFInterfaceSuite1> pfi(in->pica_basicP, kAEGPPFInterfaceSuite, kAEGPPFInterfaceSuiteVersion1);
   SuiteRef<AEGP_LayerSuite9> layer(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   SuiteRef<AEGP_CompSuite13> comp(in->pica_basicP, kAEGPCompSuite, kAEGPCompSuiteVersion13);
@@ -625,11 +629,11 @@ void captureIdentity(PF_InData* in) {
   if (ok) {
     applyFollowVisibility(in->pica_basicP, eff);
     UiIdentity u;
-    u.valid = 1;
+    u.valid = generation;
     u.compItemId = cid;
     u.layerId = lid;
     u.detectCutsStreamId = uniqueId;
-    writeUi(hs.get(), static_cast<PF_Handle>(in->sequence_data), u);
+    if (!writeUi(hs.get(), static_cast<PF_Handle>(in->sequence_data), u)) ++uiGeneration;
   }
   effect->AEGP_DisposeEffect(eff);
 }
@@ -639,7 +643,10 @@ PF_Err sequenceSetup(PF_InData* in, PF_OutData* out) {
   if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
   PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(sizeof(UiIdentity)));
   if (!h) return PF_Err_OUT_OF_MEMORY;
-  writeUi(hs.get(), h, UiIdentity());
+  if (!writeUi(hs.get(), h, UiIdentity())) {
+    hs->host_dispose_handle(h);
+    return PF_Err_OUT_OF_MEMORY;
+  }
   out->sequence_data = h;
   return PF_Err_NONE;
 }
@@ -649,7 +656,10 @@ PF_Err sequenceResetup(PF_InData* in, PF_OutData* out) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
   if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
   PF_Handle h = static_cast<PF_Handle>(in->sequence_data);
-  writeUi(hs.get(), h, UiIdentity());
+  if (!writeUi(hs.get(), h, UiIdentity())) {
+    ++uiGeneration;
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
   out->sequence_data = h;
   return PF_Err_NONE;
 }
@@ -662,7 +672,7 @@ PF_Err sequenceSetdown(PF_InData* in) {
 // Values read on the UI thread from the current parameter values.
 struct Options {
   bool followPerformance = false, detectCuts = false, keepWhole = false;
-  A_long priority = ma2::kPriorityFace, sampling = ma2::kSamplingWhole;
+  A_long priority = ma2::kPriorityFace, sampling = ma2::kSamplingAuto;
   bool holdEnabled = false;
   std::int64_t holdFrame = 0;
   std::vector<std::pair<std::int64_t, std::int64_t>> pairs;  // enabled (target, source)
@@ -1682,11 +1692,15 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   perf::Request request;
   request.settings.followPerformance = opt.followPerformance;
   request.settings.detectCuts = opt.detectCuts;
-  request.settings.wholeFrames = opt.keepWhole;
+  if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingWhole)
+    refuse("Choose a supported sampling method.");
+  request.sampleFast = opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda;
+  request.settings.wholeFrames = opt.sampling == ma2::kSamplingWhole ||
+                                 (opt.sampling == ma2::kSamplingAuto && opt.keepWhole);
   request.settings.matchMask = false;
   request.settings.performance.priority = opt.priority == ma2::kPriorityLips ? perf::Priority::Lips : perf::Priority::Face;
   for (const auto& p : opt.pairs) request.settings.performance.anchors.push_back(perf::Anchor{p.first, p.second});
-  if (opt.holdEnabled) request.settings.performance.holdAfter = opt.holdFrame;
+  if (opt.followPerformance && opt.holdEnabled) request.settings.performance.holdAfter = opt.holdFrame;
   request.settings.performance.sampling = opt.sampling == ma2::kSamplingRifeCuda   ? perf::Sampling::RifeCuda
                                           : opt.sampling == ma2::kSamplingRifeCpu ? perf::Sampling::RifeCpu
                                                                                   : perf::Sampling::Whole;
@@ -1723,7 +1737,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   hooks.reader = &reader;
   hooks.identity = &identity;
   hooks.slots = &slots;
-  if (opt.sampling != ma2::kSamplingWhole)
+  if (request.sampleFast)
     hooks.rife = perf::makeRifeFactory(dataDirectory(), tools.empty() ? std::string() : tools + "\\rife_worker.py");
   // Cancellation and progress hooks stay pure host-free atomics: solver threads may call them and they never
   // touch the host. Host dialog pumping runs only through callerCheckpoint, invoked synchronously on the
@@ -1855,7 +1869,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // compared in full - layer IDs, comp item, dimensions, rates, in point, duration, frame count and every frame
   // time - because a layer whose interval or timing changed describes different inputs even when its pixels are
   // identical. The freshly resolved roles serve the publication reads below.
-  {
+  const auto refreshRoles = [&] {
     AEGP_StreamValue2 val2;
     std::memset(&val2, 0, sizeof val2);
     AEGP_LayerParamStage stage2 = AEGP_LayerParamStage_SOURCE;
@@ -1869,13 +1883,17 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     AEGP_LayerH targetLayer2 = nullptr;
     if (lay->AEGP_GetLayerFromLayerID(re.comp, targetId2, &targetLayer2) != A_Err_NONE || !targetLayer2)
       refuse("the chosen Target layer is not in this composition");
-    const RoleTime tgFresh = resolveRole(in->pica_basicP, targetLayer2, "target");
-    const RoleTime sgFresh = resolveRole(in->pica_basicP, re.layer, "source");
+    AEGP_LayerH sourceLayer2 = nullptr;
+    if (lay->AEGP_GetLayerFromLayerID(re.comp, sourceId, &sourceLayer2) != A_Err_NONE || !sourceLayer2)
+      throw store::StoreError(store::Code::InputsChanged, "Source layer changed during Analyse.");
+    RoleTime tgFresh = resolveRole(in->pica_basicP, targetLayer2, "target");
+    RoleTime sgFresh = resolveRole(in->pica_basicP, sourceLayer2, "source");
     if (!sameCapture(tgFresh, tg) || !sameCapture(sgFresh, sg))
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
-    tg = tgFresh;
-    sg = sgFresh;
-  }
+    tg = std::move(tgFresh);
+    sg = std::move(sgFresh);
+  };
+  refreshRoles();
 
   // Record every input the engine evaluated, each under its analysis-time digest (S-2/M-3). job.recordInput
   // re-reads the input now and compares it with the recorded digest: a read that no longer matches refuses the
@@ -1927,17 +1945,16 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     // Reached only after a durable publication. The previous manifest is kept if this fails.
     SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
     if (!hs) return false;
-    PF_Handle* slot = &params[ma2::kParamState]->u.arb_d.value;
-    if (!*slot) {
-      *slot = newHandleText(hs.get(), std::string());
-      if (!*slot) return false;
-    }
-    if (hs->host_resize_handle(static_cast<A_HandleSize>(manifestText.size()), slot) != PF_Err_NONE) return false;
-    void* dst = hs->host_lock_handle(*slot);
-    if (!dst) return false;
-    std::memcpy(dst, manifestText.data(), manifestText.size());
-    hs->host_unlock_handle(*slot);
-    params[ma2::kParamState]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+    // The final progress update may have dispatched edits after the input
+    // verification pass. Recheck timing once here, not once per input row.
+    refreshRoles();
+    PF_Handle replacement = newHandleText(hs.get(), manifestText);
+    if (!replacement) return false;
+    // As in Frame Repair, AE owns the previous arbitrary value and disposes
+    // it via PF_Arbitrary_DISPOSE_FUNC. Never resize or unlock it here.
+    auto& state = *params[ma2::kParamState];
+    state.u.arb_d.value = replacement;
+    state.uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
     return true;
   };
   job.publish(snapshot, callbacks);

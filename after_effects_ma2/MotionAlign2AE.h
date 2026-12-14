@@ -34,8 +34,8 @@ enum ParamIndex : int {
   kParamKeepWhole = 6,    // checkbox, default off (Keep whole Source frames)
   kParamFollow = 7,       // checkbox, default off (Follow Performance)
   kParamPriority = 8,     // popup Face / Lips (conditional on Follow Performance)
-  kParamSampling = 9,     // popup Whole Frames / RIFE CPU / RIFE CUDA (conditional)
-  kParamPairFirst = 10,   // 8 pairs x (enable, Target frame, Source frame), conditional
+  kParamSampling = 9,     // popup Automatic / RIFE CPU / RIFE CUDA / Whole Frames
+  kParamPairFirst = 10,   // 8 pairs x (enable, Target frame, Source frame)
   kParamHoldEnable = 34,  // checkbox, conditional
   kParamHoldFrame = 35,   // Target frame for Hold after frame, conditional
   kParamState = 36,       // hidden arbitrary manifest (persistent, undoable)
@@ -51,7 +51,7 @@ inline int pairSourceIndex(int i) { return kParamPairFirst + 3 * i + 2; }
 // Popup values are 1-based in After Effects.
 enum StatusValue : int { kStNotAnalysed = 1, kStAnalysed, kStRefused, kStCancelled, kStPending, kStUncertain };
 enum PriorityValue : int { kPriorityFace = 1, kPriorityLips };
-enum SamplingValue : int { kSamplingWhole = 1, kSamplingRifeCpu, kSamplingRifeCuda };
+enum SamplingValue : int { kSamplingAuto = 1, kSamplingRifeCpu, kSamplingRifeCuda, kSamplingWhole };
 
 }  // namespace shiftloom::ma2::ae
 

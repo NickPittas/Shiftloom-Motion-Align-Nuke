@@ -1800,7 +1800,8 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
         FastTiming& ft = out.timing[static_cast<std::size_t>(i)];
         ft.tier = pf.tier;
         ft.guided = g;
-        if (wholeFrames && pf.blend && pf.ncand == 2 && pf.cand[1] <= pf.upper &&
+        if (wholeFrames && pf.tier == FastTimingTier::Interpolated && pf.blend && pf.ncand == 2 &&
+            pf.cand[1] == pf.cand[0] + 1 && pf.cand[1] <= pf.upper &&
             changeS[pf.cand[0]] <= kShotCut)
           ft.fractionalPhase = pf.cand[0] + pf.u;
         ft.held = pf.tier != FastTimingTier::Accepted && pf.tier != FastTimingTier::Timed && i > static_cast<int>(tsp.begin) &&
@@ -1839,28 +1840,6 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
       r.donorFrame[1] = r.method == FastMethod::DoubleWarp ? source.frames[r.donorIndex[1]].frame : r.donorFrame[0];
       r.matchScore = matchScoreOf[static_cast<std::size_t>(i)];
       ctx.units(1);
-    }
-    // Give repeated approximate matches distinct subframes inside the nearest
-    // donor's half-frame interval. Preserve all exact matches and shot edges.
-    if (wholeFrames) {
-      for (std::size_t j = 0; j < out.targetShots.size(); ++j) {
-        const auto& t = out.targetShots[j];
-        const auto& s = out.sourceShots[j];
-        for (auto i = t.begin; i < t.end;) {
-          const auto start = i++;
-          const auto d = out.recipes[start].donorIndex[0];
-          if (out.timing[start].tier != FastTimingTier::Approximate) continue;
-          while (i < t.end && out.timing[i].tier == FastTimingTier::Approximate &&
-                 out.recipes[i].donorIndex[0] == d) ++i;
-          if (i - start < 2 || start == t.begin || i == t.end || d <= s.begin || d + 1 >= s.end ||
-              out.recipes[start - 1].donorIndex[0] != d - 1 || out.recipes[i].donorIndex[0] != d + 1 ||
-              changeS[d - 1] > kShotCut || changeS[d] > kShotCut) continue;
-          for (auto k = start; k < i; ++k) {
-            const double offset = (k - start + 0.5) / (i - start) - 0.5;
-            if (offset != 0.0) out.timing[k].fractionalPhase = d + offset;
-          }
-        }
-      }
     }
     const auto t2 = Clock::now();
     out.times.descriptors = secondsSince(t0, tDesc);

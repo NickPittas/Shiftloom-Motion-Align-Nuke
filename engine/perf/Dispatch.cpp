@@ -220,6 +220,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
         donor == donors.end() || *donor != pin.source) refuse("Manual match outside the input ranges");
     const auto t = static_cast<std::size_t>(pin.target - target.start);
     const auto d = static_cast<std::uint32_t>(donor - donors.begin());
+    if (pinned[t]) refuse("Only one manual match is allowed per Target frame");
     if (options.detectCuts) {
       bool within = false;
       for (std::size_t i = 0; i < result.targetShots.size(); ++i) {
