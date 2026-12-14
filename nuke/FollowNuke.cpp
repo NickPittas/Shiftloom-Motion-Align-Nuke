@@ -88,6 +88,12 @@ Clip movieAt(Iop &image, int role, std::int64_t frame, int view, const Clip *exp
             << " requires " << field << " = " << required << ", got " << actual << ".";
     throw HostAcquireError(message.str());
   };
+  // A validated Read can retain cached metadata after releasing its decoder.
+  // Request data preparation once, then require the same live timing evidence.
+  if (!rd->getReader()) {
+    rd->open();
+    fullScale(*rd, frame, view);
+  }
   auto *reader = rd->getReader();
   check("Reader available", reader != nullptr, true);
   check("Reader video", reader->videosequence(), true);
