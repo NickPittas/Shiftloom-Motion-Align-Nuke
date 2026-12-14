@@ -1656,6 +1656,10 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   if (lay->AEGP_GetLayerFromLayerID(re.comp, targetId, &targetLayer) != A_Err_NONE || !targetLayer)
     refuse("the chosen Target layer is not in this composition");
 
+  SuiteRef<AEGP_RenderSuite5> renderClock(in->pica_basicP, kAEGPRenderSuite, kAEGPRenderSuiteVersion5);
+  if (!renderClock) refuse("the render timestamp suite is unavailable");
+  AEGP_TimeStamp capturedAt{};
+  ck(renderClock->AEGP_GetCurrentTimestamp(&capturedAt), "AEGP_GetCurrentTimestamp(Analyse)");
   AnalyzeProgress progress(in);
   progress.pump(0, 1, true);
   RoleTime tg = resolveRole(in->pica_basicP, targetLayer, "target");
@@ -1936,6 +1940,12 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
        "AEGP_GetStreamInputStageCycleSafeLimit(Target, dialog pump re-check)");
     if (targetId3 != targetId || stage3 != AEGP_LayerParamStage_ALL_EFFECTS || limit3 != AEGP_LayerParamStage_ALL_EFFECTS)
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
+    // The host can dispatch pixel edits even after the last digest read.
+    // The SDK timestamp covers render-affecting changes across the project.
+    AEGP_TimeStamp now{};
+    ck(renderClock->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(publication)");
+    if (std::memcmp(&capturedAt, &now, sizeof now) != 0)
+      throw store::StoreError(store::Code::InputsChanged, "Project changed during Analyse. The previous result stays active.");
     const Options live = drawOptions(in);
     if (settingsOf(live) != snapshot.settings || !sameEdits(editsOf(live), snapshot.edits))
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");

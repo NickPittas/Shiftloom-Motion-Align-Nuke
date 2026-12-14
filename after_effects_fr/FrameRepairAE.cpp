@@ -1495,6 +1495,9 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
     if (inst.effect) s.effect->AEGP_DisposeEffect(inst.effect);
   });
 
+  if (!s.render) refuse("the render timestamp suite is unavailable");
+  AEGP_TimeStamp capturedAt{};
+  ck(s.render->AEGP_GetCurrentTimestamp(&capturedAt), "AEGP_GetCurrentTimestamp(Generate)");
   const Timing tm = readTiming(s, inst.layer);
   const std::vector<A_Time> starts = readMarkerStarts(s, inst.layer);
   // T20 finding 3: a marker start is eligible only inside the layer's active range [in, out). Eligible starts are
@@ -1584,7 +1587,14 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
     return e;
   };
   cb.maskConnected = [] { return false; };
-  cb.cancelled = [&] { return job.pollCancel(); };
+  cb.cancelled = [&] {
+    if (job.pollCancel()) return true;
+    AEGP_TimeStamp now{};
+    ck(s.render->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(publication)");
+    if (std::memcmp(&capturedAt, &now, sizeof now) != 0)
+      throw st::StoreError(st::Code::InputsChanged, "Project changed during Generate. The previous result stays active.");
+    return false;
+  };
   cb.switchManifest = [&](const std::string& text) -> bool {
     switchManifest(in, params, text);
     return true;
