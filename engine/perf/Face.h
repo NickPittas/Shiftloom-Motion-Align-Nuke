@@ -50,6 +50,7 @@ class FaceSession {
   FaceSession(const FaceProvision& provision, const CancelFn& cancelled);
   Measurement detect(const FaceKey& key, const Picture& picture);
   void finish();
+  void stop();
 
  private:
   CancelFn cancelled_;

@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+#include <utility>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <spawn.h>
 #include <sys/types.h>
+#include <sys/pidfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 extern char** environ;
@@ -34,10 +35,10 @@ constexpr std::size_t kStderrDrainBudget = 256 * 1024;
 // Finite elapsed bound for the same drain, so a trickling writer cannot hold the join
 // even while it stays under the byte budget.
 constexpr std::chrono::milliseconds kStderrDrainTime{1000};
-#ifdef _WIN32
-// Bounded cleanup wait: terminate never blocks indefinitely, even when TerminateProcess fails.
-constexpr DWORD kCleanupWaitMs = 5000;
-#endif
+using Clock = std::chrono::steady_clock;
+constexpr auto kOperation = std::chrono::seconds(15);
+constexpr auto kCleanup = std::chrono::seconds(5);
+constexpr auto kUnsettled = "could not confirm exit of the face worker";
 
 #ifdef _WIN32
 using Handle = HANDLE;
@@ -77,23 +78,57 @@ void closeHandle(Handle& h) {
 }
 #endif
 
-bool writeAll(Handle h, const std::uint8_t* data, std::size_t size) {
-  while (size > 0) {
 #ifdef _WIN32
-    DWORD done = 0;
-    if (!WriteFile(h, data, static_cast<DWORD>(std::min<std::size_t>(size, 1u << 20)), &done, nullptr) || done == 0) return false;
-    const std::size_t n = done;
-#else
-    const ssize_t r = write(h, data, size);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return false;
-    const std::size_t n = static_cast<std::size_t>(r);
-#endif
-    data += n;
-    size -= n;
+// The parent alone uses nonblocking byte mode. Python inherits ordinary blocking handles.
+bool channel(Handle& parent, Handle& child, bool writing, SECURITY_ATTRIBUTES& inherit) {
+  static std::atomic<unsigned long long> serial{0};
+  wchar_t name[128];
+  std::swprintf(name, 128, L"\\\\.\\pipe\\ShiftloomFace-%lu-%llu", GetCurrentProcessId(), ++serial);
+  parent = CreateNamedPipeW(name, FILE_FLAG_FIRST_PIPE_INSTANCE |
+                            (writing ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND),
+                            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                            1, 262144, 262144, 0, nullptr);
+  if (parent == INVALID_HANDLE_VALUE) {
+    parent = nullptr;
+    return false;
   }
-  return true;
+  child = CreateFileW(name, writing ? GENERIC_READ : GENERIC_WRITE, 0, &inherit, OPEN_EXISTING, 0, nullptr);
+  if (child == INVALID_HANDLE_VALUE) {
+    child = nullptr;
+    return false;
+  }
+  ULONG client = 0;
+  return GetNamedPipeClientProcessId(parent, &client) && client == GetCurrentProcessId();
 }
+#else
+bool nonblocking(int fd) {
+  const int flags = fcntl(fd, F_GETFL);
+  return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+// As in Frame Repair, never change the host's SIGPIPE disposition. Restore the
+// calling thread's mask before every cancellation callback and poll.
+ssize_t sendChunk(int fd, const void* data, std::size_t count) {
+  sigset_t set, prior, pending;
+  sigemptyset(&set);
+  sigaddset(&set, SIGPIPE);
+  const int err = pthread_sigmask(SIG_BLOCK, &set, &prior);
+  if (err) { errno = err; return -1; }
+  ssize_t n = -1;
+  if (sigpending(&pending) == 0) {
+    n = write(fd, data, count);
+    if (n < 0 && errno == EPIPE && !sigismember(&pending, SIGPIPE)) {
+      const timespec zero{};
+      while (sigtimedwait(&set, nullptr, &zero) < 0 && errno == EINTR) {}
+      errno = EPIPE;
+    }
+  }
+  const int saved = errno;
+  pthread_sigmask(SIG_SETMASK, &prior, nullptr);
+  errno = saved;
+  return n;
+}
+#endif
 
 // 0 = end of stream or error.
 std::size_t readSome(Handle h, std::uint8_t* data, std::size_t size) {
@@ -110,121 +145,58 @@ std::size_t readSome(Handle h, std::uint8_t* data, std::size_t size) {
 #endif
 }
 
-bool readAll(Handle h, std::uint8_t* data, std::size_t size) {
-  while (size > 0) {
-    const std::size_t n = readSome(h, data, size);
-    if (n == 0) return false;
-    data += n;
-    size -= n;
-  }
-  return true;
-}
-
-#ifndef _WIN32
-void blockSigpipe() {
-  sigset_t set;
-  sigemptyset(&set);
-  sigaddset(&set, SIGPIPE);
-  pthread_sigmask(SIG_BLOCK, &set, nullptr);
-}
-#endif
 }  // namespace
 
 struct Process::State {
 #ifdef _WIN32
   HANDLE process = nullptr;
 #else
-  pid_t pid = -1;
-  bool reaped = false;
-  int status = 0;
+  int process = -1;  // pidfd_spawn binds this descriptor atomically to the child.
 #endif
   Handle in = kNone, out = kNone, err = kNone;
   std::thread drain;
   std::atomic<bool> stopDrain{false};
   std::mutex tailMutex;
   std::deque<char> tail;
+  bool settled = false, clean = false;
 
-  // Requests termination of the owned child only. Returns false when TerminateProcess failed;
-  // the bounded wait in wait() still limits cleanup in that case.
-  bool kill() {
+  bool exited() {
+    if (settled) return true;
 #ifdef _WIN32
-    if (process == nullptr) return false;
-    return TerminateProcess(process, 1) != 0;
-#else
-    // An invalidated PID (the host reaped the child) is never signalled.
-    if (pid > 0 && !reaped) ::kill(pid, SIGKILL);
-    return true;
-#endif
-  }
-  // Waits for the exit and reaps once; true for a clean zero exit. Cleanup never blocks
-  // indefinitely: the Windows wait is bounded, and an invalidated PID is never waited on.
-  bool wait() {
-#ifdef _WIN32
-    if (process == nullptr) return false;
-    // WAIT_TIMEOUT and WAIT_FAILED both count as not exited cleanly.
-    if (WaitForSingleObject(process, kCleanupWaitMs) != WAIT_OBJECT_0) return false;
+    if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) return false;
     DWORD code = 1;
-    GetExitCodeProcess(process, &code);
-    return code == 0;
+    clean = GetExitCodeProcess(process, &code) && code == 0;
 #else
-    if (pid <= 0) return false;
-    while (!reaped) {
-      if (waitpid(pid, &status, 0) == pid) {
-        reaped = true;
-      } else if (errno == EINTR) {
-        continue;
-      } else {
-        if (errno == ECHILD) pid = -1;  // the host reaped it: this PID is no longer ours
-        return false;
-      }
+    siginfo_t info{};
+    if (waitid(P_PIDFD, process, &info, WEXITED | WNOHANG) == 0) {
+      if (!info.si_pid) return false;
+      clean = info.si_code == CLD_EXITED && info.si_status == 0;
+    } else {
+      // A host reaper can consume the status. Require independent exit
+      // confirmation from the pidfd, and never infer a successful exit.
+      if (errno != ECHILD) return false;
+      pollfd fd{process, POLLIN, 0};
+      if (poll(&fd, 1, 0) != 1 || !(fd.revents & POLLIN)) return false;
     }
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
-  }
-  // Non-blocking exit check; once the child has exited and been reaped, returns true and
-  // sets `clean` for a zero exit. The caller polls this so cancellation can interrupt shutdown.
-  bool exited(bool& clean) {
-#ifdef _WIN32
-    if (process == nullptr) return true;
-    const DWORD r = WaitForSingleObject(process, 0);
-    if (r == WAIT_OBJECT_0) {
-      DWORD code = 1;
-      GetExitCodeProcess(process, &code);
-      clean = code == 0;
-      return true;
-    }
-    if (r == WAIT_TIMEOUT) return false;
-    // WAIT_FAILED: the handle is unusable; stop polling instead of retrying forever.
-    clean = false;
+    settled = true;
     return true;
-#else
-    if (pid <= 0) {
-      clean = false;
-      return true;
-    }
-    if (reaped) {
-      clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-      return true;
-    }
-    for (;;) {
-      const int r = waitpid(pid, &status, WNOHANG);
-      if (r == pid) {
-        reaped = true;
-        clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-        return true;
-      }
-      if (r == 0) return false;  // still running
-      if (errno == EINTR) continue;  // interrupted; the child may still be running
-      // ECHILD: the host reaped the child, so this PID may be reused. Invalidate ownership
-      // before cleanup so the PID is never signalled or waited on again.
-      if (errno == ECHILD) pid = -1;
-      // Any other error keeps ownership: the child may still be live, so terminate() kills
-      // and reaps it. Either way this reports a terminal failure, never "still running".
-      clean = false;
-      return true;
-    }
-#endif
   }
+
+  bool stop() {
+    if (exited()) return true;
+    // Even a successful termination request is not confirmation of exit.
+#ifdef _WIN32
+    if (!TerminateProcess(process, 1) && exited()) return true;
+#else
+    if (pidfd_send_signal(process, SIGKILL, nullptr, 0) != 0 && exited()) return true;
+#endif
+    const auto deadline = Clock::now() + kCleanup;
+    while (!exited() && Clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return settled;
+  }
+
   void drainLoop() {
     std::uint8_t buffer[4096];
     for (;;) {
@@ -296,7 +268,7 @@ struct Process::State {
 
 bool Process::start(const std::vector<std::string>& argv, const std::vector<std::pair<std::string, std::string>>& environment,
                     std::string& error) {
-  terminate();
+  if (!terminate()) { error = kUnsettled; return false; }
   if (argv.empty()) {
     error = "no program";
     return false;
@@ -316,11 +288,9 @@ bool Process::start(const std::vector<std::string>& argv, const std::vector<std:
   };
 #ifdef _WIN32
   SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-  if (!CreatePipe(&childIn, &s->in, &sa, 0) || !CreatePipe(&s->out, &childOut, &sa, 0) || !CreatePipe(&s->err, &childErr, &sa, 0))
-    return abandon("cannot create pipes");
-  SetHandleInformation(s->in, HANDLE_FLAG_INHERIT, 0);
-  SetHandleInformation(s->out, HANDLE_FLAG_INHERIT, 0);
-  SetHandleInformation(s->err, HANDLE_FLAG_INHERIT, 0);
+  if (!channel(s->in, childIn, true, sa) || !channel(s->out, childOut, false, sa) ||
+      !CreatePipe(&s->err, &childErr, &sa, 0) || !SetHandleInformation(s->err, HANDLE_FLAG_INHERIT, 0))
+    return abandon("cannot create face worker pipes");
   std::wstring command;
   for (const std::string& a : argv) command += (command.empty() ? L"" : L" ") + quoted(wide(a));
   std::vector<std::wstring> variables;
@@ -351,7 +321,10 @@ bool Process::start(const std::vector<std::string>& argv, const std::vector<std:
   startup.StartupInfo.hStdError = childErr;
   startup.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
   if (!InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &bytes)) return abandon("cannot prepare the process");
-  UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof inherit, nullptr, nullptr);
+  if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof inherit, nullptr, nullptr)) {
+    DeleteProcThreadAttributeList(startup.lpAttributeList);
+    return abandon("cannot restrict face worker handles");
+  }
   PROCESS_INFORMATION info{};
   const BOOL ok = CreateProcessW(wide(argv[0]).c_str(), &command[0], nullptr, nullptr, TRUE,
                                  CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, &env[0], nullptr,
@@ -387,12 +360,15 @@ bool Process::start(const std::vector<std::string>& argv, const std::vector<std:
   std::vector<std::string> owned = argv;
   for (std::string& a : owned) args.push_back(&a[0]);
   args.push_back(nullptr);
+  if (!nonblocking(s->in) || !nonblocking(s->out) || !nonblocking(s->err))
+    return abandon("cannot configure nonblocking face worker pipes");
   posix_spawn_file_actions_t actions;
-  posix_spawn_file_actions_init(&actions);
-  posix_spawn_file_actions_adddup2(&actions, childIn, 0);
-  posix_spawn_file_actions_adddup2(&actions, childOut, 1);
-  posix_spawn_file_actions_adddup2(&actions, childErr, 2);
-  const int rc = posix_spawn(&s->pid, owned[0].c_str(), &actions, nullptr, args.data(), envp.data());
+  int rc = posix_spawn_file_actions_init(&actions);
+  if (rc) return abandon(std::strerror(rc));
+  rc = posix_spawn_file_actions_adddup2(&actions, childIn, 0);
+  if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, childOut, 1);
+  if (!rc) rc = posix_spawn_file_actions_adddup2(&actions, childErr, 2);
+  if (!rc) rc = pidfd_spawn(&s->process, owned[0].c_str(), &actions, nullptr, args.data(), envp.data());
   posix_spawn_file_actions_destroy(&actions);
   if (rc != 0) return abandon(std::strerror(rc));
 #endif
@@ -410,105 +386,109 @@ Status Process::exchange(const std::vector<std::uint8_t>& request, std::size_t r
     error = "the worker is not running";
     return Status::Failed;
   }
-  if (isCancelled(cancelled)) {
-    terminate();
-    return Status::Cancelled;
-  }
   State* s = state_;
-  std::mutex mutex;
-  std::condition_variable done;
-  bool finished = false;
-  std::string failure;
-  std::thread io([&] {
-#ifndef _WIN32
-    blockSigpipe();
+  const auto deadline = Clock::now() + kOperation;
+  const char* why = "ended its reply";
+  auto transfer = [&](const std::uint8_t* src, std::uint8_t* dst, std::size_t count) {
+    const bool writing = src != nullptr;
+    const Handle h = writing ? s->in : s->out;
+    while (count) {
+      if (isCancelled(cancelled)) return Status::Cancelled;
+      if (Clock::now() >= deadline) {
+        why = "face worker exchange timed out";
+        return Status::Failed;
+      }
+      const auto chunk = std::min<std::size_t>(count, 262144);
+#ifdef _WIN32
+      DWORD n = 0;
+      const BOOL ok = writing ? WriteFile(h, src, static_cast<DWORD>(chunk), &n, nullptr)
+                              : ReadFile(h, dst, static_cast<DWORD>(chunk), &n, nullptr);
+      if (!ok && (writing || GetLastError() != ERROR_NO_DATA)) return Status::Failed;
+      if (!ok || !n) {
+        if (s->exited()) return Status::Failed;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+#else
+      const ssize_t n = writing ? sendChunk(h, src, chunk) : read(h, dst, chunk);
+      if (n == 0) return Status::Failed;
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return Status::Failed;
+        if (s->exited()) return Status::Failed;
+        pollfd fd{h, static_cast<short>(writing ? POLLOUT : POLLIN), 0};
+        if (poll(&fd, 1, 20) < 0 && errno != EINTR) return Status::Failed;
+        continue;
+      }
 #endif
-    std::uint8_t head[4];
-    if (!writeAll(s->in, request.data(), request.size()) || !readAll(s->out, head, 4)) {
-      failure = "ended its reply";
+      if (writing) src += n;
+      else dst += n;
+      count -= n;
+    }
+    return Status::Ok;
+  };
+  std::uint8_t head[4];
+  Status result = transfer(request.data(), nullptr, request.size());
+  if (result == Status::Ok) result = transfer(nullptr, head, sizeof head);
+  if (result == Status::Ok) {
+    const auto size = (std::size_t(head[0]) << 24) | (std::size_t(head[1]) << 16) | (std::size_t(head[2]) << 8) | head[3];
+    if (size > replyLimit) {
+      why = "reply is too large";
+      result = Status::Failed;
     } else {
-      const std::size_t size = (std::size_t(head[0]) << 24) | (std::size_t(head[1]) << 16) | (std::size_t(head[2]) << 8) | head[3];
-      if (size > replyLimit) {
-        failure = "reply is too large";
-      } else {
-        reply.assign(size, '\0');
-        if (size > 0 && !readAll(s->out, reinterpret_cast<std::uint8_t*>(&reply[0]), size)) failure = "ended its reply";
-      }
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    finished = true;
-    done.notify_all();
-  });
-  bool cancel = false;
-  {
-    std::unique_lock<std::mutex> lock(mutex);
-    while (!finished) {
-      done.wait_for(lock, std::chrono::milliseconds(20));
-      if (!finished && !cancel) {
-        lock.unlock();
-        cancel = isCancelled(cancelled);
-        if (cancel) s->kill();  // breaks the pipes the I/O thread is blocked on
-        lock.lock();
-      }
+      reply.resize(size);
+      result = transfer(nullptr, reinterpret_cast<std::uint8_t*>(reply.data()), size);
     }
   }
-  io.join();
-  if (cancel || isCancelled(cancelled)) {
-    terminate();
-    return Status::Cancelled;
-  }
-  if (!failure.empty()) {
-    const std::string tail = errorTail();
-    error = tail.empty() ? failure : failure + ": " + tail;
-    terminate();
-    return Status::Failed;
-  }
-  return Status::Ok;
+  if (isCancelled(cancelled)) result = Status::Cancelled;
+  if (result == Status::Ok) return result;
+  const std::string tail = errorTail();
+  if (!terminate()) { error = kUnsettled; return Status::Failed; }
+  if (result == Status::Failed) error = tail.empty() ? why : std::string(why) + ": " + tail;
+  return result;
 }
 
 Status Process::finish(const CancelFn& cancelled, std::string& error) {
-  if (state_ == nullptr) {
+  State* s = state_;
+  if (!s) {
     error = "the worker is not running";
     return Status::Failed;
   }
-  State* s = state_;
   closeHandle(s->in);
-  bool clean = false;
+  const auto deadline = Clock::now() + kOperation;
+  Status result = Status::Failed;
   for (;;) {
     if (isCancelled(cancelled)) {
-      terminate();  // kills and reaps only the owned worker, then finishes the drain
-      return Status::Cancelled;
+      result = Status::Cancelled;
+      break;
     }
-    // exited() reports WAIT_TIMEOUT as "still running" and WAIT_FAILED / a failed
-    // waitpid as terminal with clean=false, so this loop never spins on a broken handle
-    // and the failure propagates through the cleanup below into Status::Failed.
-    if (s->exited(clean)) break;
+    if (s->exited()) {
+      if (s->clean) result = Status::Ok;
+      else error = errorTail();
+      break;
+    }
+    if (Clock::now() >= deadline) {
+      error = "face worker shutdown timed out";
+      break;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
-  s->stopDrain = true;  // finish the drain even when inherited handles keep stderr open
-  if (s->drain.joinable()) s->drain.join();
-  if (!clean) error = errorTail();
-  terminate();
-  return clean ? Status::Ok : Status::Failed;
+  if (!terminate()) { error = kUnsettled; return Status::Failed; }
+  return result;
 }
 
-void Process::terminate() {
-  State* s = state_;
-  if (s == nullptr) return;
-  state_ = nullptr;
-  // Owned child only: kill and wait are bounded and skip an invalidated PID. The drain is
-  // joined before any handle is closed, and each handle is released exactly once.
-  s->kill();
-  s->wait();
-  s->stopDrain = true;
-  if (s->drain.joinable()) s->drain.join();
+bool Process::terminate() noexcept {
+  State* s = std::exchange(state_, nullptr);
+  if (!s) return settled_;
   closeHandle(s->in);
   closeHandle(s->out);
+  s->stopDrain = true;
+  settled_ = s->stop();
+  if (s->drain.joinable()) s->drain.join();
   closeHandle(s->err);
-#ifdef _WIN32
   closeHandle(s->process);
-#endif
   delete s;
+  return settled_;
 }
 
 std::string Process::errorTail() {

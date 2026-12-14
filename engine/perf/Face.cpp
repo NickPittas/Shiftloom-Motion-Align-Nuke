@@ -178,11 +178,17 @@ FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancell
   std::string error;
   if (!process_.start({python.u8string(), "-I", "-B", "-u", provision.worker, "--model", provision.model}, env, error))
     broke("Could not start the face worker: " + error);
-  checkCancel(cancelled_);
+  if (isCancelled(cancelled_)) {
+    stop();
+    cancelledError();
+  }
 }
 
 Measurement FaceSession::detect(const FaceKey& key, const Picture& picture) {
-  checkCancel(cancelled_);
+  if (isCancelled(cancelled_)) {
+    stop();
+    cancelledError();
+  }
   Measurement m;
   m.key = key;
   toRgb8(picture, m);
@@ -202,17 +208,24 @@ Measurement FaceSession::detect(const FaceKey& key, const Picture& picture) {
   if (status != Status::Ok) broke("the face worker stopped: " + error);
   Json value;
   if (!Json::parse(reply, value)) {
-    process_.terminate();
+    stop();
     broke("the face worker returned invalid, duplicate or excessive JSON data");
   }
   try {
     m.faces = checkReply(value, key, m.width, m.height);
   } catch (const Error&) {
-    process_.terminate();
+    stop();
     throw;
   }
-  checkCancel(cancelled_);
+  if (isCancelled(cancelled_)) {
+    stop();
+    cancelledError();
+  }
   return m;
+}
+
+void FaceSession::stop() {
+  if (!process_.terminate()) broke("could not confirm exit of the face worker");
 }
 
 void FaceSession::finish() {

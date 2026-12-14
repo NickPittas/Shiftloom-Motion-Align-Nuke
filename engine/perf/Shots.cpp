@@ -138,67 +138,72 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
   std::vector<std::size_t> targetCuts, sourceCuts, vetoHits;
   bool havePrevious = false;
 
-  for (std::size_t i = 0; i < n; ++i) {
-    checkCancel(cancelled);
-    const std::int64_t g = target.start + static_cast<std::int64_t>(i);
-    // Held, absent and repeated rows keep their slot without measurement, but render still verifies them.
-    const Picture frame = readFrame(reader, Role::Target, g);
-    admit(frame, "Target");
-    if (frame.formatWidth != target.formatWidth || frame.formatHeight != target.formatHeight)
-      refuse("Target: the format changes inside the analysed range");
-    record(Role::Target, g, frame);
-    Picture maskFrame;
-    if (mask) {
-      maskFrame = readFrame(reader, Role::Mask, g);
-      admit(maskFrame, "Match mask");
-      if (maskFrame.formatWidth != target.formatWidth || maskFrame.formatHeight != target.formatHeight)
-        refuse("The Match mask must have the Target's size and frames");
-      record(Role::Mask, g, maskFrame);
-    }
-    const FaceKey key{seq++, Stream::Target, g};
-    if (!rows[i]) {
-      in.follow->push(key,i,nullptr,nullptr);
-    } else {
-      const Measurement measurement = session.detect(key, frame);
-      std::vector<float> plane;
+  try {
+    for (std::size_t i = 0; i < n; ++i) {
+      checkCancel(cancelled);
+      const std::int64_t g = target.start + static_cast<std::int64_t>(i);
+      // Held, absent and repeated rows keep their slot without measurement, but render still verifies them.
+      const Picture frame = readFrame(reader, Role::Target, g);
+      admit(frame, "Target");
+      if (frame.formatWidth != target.formatWidth || frame.formatHeight != target.formatHeight)
+        refuse("Target: the format changes inside the analysed range");
+      record(Role::Target, g, frame);
+      Picture maskFrame;
       if (mask) {
-        if (maskFrame.alpha == Alpha::None && !maskFrame.scalarMask) refuse("the Match mask carries no coverage");
-        plane = maskPlane(maskFrame);
+        maskFrame = readFrame(reader, Role::Mask, g);
+        admit(maskFrame, "Match mask");
+        if (maskFrame.formatWidth != target.formatWidth || maskFrame.formatHeight != target.formatHeight)
+          refuse("The Match mask must have the Target's size and frames");
+        record(Role::Mask, g, maskFrame);
       }
-      in.follow->push(measurement.key,i,&measurement,mask ? &plane : nullptr);
-      if (detectCuts) {
+      const FaceKey key{seq++, Stream::Target, g};
+      if (!rows[i]) {
+        in.follow->push(key,i,nullptr,nullptr);
+      } else {
+        const Measurement measurement = session.detect(key, frame);
+        std::vector<float> plane;
+        if (mask) {
+          if (maskFrame.alpha == Alpha::None && !maskFrame.scalarMask) refuse("the Match mask carries no coverage");
+          plane = maskPlane(maskFrame);
+        }
+        in.follow->push(measurement.key,i,&measurement,mask ? &plane : nullptr);
+        if (detectCuts) {
+          proxyPlane(frame, current, cancelled);
+          if (havePrevious && planeSad(previous, current) > kCutSum) targetCuts.push_back(i);
+          previous.swap(current);
+          havePrevious = true;
+        }
+      }
+      progress(static_cast<float>(i + 1) / total);
+    }
+
+    havePrevious = false;
+    for (std::size_t index = 0; index < m; ++index) {
+      checkCancel(cancelled);
+      const std::int64_t g = in.coverage.frames[index];
+      const Picture frame = readFrame(reader, Role::Source, g);
+      admit(frame, "Source");
+      if (frame.formatWidth != source.formatWidth || frame.formatHeight != source.formatHeight)
+        refuse("Source: the format changes inside the analysed range");
+      record(Role::Source, g, frame);
+      const Measurement measurement = session.detect(FaceKey{seq++, Stream::Source, g}, frame);
+      in.follow->push(measurement.key,index,&measurement,nullptr);
+      if (detectCuts || veto) {
         proxyPlane(frame, current, cancelled);
-        if (havePrevious && planeSad(previous, current) > kCutSum) targetCuts.push_back(i);
+        if (havePrevious && planeSad(previous, current) > kCutSum) {
+          if (detectCuts) sourceCuts.push_back(index);
+          vetoHits.push_back(index);
+        }
         previous.swap(current);
         havePrevious = true;
       }
+      progress(static_cast<float>(n + index + 1) / total);
     }
-    progress(static_cast<float>(i + 1) / total);
+    session.finish();
+  } catch (...) {
+    session.stop();
+    throw;
   }
-
-  havePrevious = false;
-  for (std::size_t index = 0; index < m; ++index) {
-    checkCancel(cancelled);
-    const std::int64_t g = in.coverage.frames[index];
-    const Picture frame = readFrame(reader, Role::Source, g);
-    admit(frame, "Source");
-    if (frame.formatWidth != source.formatWidth || frame.formatHeight != source.formatHeight)
-      refuse("Source: the format changes inside the analysed range");
-    record(Role::Source, g, frame);
-    const Measurement measurement = session.detect(FaceKey{seq++, Stream::Source, g}, frame);
-    in.follow->push(measurement.key,index,&measurement,nullptr);
-    if (detectCuts || veto) {
-      proxyPlane(frame, current, cancelled);
-      if (havePrevious && planeSad(previous, current) > kCutSum) {
-        if (detectCuts) sourceCuts.push_back(index);
-        vetoHits.push_back(index);
-      }
-      previous.swap(current);
-      havePrevious = true;
-    }
-    progress(static_cast<float>(n + index + 1) / total);
-  }
-  session.finish();
 
   in.sourceVeto.assign(m, 0);
   for (const std::size_t j : vetoHits) in.sourceVeto[j] = 1;
