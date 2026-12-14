@@ -748,7 +748,12 @@ private:
       const auto trigger = outputContext().frame();
       if (!std::isfinite(trigger) || trigger < INT_MIN || trigger > INT_MAX || trigger != std::floor(trigger))
         throw mn::HostAcquireError("Analyse requires an integral Target frame.");
-      const auto frame = static_cast<int>(trigger);
+      // Nuke can retain the previous execution frame after a Read trim.
+      // Follow is bound to the displayed range of each captured clip.
+      std::int64_t frame = static_cast<int>(trigger);
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      if (_runFollow) frame = _clip.clips[0].display.first;
+#endif
       const auto tp = acq.probe(0, frame, view);
       vj.targetRange = tp.range;
       if (frame != vj.targetRange.first || !vj.targetRange.count())
@@ -759,6 +764,11 @@ private:
 #endif
       const auto source = acq.rangeOf(1, sourceProbe, view);
       if (!source.count()) throw mn::HostAcquireError("The Source range is empty.");
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      if (_runFollow && (vj.targetRange.last != _clip.clips[0].display.last ||
+                         source.first != sourceProbe || source.last != _clip.clips[1].display.last))
+        throw mn::HostAcquireError("Follow input ranges changed since Analyse started.");
+#endif
       const auto sp = acq.probe(1, source.first, view);
       if (source.first != sp.range.first || source.last != sp.range.last)
         throw mn::HostAcquireError("The Source frame range changed during analysis.");
