@@ -18,7 +18,6 @@ add_library(shiftloom_fr_core STATIC
   framerepair/Composite.cpp
   framerepair/Ffmpeg.cpp
   framerepair/Generate.cpp
-  framerepair/Memory.cpp
   framerepair/Process.cpp
   framerepair/Raster.cpp
   framerepair/Requests.cpp
@@ -29,5 +28,5 @@ set_target_properties(shiftloom_fr_core PROPERTIES
   CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(shiftloom_fr_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(shiftloom_fr_core PUBLIC shiftloom_ma_engine Threads::Threads PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(shiftloom_fr_core PUBLIC shiftloom_ma_engine Threads::Threads shiftloom_memory shiftloom_bridge PRIVATE ${CMAKE_DL_LIBS})
 shiftloom_ma_apply_policy(shiftloom_fr_core)

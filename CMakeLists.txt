@@ -77,6 +77,9 @@ endif()
 # R3.1 T9: guarded includes of the opt-in placeholder modules. Each stub file is owned and filled
 # in by its own later task (T11-T14, T16-T19); with every option OFF (the default) this block is
 # inert and the legacy behaviour is byte-identical.
+if(SHIFTLOOM_BUILD_FR_CORE OR SHIFTLOOM_BUILD_ENGINE_PERF)
+  include(cmake/SharedEngines.cmake)
+endif()
 if(SHIFTLOOM_BUILD_FR_CORE)
   include(cmake/FrameRepairCore.cmake)
 endif()

@@ -3,11 +3,11 @@
 
 #include <cstddef>
 
-#include "framerepair/Frame.h"
+#include "framerepair/FrameRepair.h"
 
 namespace shiftloom::fr::detail {
 
-void checkCancelled(Job& job);
-Frame readFrame(Source& source, std::size_t ordinal);
+void execute(Source&, Job&, const AnalyseOptions&, Analysis&, const Requests* = nullptr,
+             const GenerateOptions* = nullptr, Sink* = nullptr, Summary* = nullptr);
 
 }  // namespace shiftloom::fr::detail

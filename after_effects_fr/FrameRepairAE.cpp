@@ -38,6 +38,7 @@
 #include "after_effects/WorldLayout.h"
 #include "after_effects_fr/FrameRepairAE.h"
 #include "framerepair/FrameRepair.h"
+#include "framerepair/Memory.h"
 #include "store/ResultStore.h"
 
 #include <windows.h>
@@ -421,6 +422,7 @@ PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
 // ======================================================================================================================
 constexpr std::uint32_t kTransientMagic = 0x46524149u;  // "FRAI"
 struct Transient {
+  char lastAnalysis[256]{};
   std::uint32_t magic = 0;
   std::int32_t valid = 0;
   A_long compItemId = 0;
@@ -821,14 +823,19 @@ A_Err renderCancelPoll(void* refcon, A_Boolean* cancelPB) {
 class UpstreamSource final : public fr::Source {
  public:
   // `cancel` is the transaction's progress flag. Null disables the poll.
-  UpstreamSource(Suites& s, AEGP_EffectRefH effect, const Timing& tm, const std::atomic<bool>* cancel)
-      : s_(s), effect_(effect), tm_(tm), cancel_(cancel) {}
+  UpstreamSource(Suites& s, AEGP_EffectRefH effect, const Timing& tm, const std::atomic<bool>* cancel, const AEGP_TimeStamp& stamp)
+      : s_(s), effect_(effect), tm_(tm), cancel_(cancel) {
+    static_assert(sizeof(stamp)<=sizeof(revision_));
+    std::memcpy(&revision_, &stamp, sizeof(stamp));
+  }
+  fr::SourceTime time() const override { return {tm_.k0, tm_.frameDur.d, tm_.frameDur.n, revision_}; }
+  std::uint64_t revision_ = 0;
 
   std::size_t count() override { return static_cast<std::size_t>(tm_.count); }
 
   // Full upstream of this effect at the requested native time, full scale, 32-bpc request (the host may return 8/16/32-bpc;
   // frameFromReceipt reads whichever it returns). Every handle is disposed on every path, receipt before options.
-  fr::Frame read(std::size_t ordinal) override {
+  fr::Frame read(std::size_t ordinal, const fr::Admit& admit) override {
     AEGP_LayerRenderOptionsH opts = nullptr;
     ck(s_.lro->AEGP_NewFromUpstreamOfEffect(g_pluginId, effect_, &opts), "AEGP_NewFromUpstreamOfEffect");
     Defer dOpts([&] {
@@ -859,7 +866,7 @@ class UpstreamSource final : public fr::Source {
     });
     AEGP_WorldH world = nullptr;
     ck(s_.render->AEGP_GetReceiptWorld(receipt, &world), "AEGP_GetReceiptWorld");
-    return frameFromReceipt(world);
+    return frameFromReceipt(world,admit);
   }
 
   fr::Digest digest(std::size_t ordinal, const fr::Frame& frame) override {
@@ -875,7 +882,7 @@ class UpstreamSource final : public fr::Source {
   // Reads the read-only receipt world through AEGP_WorldSuite3 (SDK 27 accessors: GetType, GetSize, GetRowBytes, GetBaseAddr8/16/32).
   // Rows are taken top-first using the host rowbytes. Output is straight-or-premultiplied as the host supplies it; the frame is
   // tagged Premultiplied, the same state the SmartFX input uses. Values are not converted to another colour space.
-  fr::Frame frameFromReceipt(AEGP_WorldH world) {
+  fr::Frame frameFromReceipt(AEGP_WorldH world, const fr::Admit& admit) {
     if (!world) refuse("Frame Repair: the host returned no pixels for a Source frame.");
     if (!s_.aegpWorld) refuse("Frame Repair: the AEGP World Suite is unavailable in this After Effects build.");
     AEGP_WorldType type = AEGP_WorldType_NONE;
@@ -890,6 +897,7 @@ class UpstreamSource final : public fr::Source {
     auto prepare = [&](const auto* pixels) {
       if (!shiftloom::ae::validWorld(pixels, W, H, rowbytes, sizeof(*pixels)))
         refuse("Frame Repair: invalid Source pixel buffer or row stride.");
+      admit(uw,uh,std::uint64_t(rowbytes)*uh);
       f.image = fr::Image(uw, uh);
       return reinterpret_cast<const char*>(pixels);
     };
@@ -1183,7 +1191,21 @@ std::string outsideNote(const std::vector<A_Time>& outside) {
   return text;
 }
 
-void analyseTransaction(PF_InData* in) {
+fr::Engine currentEngine(PF_InData* in);
+
+void setLastAnalysis(PF_InData* in, PF_OutData* out, const std::string& text) {
+  SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
+  if (!hs || !in->sequence_data || hs->host_get_handle_size(in->sequence_data)!=sizeof(Transient)) return;
+  auto* t=static_cast<Transient*>(hs->host_lock_handle(in->sequence_data));
+  if (!t) return;
+  const auto n=std::min(sizeof(t->lastAnalysis)-1,text.size());
+  std::memcpy(t->lastAnalysis,text.data(),n);
+  t->lastAnalysis[n]=0;
+  hs->host_unlock_handle(in->sequence_data);
+  out->out_flags |= PF_OutFlag_REFRESH_UI;
+}
+
+void analyseTransaction(PF_InData* in, PF_OutData* out) {
   Suites s(in->pica_basicP);
   if (!s.handle) refuse("the PF Handle Suite is unavailable");
   const Transient t = readTransient(s.handle.get(), in->sequence_data);
@@ -1195,9 +1217,22 @@ void analyseTransaction(PF_InData* in) {
   const Timing tm = readTiming(s, inst.layer);
   const std::vector<A_Time> before = readMarkerStarts(s, inst.layer);
 
+  if (!s.render) refuse("Frame Repair: render timestamps unavailable.");
+  AEGP_TimeStamp capturedAt{};
+  ck(s.render->AEGP_GetCurrentTimestamp(&capturedAt), "AEGP_GetCurrentTimestamp(Analyse)");
+  const auto engine=currentEngine(in);
+  auto revalidate=[&](bool first) {
+    if (first) {
+      AEGP_TimeStamp now{};
+      ck(s.render->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(Analyse)");
+      if (std::memcmp(&now,&capturedAt,sizeof(now))) refuse("Frame Repair: inputs changed during Analyse.");
+    }
+    if (currentEngine(in)!=engine) refuse("Frame Repair: engine changed during Analyse.");
+  };
   ProgressJob job(s);
-  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag());
+  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt);
   fr::AnalyseOptions opts;
+  opts.engine = engine;
   opts.analysisWidth = 480;
   fr::Analysis result;
   try {
@@ -1212,6 +1247,7 @@ void analyseTransaction(PF_InData* in) {
   // so a cancelled analysis never reaches any mutation.
   if (job.pollCancel()) refuse("Analyse cancelled; no markers were added.");
 
+  revalidate(true);
   // Revalidate: nothing is inserted if the markers or the layer timing changed while the analysis ran.
   const std::vector<A_Time> now = readMarkerStarts(s, inst.layer);
   const Timing tmNow = readTiming(s, inst.layer);
@@ -1226,11 +1262,32 @@ void analyseTransaction(PF_InData* in) {
     if (inActiveRange(tm, t)) have.insert(nativeOf(tm, t));
   }
   std::vector<std::int64_t> add;
-  for (std::size_t ord : result.duplicates) {
+  for (std::size_t ord : result.automatic) {
     const std::int64_t native = tm.k0 + static_cast<std::int64_t>(ord);
     if (have.insert(native).second) add.push_back(native);
   }
-  if (add.empty()) return;
+  std::size_t reviews=0, withheld=0;
+  std::string affected;
+  std::set<std::int64_t> skip;
+  for (const auto& r:result.runs) {
+    const auto lo=tm.k0+static_cast<std::int64_t>(r.anchor);
+    const auto hi=tm.k0+static_cast<std::int64_t>(r.end);
+    if (r.review) ++reviews;
+    bool full=true;
+    for (auto k=lo;k<hi;++k) if (!have.count(k)) { full=false; break; }
+    if (full) {
+      ++withheld;
+      for (auto k=lo;k<hi;++k) skip.insert(k);
+    }
+    if (affected.empty() && (full || r.review || !r.admitted))
+      affected=" at "+std::to_string(lo)+"-"+std::to_string(hi-1);
+  }
+  add.erase(std::remove_if(add.begin(),add.end(),[&](auto k){return skip.count(k)!=0;}),add.end());
+  const auto observed=result.duplicates.size();
+  const auto message="Last Analyse: "+std::to_string(observed)+" observed, "+std::to_string(add.size())+
+    " added, "+std::to_string(observed-std::min(observed,result.automatic.size()))+" detected only, "+
+    std::to_string(reviews)+" to review, "+std::to_string(withheld)+" holds withheld"+affected+". ";
+  if (add.empty()) { setLastAnalysis(in,out,message); return; }
 
   ck(s.util->AEGP_StartUndoGroup("Shiftloom Frame Repair: Analyse"), "AEGP_StartUndoGroup");  // UNVERIFIED: UtilitySuite6 name
   Defer dUndo([&] { s.util->AEGP_EndUndoGroup(); });
@@ -1330,6 +1387,7 @@ void analyseTransaction(PF_InData* in) {
                  remainingText() + ".");
         refuse("Analyse cancelled; the markers it added were removed.");
       }
+      revalidate(added.empty());
       // T20 review finding 1: revalidate before EVERY insertion, including the first: the live markers are still
       // exactly the pre-Analyse starts plus this Analyse's confirmed additions, and the layer timing is unchanged.
       // The verified read doubles as this attempt's pre-insertion snapshot.
@@ -1400,6 +1458,7 @@ void analyseTransaction(PF_InData* in) {
     }
     throw;  // rolled back cleanly, or already reported by the aborting site
   }
+  setLastAnalysis(in,out,message);
 }
 
 // ======================================================================================================================
@@ -1416,10 +1475,11 @@ void analyseTransaction(PF_InData* in) {
 // exceptions (Generate.cpp widenDonors/readDonor), and it stays distinct from Cancelled.
 class RecordingSource final : public fr::Source {
  public:
+  fr::SourceTime time() const override { return inner_.time(); }
   RecordingSource(fr::Source& inner, st::PublishJob& pub, const Timing& tm) : inner_(inner), pub_(pub), tm_(tm) {}
   std::size_t count() override { return inner_.count(); }
-  fr::Frame read(std::size_t ordinal) override {
-    fr::Frame frame = inner_.read(ordinal);  // host read failures and cancellation propagate unchanged
+  fr::Frame read(std::size_t ordinal, const fr::Admit& admit) override {
+    fr::Frame frame = inner_.read(ordinal,admit);  // host read failures and cancellation propagate unchanged
     // Only a full picture is an evaluated input; an incomplete frame is left for the core's read to refuse.
     if (frame.image.empty() || frame.image.data.size() != static_cast<std::size_t>(frame.image.width) * frame.image.height)
       return frame;
@@ -1505,12 +1565,16 @@ fr::Engine engineFromPopup(int value) {
 }
 
 // The parameter array supplied at Generate time can be stale after a dialog update.
-st::Settings currentEngineSettings(PF_InData* in) {
+fr::Engine currentEngine(PF_InData* in) {
   PF_ParamDef def{};
   ck(PF_CHECKOUT_PARAM(in, ae::kParamEngine, in->current_time, in->time_step, in->time_scale, &def), "Frame Repair engine checkout");
   const int value = def.u.pd.value;
   ck(PF_CHECKIN_PARAM(in, &def), "Frame Repair engine check-in");
-  return frSettings(engineFromPopup(value));
+  return engineFromPopup(value);
+}
+
+st::Settings currentEngineSettings(PF_InData* in) {
+  return frSettings(currentEngine(in));
 }
 
 // Writes the manifest text into the hidden state parameter (undoable CHANGED_VALUE). Called only after durable publication.
@@ -1554,13 +1618,13 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
            outsideNote(outside));
 
   fr::GenerateOptions go;
-  go.engine = engineFromPopup(params[ae::kParamEngine]->u.pd.value);
+  go.engine = currentEngine(in);
   go.firstNumber = tm.k0;  // the layer's first touched native frame is the displayed/native number of ordinal 0
   go.analysisWidth = 480;
   go.rife.workerScript = rifeWorkerPath();
 
   ProgressJob job(s, true);
-  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag());
+  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt);
   st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
   ResultSink sink(pub);
   // T20 finding 1: every frame the core evaluates is recorded at read time, so the publication certifies the
@@ -1608,7 +1672,13 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
     if (k.role != st::Role::Source) refuse("Frame Repair: an unexpected input role was requested");
     if (k.frame < tm.k0 || k.frame >= tm.k0 + tm.count) refuse("Frame Repair: an input frame is outside the layer range");
-    const fr::Frame f = source.read(static_cast<std::size_t>(k.frame - tm.k0));
+    const fr::Frame f = source.read(static_cast<std::size_t>(k.frame - tm.k0), [](uint32_t w,uint32_t h,uint64_t storage) {
+      const auto ram=fr::availableRam();
+      const auto p=uint64_t(w)*h;
+      const auto budget=std::min<uint64_t>(2ull<<30,ram.bytes/4);
+      if (!ram.measured || p>16777216 || storage>budget || (64ull<<20)+64*p>budget-storage)
+        refuse("Frame Repair: insufficient memory to verify the source.");
+    });
     feedFrame(f, k.frame, tm, c);
     job.verifiedInput(source.count());
   };
@@ -1982,7 +2052,7 @@ struct SurfaceText {
   std::string results;
 };
 
-SurfaceText surfaceText(PF_InData* in, bool withPending) {
+SurfaceText savedSurfaceText(PF_InData* in, bool withPending) {
   SurfaceText r;
   r.results = st::defaultResultsRoot();
   std::string text;
@@ -2039,6 +2109,19 @@ SurfaceText surfaceText(PF_InData* in, bool withPending) {
     }
   } catch (const st::StoreError& e) {
     r.status = e.what();
+  }
+  return r;
+}
+
+SurfaceText surfaceText(PF_InData* in, bool withPending) {
+  auto r=savedSurfaceText(in,withPending);
+  if (withPending) {
+    Suites s(in->pica_basicP);
+    if (s.handle && transientCaptured(s.handle.get(),in->sequence_data)) {
+      auto t=readTransient(s.handle.get(),in->sequence_data);
+      t.lastAnalysis[sizeof(t.lastAnalysis)-1]=0;
+      r.status=t.lastAnalysis+r.status;
+    }
   }
   return r;
 }
@@ -2242,8 +2325,10 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
   if (!x) return PF_Err_BAD_CALLBACK_PARAM;
   try {
     if (x->param_index == ae::kParamAnalyse) {
-      analyseTransaction(in);
+      setLastAnalysis(in,out,{});
+      analyseTransaction(in,out);
     } else if (x->param_index == ae::kParamGenerate) {
+      setLastAnalysis(in,out,{});
       generateTransaction(in, params);
     }
     return PF_Err_NONE;

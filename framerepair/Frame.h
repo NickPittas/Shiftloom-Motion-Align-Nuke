@@ -82,12 +82,19 @@ public:
 };
 
 // Host frame access over the usable range: ordinals 0..count()-1.
+struct SourceTime {
+  std::int64_t first, numerator, denominator;
+  std::uint64_t revision;
+};
+
+using Admit = std::function<void(std::uint32_t,std::uint32_t,std::uint64_t)>;
 class Source {
 public:
   virtual ~Source() = default;
   virtual std::size_t count() = 0;
+  virtual SourceTime time() const = 0;
   // The full frame at `ordinal`; throws on a read failure.
-  virtual Frame read(std::size_t ordinal) = 0;
+  virtual Frame read(std::size_t ordinal, const Admit& admit) = 0;
   // The host's saved-result identity digest (S-2, engine/ContentIdentity) of
   // exactly the frame just returned by read(ordinal).
   virtual Digest digest(std::size_t ordinal, const Frame& frame) = 0;

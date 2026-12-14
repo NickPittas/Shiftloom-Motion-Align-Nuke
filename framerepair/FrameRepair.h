@@ -19,11 +19,22 @@ namespace shiftloom::fr {
 
 // ---------------------------------------------------------------- analyse
 
+enum class Engine : std::uint8_t { Ffmpeg, RifeCpu, RifeCuda };
 struct AnalyseOptions {
+  Engine engine = Engine::Ffmpeg;
   std::uint32_t analysisWidth = 480;  // 0 keeps the stored size
 };
 
+struct DetectedRun {
+  std::size_t anchor, start, end, next, retained;
+  float confidence;
+  std::uint8_t review;
+  bool fits, admitted;
+};
+
 struct Analysis {
+  std::vector<DetectedRun> runs;
+  std::vector<std::size_t> automatic;
   std::size_t count = 0;
   std::vector<std::size_t> cuts;        // ordinals that start a new shot
   std::vector<std::size_t> duplicates;  // later ordinal of every exact adjacent pair
@@ -56,14 +67,14 @@ Requests parseFrames(std::string_view text, std::int64_t firstNumber, std::size_
 
 // ---------------------------------------------------------------- generate
 
-enum class Engine : std::uint8_t { Ffmpeg, RifeCpu, RifeCuda };
+
 const char* engineLabel(Engine engine);  // "FFmpeg", "RIFE CPU", "RIFE CUDA"
 
 // One result to stage. `image` is the engine's straight linear RGB with alpha
 // 1; the requested frame's own alpha is restored at render (restoreAlpha).
 struct SolvedFrame {
   std::size_t ordinal = 0;
-  std::size_t donorA = 0;  // actual resolved donors (may be wider than the group)
+  std::size_t donorA = 0;  // actual anchors chosen by the shared solver
   std::size_t donorB = 0;
   Engine engine = Engine::Ffmpeg;
   float blend = 1.0f;

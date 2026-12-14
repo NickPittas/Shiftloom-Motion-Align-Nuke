@@ -1,0 +1,17 @@
+[package]
+name = "shiftloom-engine-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+shiftloom-engines = { path = "engine" }
+effectcraft-raster = { git = "https://github.com/NickPittas/effectcraft.git", rev = "1fc85a0ab5a538a7b7cc44fce59fafd235237a05" }
+[patch."https://github.com/storytold/craft-libs"]
+craft-exr = { git = "https://github.com/NickPittas/craft-libs", rev = "3b09a644a560ca526dfd0c7d8a1d107cdde26324" }
+
+[profile.release]
+panic = "unwind"

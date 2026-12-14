@@ -78,7 +78,7 @@ MemoryReading availableRam() {
     std::string key, unit;
     std::uint64_t value = 0;
     if (fields >> key && key == "MemAvailable:") {
-      if (fields >> value >> unit && unit == "kB") return {true, value * 1024, {}};
+      if (fields >> value >> unit && unit == "kB" && value <= UINT64_MAX / 1024) return {true, value * 1024, {}};
       break;
     }
   }
