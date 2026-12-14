@@ -441,7 +441,14 @@ public:
   }
 
   // The binary request on its own thread so the wait stays cancellable.
-  void beginWrite(std::vector<std::uint8_t> wire) {
+  void beginWrite(std::vector<std::uint8_t> wire, std::uint64_t replyBytes) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (ended_ || !queue_.empty() || expectEvent_ || imageBytes_)
+        throw engine("the RIFE worker is not ready for a new request");
+      imageBytes_ = replyBytes;
+      expectEvent_ = true;
+    }
     writeDone_ = false;
     writeOk_ = false;
     writer_ = std::thread([this, wire = std::move(wire)] {
@@ -571,19 +578,33 @@ private:
       const std::uint64_t n = (std::uint64_t{head[0]} << 24) | (std::uint64_t{head[1]} << 16) |
                               (std::uint64_t{head[2]} << 8) | head[3];
       if (n == 0 || n > kMaxPayload) return pushBad("the worker framed a " + std::to_string(n) + "-byte message");
+      std::uint8_t tag;
+      if (readExact(&tag, 1) != 1) return pushBad("missing worker message tag");
+      // Consume the reply allowance before allocating the body. The pipe
+      // reader must never wait for queue space during cancellation or close.
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!expectEvent_) throw engine("unsolicited RIFE response");
+        if (tag == kTagImage) {
+          if (n != imageBytes_) throw engine("unexpected RIFE image or incorrect size");
+        } else if (tag == kTagJson && n - 1 <= kMaxJson) {
+          expectEvent_ = false;
+        } else {
+          throw engine("invalid RIFE message tag or control size");
+        }
+        imageBytes_ = 0;
+      }
       std::vector<std::uint8_t> frame(static_cast<std::size_t>(n));
-      if (readExact(frame.data(), frame.size()) != static_cast<long long>(n))
+      frame[0] = tag;
+      if (readExact(frame.data() + 1, frame.size() - 1) != static_cast<long long>(n - 1))
         return pushBad("the worker output ended mid-message");
       Message m;
-      if (frame[0] == kTagJson) {
-        if (frame.size() - 1 > kMaxJson) return pushBad("the worker sent an oversized JSON message");
+      if (tag == kTagJson) {
         m.kind = Message::Kind::Event;
         m.event = Json::parse(std::string(frame.begin() + 1, frame.end()));
-      } else if (frame[0] == kTagImage) {
+      } else {
         m.kind = Message::Kind::Frame;
         m.frame = std::move(frame);
-      } else {
-        return pushBad("the worker sent an unexpected frame tag");
       }
       push(std::move(m));
     }
@@ -627,6 +648,10 @@ private:
   std::condition_variable changed_;
   std::deque<Message> queue_;
   std::deque<std::string> log_;
+  // Open returns one event. Each sequential interpolation returns one
+  // image then one event, or just an error event. Close returns only EOF.
+  bool expectEvent_ = true;
+  std::uint64_t imageBytes_ = 0;
   bool ended_ = false;
   bool writeDone_ = false;
   bool writeOk_ = false;
@@ -819,7 +844,7 @@ struct RifeSession::Impl {
     Clock::time_point deadline{};
     if (!phaseDeadline(profile.requestDeadlineSecs, deadline))
       throw engine("the RIFE request deadline is not representable from now");
-    worker->beginWrite(std::move(wire));
+    worker->beginWrite(std::move(wire), reply);
     std::vector<std::uint8_t> frame;
     Json result;
     for (;;) {

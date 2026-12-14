@@ -48,6 +48,7 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include <utility>
 #include <vector>
 
+#include "after_effects/WorldLayout.h"
 #include "after_effects_ma2/MotionAlign2AE.h"
 #include "engine/ContentIdentity.h"
 #include "engine/perf/Analysis.h"
@@ -1163,7 +1164,16 @@ void requireCycleSafeAllEffects(const AEGP_StreamSuite7* streams, AEGP_StreamRef
 }
 
 // ARGB worlds (top row first): 8/16 bpc are integer, 32 bpc is float. Output Picture is top-down, premultiplied.
-void worldToPicture(AEGP_WorldType type, const void* base, std::uint32_t rowbytes, std::uint32_t w, std::uint32_t h, perf::Picture& out) {
+std::size_t pixelBytes(AEGP_WorldType type) {
+  if (type == AEGP_WorldType_8) return sizeof(PF_Pixel8);
+  if (type == AEGP_WorldType_16) return sizeof(PF_Pixel16);
+  if (type == AEGP_WorldType_32) return sizeof(PF_PixelFloat);
+  refuse("unsupported pixel format");
+}
+
+void worldToPicture(AEGP_WorldType type, const void* base, std::int64_t rowbytes, std::uint32_t w, std::uint32_t h, perf::Picture& out) {
+  if (!shiftloom::ae::validWorld(base, w, h, rowbytes, pixelBytes(type)))
+    refuse("invalid input pixel buffer or row stride");
   out.width = w;
   out.height = h;
   out.formatWidth = w;
@@ -2175,9 +2185,9 @@ AEGP_WorldType worldType(SPBasicSuite* basic, const PF_EffectWorld* w) {
 
 // Reads a checked-out world as a top-down Picture.
 perf::Picture pictureOf(SPBasicSuite* basic, const PF_EffectWorld* w) {
-  if (!w || !w->data) refuse("the host returned no pixels");
+  if (!w || !w->data || w->width <= 0 || w->height <= 0) refuse("the host returned no pixels");
   perf::Picture p;
-  worldToPicture(worldType(basic, w), w->data, static_cast<std::uint32_t>(w->rowbytes), static_cast<std::uint32_t>(w->width),
+  worldToPicture(worldType(basic, w), w->data, w->rowbytes, static_cast<std::uint32_t>(w->width),
                  static_cast<std::uint32_t>(w->height), p);
   return p;
 }
@@ -2224,6 +2234,8 @@ void writeOutput(SPBasicSuite* basic, PF_SmartRenderCallbacks* cb, PF_InData* in
   const PF_Err e = cb->checkout_output(in->effect_ref, &outW);
   if (e != PF_Err_NONE || !outW || !outW->data) refuse("the output buffer could not be checked out");
   const AEGP_WorldType type = worldType(basic, outW);
+  if (!shiftloom::ae::validWorld(outW->data, outW->width, outW->height, outW->rowbytes, pixelBytes(type)))
+    refuse("invalid output pixel buffer or row stride");
   const std::int64_t w = std::min<std::int64_t>(outW->width, pic.width), h = std::min<std::int64_t>(outW->height, pic.height);
   for (std::int64_t y = 0; y < h; ++y) {
     std::uint8_t* row = static_cast<std::uint8_t*>(static_cast<void*>(outW->data)) + y * static_cast<std::ptrdiff_t>(outW->rowbytes);

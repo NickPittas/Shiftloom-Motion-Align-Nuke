@@ -35,6 +35,7 @@
 #include "AE_EffectSuites.h"
 #include "adobesdk/DrawbotSuite.h"
 
+#include "after_effects/WorldLayout.h"
 #include "after_effects_fr/FrameRepairAE.h"
 #include "framerepair/FrameRepair.h"
 #include "store/ResultStore.h"
@@ -731,7 +732,7 @@ struct WorldFmt {
 
 WorldFmt worldFormat(const PF_WorldSuite2* ws, const PF_EffectWorld* w) {
   PF_PixelFormat pf = PF_PixelFormat_INVALID;
-  if (!ws || ws->PF_GetPixelFormat(w, &pf) != PF_Err_NONE) refuse("could not read the pixel format of a checked-out world");
+  if (!ws || !w || ws->PF_GetPixelFormat(w, &pf) != PF_Err_NONE) refuse("could not read the pixel format of a checked-out world");
   WorldFmt f;
   switch (pf) {
     case PF_PixelFormat_ARGB32: f.depth = 8; break;
@@ -739,6 +740,8 @@ WorldFmt worldFormat(const PF_WorldSuite2* ws, const PF_EffectWorld* w) {
     case PF_PixelFormat_ARGB128: f.depth = 32; break;
     default: refuse("the world has an unsupported pixel format (only ARGB 8/16/32-bpc is supported)");
   }
+  if (!shiftloom::ae::validWorld(w->data, w->width, w->height, w->rowbytes, f.depth / 2))
+    refuse("Frame Repair: invalid SmartFX pixel buffer or row stride.");
   return f;
 }
 
@@ -883,12 +886,16 @@ class UpstreamSource final : public fr::Source {
     if (W <= 0 || H <= 0) refuse("Frame Repair: a Source frame has no pixels.");
     const std::uint32_t uw = static_cast<std::uint32_t>(W), uh = static_cast<std::uint32_t>(H);
     fr::Frame f;
-    f.image = fr::Image(uw, uh);
-    const char* base = nullptr;
+    auto prepare = [&](const auto* pixels) {
+      if (!shiftloom::ae::validWorld(pixels, W, H, rowbytes, sizeof(*pixels)))
+        refuse("Frame Repair: invalid Source pixel buffer or row stride.");
+      f.image = fr::Image(uw, uh);
+      return reinterpret_cast<const char*>(pixels);
+    };
     if (type == AEGP_WorldType_32) {
       PF_PixelFloat* p0 = nullptr;
       ck(s_.aegpWorld->AEGP_GetBaseAddr32(world, &p0), "AEGP_GetBaseAddr32");
-      base = reinterpret_cast<const char*>(p0);
+      const char* base = prepare(p0);
       for (std::uint32_t y = 0; y < uh; ++y) {
         const PF_PixelFloat* p = reinterpret_cast<const PF_PixelFloat*>(base + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(rowbytes));
         std::array<float, 4>* o = f.image.data.data() + static_cast<std::size_t>(y) * uw;
@@ -897,7 +904,7 @@ class UpstreamSource final : public fr::Source {
     } else if (type == AEGP_WorldType_16) {
       PF_Pixel16* p0 = nullptr;
       ck(s_.aegpWorld->AEGP_GetBaseAddr16(world, &p0), "AEGP_GetBaseAddr16");
-      base = reinterpret_cast<const char*>(p0);
+      const char* base = prepare(p0);
       for (std::uint32_t y = 0; y < uh; ++y) {
         const PF_Pixel16* p = reinterpret_cast<const PF_Pixel16*>(base + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(rowbytes));
         std::array<float, 4>* o = f.image.data.data() + static_cast<std::size_t>(y) * uw;
@@ -907,7 +914,7 @@ class UpstreamSource final : public fr::Source {
     } else if (type == AEGP_WorldType_8) {
       PF_Pixel8* p0 = nullptr;
       ck(s_.aegpWorld->AEGP_GetBaseAddr8(world, &p0), "AEGP_GetBaseAddr8");
-      base = reinterpret_cast<const char*>(p0);
+      const char* base = prepare(p0);
       for (std::uint32_t y = 0; y < uh; ++y) {
         const PF_Pixel8* p = reinterpret_cast<const PF_Pixel8*>(base + static_cast<std::ptrdiff_t>(y) * static_cast<std::ptrdiff_t>(rowbytes));
         std::array<float, 4>* o = f.image.data.data() + static_cast<std::size_t>(y) * uw;
@@ -1824,8 +1831,10 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
   if (oe != PF_Err_NONE || !outW) refuse("the output could not be checked out");
   const WorldFmt fmt = worldFormat(ws.get(), own.w);
 
+  const WorldFmt outputFmt = worldFormat(ws.get(), outW);
   // Passthrough: the Source is copied unchanged (same format, common overlap).
   auto copyPassthrough = [&]() {
+    if (fmt.depth != outputFmt.depth) refuse("Frame Repair: incompatible passthrough pixel formats.");
     const std::uint32_t W = std::min<std::uint32_t>(static_cast<std::uint32_t>(own.w->width), static_cast<std::uint32_t>(outW->width));
     const std::uint32_t H = std::min<std::uint32_t>(static_cast<std::uint32_t>(own.w->height), static_cast<std::uint32_t>(outW->height));
     const std::size_t bytes = static_cast<std::size_t>(W) * static_cast<std::size_t>(fmt.depth == 8 ? 4 : fmt.depth == 16 ? 8 : 16);
@@ -1887,7 +1896,7 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
   float blend = 1.0f;
   const fr::Image solved = decodePayload(rr.files.front(), blend);
   const fr::Image restored = fr::restoreAlpha(ownFrame, solved, blend);
-  writeImage(outW, fmt, restored);
+  writeImage(outW, outputFmt, restored);
   return PF_Err_NONE;
 }
 
