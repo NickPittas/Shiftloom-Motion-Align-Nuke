@@ -92,7 +92,7 @@ class FrameRepair final : public RepairBase, public Executable, private fr::Job 
   std::string status_ = "Connect Source, choose an engine and click Analyse.";
 
   bool attached() const { return attempt_ && attempt_->load() == generation_; }
-  bool cancelled() override { return !attached() || aborted(); }
+  bool cancelled() override { return !attached() || aborted() || DD::Image::Op::cancelled(); }
 
   void progress(const char *stage, std::size_t done, std::size_t total) override {
     if (cancelled())
