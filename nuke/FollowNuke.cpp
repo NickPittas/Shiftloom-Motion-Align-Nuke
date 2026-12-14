@@ -310,7 +310,7 @@ void solveFollow(FollowCapture &c, HostFrameAcquirer &acq, FollowInputs inputs, 
   auto status = perf::analyse(req, hooks, result, failure);
   if (failure.workerExitUnconfirmed)
     throw UnsettledWorker(failure.message);
-  if (status == perf::Status::Cancelled || cancel())
+  if (status == perf::Status::Cancelled || (status == perf::Status::Ok && cancel()))
     throw Cancelled{};
   require(status == perf::Status::Ok, failure.message.c_str());
   require(!reader.pending, "Follow did not finish recording an input.");

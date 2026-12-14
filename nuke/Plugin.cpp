@@ -210,7 +210,12 @@ public:
       info_.channels(out);
     }
     set_out_channels(info_.channels());
-    if (!for_real && _analyzing.load()) return;
+    // Analysis uses unmapped input contexts. Never validate the old playback
+    // recipe against them, even during real validation on the execution Op.
+    if (_analyzing.load()) {
+      set_out_channels(Mask_None);
+      return;
+    }
     _state = mn::loadRecord(_recipe, _stateWhy);
     if (_state && !_analyzing.load()) {
       const auto view = _state->views.find(outputContext().view());
@@ -431,7 +436,11 @@ public:
     } else if (Thread::OnMainThread()) {
       try {
         if (_workerUnsettled) { _readyText.clear(); }
-        else if (cancelled()) _outcome = "Cancelled. Previous result unchanged.";
+        else if (analysisStopped()) {
+          if (!_readyText.empty() || _outcome.empty())
+            _outcome = _startError.empty() ? interruption() : _startError;
+          _readyText.clear();
+        }
         else if (!_readyText.empty() && !_ended) {
           mn::AnalysisColorBinding now;
           std::string why;
@@ -502,14 +511,14 @@ public:
       _viewCount = selected.size();
       _viewIndex = 0;
       for (int view : selected) {
-        if (cancelled()) throw ma::Cancelled{};
+        if (analysisStopped()) throw ma::Cancelled{};
         solveView(view);
         ++_viewIndex;
       }
       stageRecord();
       return;
     } catch (const ma::Cancelled&) {
-      _outcome = "Cancelled. Previous result unchanged.";
+      _outcome = interruption();
     } catch (const std::exception& e) {
       _outcome = std::string("Analysis failed. ") + e.what() + " Previous result unchanged.";
     }
@@ -689,7 +698,12 @@ private:
   }
 
   bool detached() const { return !_runLifetime || _runLifetime->load() != _runGeneration; }
-  bool cancelled() const { return detached() || aborted(); }
+  bool analysisStopped() const { return detached() || aborted() || Op::cancelled(); }
+
+  const char* interruption() const {
+    return Op::cancelled() ? "Cancelled. Previous result unchanged."
+                           : "Nuke interrupted analysis. Previous result unchanged.";
+  }
 
   // Monotonic: the bar never moves backwards (also across views).
   void emitFraction(double f) {
@@ -707,7 +721,7 @@ private:
   void solveView(int view) {
     // Execute owns graph locks. Construct, use and destroy it inside
     // this execution callback, including on cancellation and exceptions.
-    mn::HostFrameAcquirer acq(this, [this]() { return detached(); });
+    mn::HostFrameAcquirer acq(this, [this]() { return analysisStopped(); });
     acq.setTimers(&_timers);
     ViewJob& vj = _views[view];
     vj.view = view;
@@ -761,7 +775,7 @@ private:
         const auto start=std::chrono::steady_clock::now();
         try {
           mn::solveFollow(_clip,acq,{vj.target,vj.source,vj.targetMeta,vj.sourceMeta,vj.maskFrames},
-                          view,_fps,_settings,[this]{return cancelled();},[this](double fraction){viewProgress(0.9*fraction);});
+                          view,_fps,_settings,[this]{return analysisStopped();},[this](double fraction){viewProgress(0.9*fraction);});
         } catch (const mn::UnsettledWorker&) {
           _workerUnsettled=true;
           throw;
@@ -837,7 +851,7 @@ private:
       }
     }
     for (std::int64_t frame = vj.targetRange.first; frame <= vj.targetRange.last; ++frame) {
-      if (cancelled()) throw ma::Cancelled{};
+      if (analysisStopped()) throw ma::Cancelled{};
       progressMessage("Reading Target frame %d", static_cast<int>(frame));
       const std::int64_t idx = frame - vj.targetRange.first;
       mn::HostFrameRequest req;
@@ -886,7 +900,7 @@ private:
     opt.bestEffortTiming = true;  // Nuke always opts in: the timing stage runs for a single shot, for Keep whole Source frames, or (with cuts) when a guided mask frame exists
     opt.wholeSourceFrames = _runWholeFrames;  // before fastTimingStageActive / fastSolveWorkUnits below, so the progress total matches
     opt.targetMask = vj.maskWired ? vj.targetMask.data() : nullptr;  // borrowed for this call only
-    // Solver lanes touch only these attempt-local atomics; the Analyze thread (below) owns every host call and polls cancelled().
+    // Solver lanes touch only these attempt-local atomics; the Analyze thread (below) owns every host call and polls analysisStopped().
     std::atomic<bool> solveCancel{false};
     SolveProgress prog;
     opt.cancelRequested = [&solveCancel]() { return solveCancel.load(std::memory_order_relaxed); };
@@ -908,7 +922,7 @@ private:
       }
       const std::uint64_t d = std::min(prog.done.load(std::memory_order_relaxed), solveUnits);
       viewProgress(0.4 + 0.5 * static_cast<double>(d) / static_cast<double>(solveUnits));  // real cumulative units, ends at 0.9, never 100%
-      return cancelled();
+      return analysisStopped();
     }, [&]() { r = ma::fastSolve(ti, si, opt); });
     _solveSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tSolve0).count();
     switch (r.status) {
@@ -928,8 +942,8 @@ private:
   // Stage a verified record for endExecuting. Never mutate the DAG from execute().
   void stageRecord() {
     progressMessage("Checking inputs before publishing");
-    if (cancelled()) throw ma::Cancelled{};
-    mn::HostFrameAcquirer fresh(this, [this]() { return cancelled(); });
+    if (analysisStopped()) throw ma::Cancelled{};
+    mn::HostFrameAcquirer fresh(this, [this]() { return analysisStopped(); });
 #ifdef SHIFTLOOM_NUKE_FOLLOW
     if (_runFollow) _clip.inspect(fresh);
 #endif
@@ -1021,7 +1035,7 @@ private:
       }
       records.push_back(std::move(vr));
     }
-    if (cancelled()) throw ma::Cancelled{};
+    if (analysisStopped()) throw ma::Cancelled{};
     const auto tE0 = std::chrono::steady_clock::now();
     std::string text = mn::encodeRecord(_color.color, _color.identity, _fps, records);
     // Round trip before writing: the text must parse and match the live policy, otherwise nothing is published.
@@ -1031,7 +1045,7 @@ private:
 
     std::string msg = mn::describeRecord(*checked) + wholeFramesNote(*checked) + "; detect cuts " + (_runDetectCuts ? "on" : "off") +
                       "; Keep whole Source frames " + (_runWholeFrames ? "on" : "off") + " for this Analyze";
-    if (cancelled()) throw ma::Cancelled{};
+    if (analysisStopped()) throw ma::Cancelled{};
     _readyText = std::move(text);
     _encodeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tE0).count();
     if (_repFrames[0] + _repFrames[1] != 0)
