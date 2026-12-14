@@ -34,6 +34,9 @@
 //  U-D. Time context: time = frame/fps with fps = Root real fps (exact rational), time origin = 0 seconds; Source has
 //       its own frame range from its returned Iop but shares the root fps (Nuke has one script rate).
 
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+#include "nuke/FollowNuke.h"
+#endif
 #include <DDImage/Box.h>
 #include <DDImage/Memory.h>
 #include <DDImage/Enumeration_KnobI.h>
@@ -93,6 +96,7 @@ Rational exactPositiveRational(double value, const char* what) {
     const double fl = std::floor(x);
     if (fl > static_cast<double>(kLimit)) break;
     const std::int64_t a = static_cast<std::int64_t>(fl);
+    if ((h1 && a > (kLimit-h0)/h1) || (k1 && a > (kLimit-k0)/k1)) break;
     const std::int64_t h2 = a * h1 + h0, k2 = a * k1 + k0;
     if (h2 > kLimit || k2 > kLimit || h2 <= 0 || k2 <= 0) break;
     h0 = h1; h1 = h2; k0 = k1; k1 = k2;
@@ -194,6 +198,7 @@ HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t fram
                   ctx.view() != view ? static_cast<double>(view) : static_cast<double>(frame), ctx.view() != view ? static_cast<double>(ctx.view()) : ctx.frame());
     throw HostAcquireError("host acquisition: generated context differs from the requested frame/view while probing (" + contextDiagnostic(op, opInput == 0, opInput, frame, view, v) + ")");
   }
+  if (inspect_) inspect_(*iop, opInput, frame, view);
   Probe p;
   p.haveHash = op->haveHash();
   p.hash = op->hash().value();
@@ -263,7 +268,7 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::probeMask(std::int64_t frame, in
   return m;
 }
 
-HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm, std::int64_t frame, int view, std::vector<float>& buf, std::uint64_t maxFloats, std::uint8_t* plane) {
+HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm, std::int64_t frame, int view, std::vector<float>& buf, std::uint64_t maxFloats, std::uint8_t* plane, bool fullMask) {
   using namespace DD::Image;
 
   ResetGuard guard{exec_};  // runs last, after the Interest below is gone
@@ -289,13 +294,17 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm,
   } catch (const std::exception& e) {
     throw HostAcquireError(at + ": the Match mask does not fit the Target (" + e.what() + "); put the mask in the Target format");
   }
+  if (inspect_ && (!mf.hasAlpha || fmt.x() || fmt.y() || ctx.scale_x() != 1 || ctx.scale_y() != 1 ||
+      mf.width != tm.format[2] || mf.height != tm.format[3] || iop->x() < 0 || iop->y() < 0 ||
+      iop->r() > mf.width || iop->t() > mf.height))
+    throw HostAcquireError("Follow requires full-scale mask alpha in the Target format.");
   if (plane) std::memset(plane, 0, kProxyWidth * kProxyHeight);
   if (!mf.hasAlpha) return mf;  // no alpha: unguided, nothing to read
   const std::int64_t w = mm.format[2], h = mm.format[3];
   if (w > std::numeric_limits<int>::max() / 4 || h > std::numeric_limits<int>::max() / 4) throw HostAcquireError(at + ": the Match mask extent exceeds the supported range");
   const std::uint64_t floats = checkedMul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h));
   try {
-    const auto needed = plane ? floats : static_cast<std::uint64_t>(w);
+    const auto needed = (plane || fullMask) ? floats : static_cast<std::uint64_t>(w);
     if (floats > maxFloats || needed > buf.capacity()) throw HostAcquireError(at + ": mask exceeds the reserved dimensions");
     buf.assign(static_cast<std::size_t>(needed), 0.0f);
   } catch (const std::bad_alloc&) {
@@ -316,9 +325,9 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm,
   Sha256 alpha;
   for (std::int64_t y = 0; y < h; ++y) {
     if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
-    float* dst = buf.data() + (plane ? y * w : 0);
+    float* dst = buf.data() + ((plane || fullMask) ? y * w : 0);
     // The witness needs just one row. Include the same zero padding as capture.
-    if (!plane) std::fill_n(dst, w, 0.0f);
+    if (!plane && !fullMask) std::fill_n(dst, w, 0.0f);
     if (covered && y >= rb && y < rt) {
       if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error while reading");
       Row row(ix, ir);
@@ -396,6 +405,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
       throw HostAcquireError(std::string("host acquisition: upstream op error ") + when + " (frame " + std::to_string(req.frame) + ")");
   };
   upstream("after validate");
+  if (inspect_) inspect_(*iop, req.opInput, req.frame, req.view);
   refuseDirectRaw(op, req.isTarget ? "Target" : "Source");
   if (!op->haveHash()) throw HostAcquireError("host acquisition: generated op has no meaningful hash; frame not accepted");
 
@@ -805,7 +815,16 @@ bool ViewRecord::pin(std::int64_t t, std::int64_t s) {
 
 std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, const Rational& fps, const std::vector<ViewRecord>& views) {
   std::ostringstream o;
-  bool anyPins = false, anyTiming = false;
+  const bool follow = views.size()==1 && !views.front().followRecord.empty();
+  if (follow) {
+    const auto& v=views.front();
+    // Base64 expands by 4/3. Reserve worst-case hashes, digests and pins before writing.
+    if (v.followRecord.size() > (6u<<20) || colorIdentity.size()>4096 || v.viewName.size()>512 ||
+        v.targetHash.size()>4096 || v.sourceHash.size()>4096 || v.pins.size()>4096 ||
+        v.followRecord.size()+96*(v.targetHash.size()+v.sourceHash.size())+32*v.pins.size()+16384>(6u<<20)-16)
+      throw HostAcquireError("Follow record exceeds 8 MiB.");
+  }
+  bool anyPins = follow, anyTiming = false;
   for (const ViewRecord& v : views) {
     anyPins |= !v.pins.empty();
     if (v.result.timing.empty()) continue;
@@ -814,12 +833,12 @@ std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, 
       if (t.tier == FastTimingTier::NotRun) throw std::runtime_error("record: timing tier not set");
     anyTiming = true;
   }
-  o << (anyPins ? kRecordMagicV5 : anyTiming ? kRecordMagicV4 : kRecordMagic) << "\n";  // an unmasked/no-timing result keeps writing the existing v3 text
+  o << (follow ? "follow-evaluated-v1" : anyPins ? kRecordMagicV5 : anyTiming ? kRecordMagicV4 : kRecordMagic) << "\n";  // an unmasked/no-timing result keeps writing the existing v3 text
   o << "color " << static_cast<int>(color) << " " << pctEscape(colorIdentity) << "\n";
   o << "fps " << fps.num << " " << fps.den << "\n";
   o << "views " << views.size() << "\n";
   for (const ViewRecord& v : views) {
-    const std::string text = serializeFastRecipe(v.result);
+    const std::string text = follow ? v.followRecord : serializeFastRecipe(v.result);
     o << "view " << v.view << " " << pctEscape(v.viewName) << " " << v.targetFirst << " " << v.targetLast << " " << v.sourceFirst << " " << v.sourceLast << " "
       << v.targetFormat[0] << " " << v.targetFormat[1] << " " << v.sourceFormat[0] << " " << v.sourceFormat[1] << " " << text.size() << "\n";
     o << text << "\n";
@@ -847,7 +866,7 @@ std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, 
       o << "\n";
     }
   }
-  return b64encode(o.str());
+  return (follow ? "SLF1:" : "") + b64encode(o.str());
 }
 
 namespace {
@@ -868,6 +887,8 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
     why = "analysis required: no saved Motion Align record";
     return nullptr;
   }
+  const bool follow = text.compare(0,5,"SLF1:")==0;
+  if (follow && text.size()>(8u<<20)) {why="Oversized Follow record.";return nullptr;}
   const std::string& cacheKey = text;  // Require exact content, even on a hash collision.
   {
     std::lock_guard<std::mutex> lk(g_recordMu);
@@ -880,7 +901,7 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
   }
   const std::string id = sha256Hex(text);
   std::string raw;
-  if (!b64decode(text, raw)) {
+  if (!b64decode(follow ? text.substr(5) : text, raw)) {
     why = "the saved Motion Align record is damaged; run Analyze again";
     return nullptr;
   }
@@ -892,7 +913,8 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
   };
   if (!std::getline(is, line)) return bad("unsupported format");
   if (line == kRecordMagicV1) return bad("it carries no input bindings");
-  const bool v5 = line == kRecordMagicV5;
+  if (follow != (line=="follow-evaluated-v1")) return bad("Follow version");
+  const bool v5 = follow || line == kRecordMagicV5;
   const bool v4 = v5 || line == kRecordMagicV4;
   const bool v3 = v4 || line == kRecordMagic;  // v4 carries everything v3 does (fps, digests) plus the timing line
   if (!v3 && line != kRecordMagicV2) return bad("unsupported format");
@@ -923,6 +945,7 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
     std::string tag;
     if (!(ls >> tag >> nviews) || tag != "views" || nviews == 0 || nviews > 64) return bad("views line");
   }
+  if (follow && nviews!=1) return bad("Follow view count");
   for (std::size_t i = 0; i < nviews; ++i) {
     if (!std::getline(is, line)) return bad("view line");
     std::istringstream ls(line);
@@ -944,7 +967,14 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
     if (static_cast<std::size_t>(is.gcount()) != bytes) return bad("truncated recipe");
     std::getline(is, line);  // the separating newline
     std::string err;
-    if (!parseFastRecipe(recipeText, v.result, err)) return bad(err);
+    if (follow) {
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      v.followRecord=std::move(recipeText);
+      try {restoreFollow(v,st->fps);} catch (const std::exception& e) {return bad(e.what());}
+#else
+      return bad("Follow unavailable in this build");
+#endif
+    } else if (!parseFastRecipe(recipeText, v.result, err)) return bad(err);
     for (int role = 0; role < 2; ++role) {
       if (!std::getline(is, line)) return bad("hash line");
       std::istringstream hs(line);
@@ -989,6 +1019,7 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
       std::string tag, codes, extra;
       std::size_t n = 0;
       if (!(ts >> tag >> n >> codes) || tag != "timing" || (ts >> extra)) return bad("timing line");
+      if (follow && n) return bad("unexpected Fast timing");
       if (n == 0) {
         if (codes != "-") return bad("timing line");
       } else {
@@ -1032,13 +1063,13 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
   if (v3 && is.peek() != std::char_traits<char>::eof()) return bad("trailing data");
   // Reopen / live policy binding: every view's saved policy must equal the current private policy.
   std::string perr;
-  if (!ensureFastPolicy(perr)) {
+  if (!follow && !ensureFastPolicy(perr)) {
     why = perr;
     return nullptr;
   }
   for (const auto& kv : st->views) {
     std::string diff;
-    if (!fastPolicyMatches(kv.second.result.policy, diff)) {
+    if (!follow && !fastPolicyMatches(kv.second.result.policy, diff)) {
       why = "the saved analysis was made under a different computation policy (" + diff + "); run Analyze again";
       return nullptr;
     }
@@ -1086,6 +1117,12 @@ std::string describeRecord(const RecordState& st) {
                     std::to_string(v.sourceLast - v.sourceFirst + 1) + " Source frames: " + std::to_string(direct) + " direct, " + std::to_string(single) +
                     " single warp, " + std::to_string(blend) + " blend";
     if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
+    if (!v.followRecord.empty()) {
+      t = "Follow Performance: " + t + "; unresolved " + std::to_string(v.unresolved) +
+          "; held " + std::to_string(v.heldCount);
+      all += t;
+      continue;
+    }
     if (!tiers) t += " (" + std::to_string(flagged) + " flagged)";  // legacy flag count only where there are no timing tiers
     if (tiers) {
       std::uint64_t reliable = 0, guidedCount = 0;

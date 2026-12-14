@@ -12,13 +12,25 @@ constexpr std::size_t kMaxItems = 1u << 20;
 
 // One field list serves both directions: every value is a space-terminated unsigned token, strings are length-prefixed.
 struct Archive {
+  bool bounded = false;
+  std::size_t remaining = 16u << 20;
+  void charge(std::uint64_t n, std::size_t bytes) {
+    if (!bounded) return;
+    if (n > 4096 || n > remaining / bytes) refuse("Follow container limit exceeded");
+    remaining -= n * bytes;
+  }
+  void room(std::size_t n) const {
+    if (bounded && n > (8u << 20) - text.size()) refuse("Follow record exceeds 8 MiB");
+  }
   bool writing = true;
   std::string text;
   std::size_t at = 0;
 
   void word(std::uint64_t& v) {
     if (writing) {
-      text += std::to_string(v);
+      const auto digits = std::to_string(v);
+      room(digits.size()+1);
+      text += digits;
       text += ' ';
       return;
     }
@@ -60,9 +72,11 @@ void io(Archive& a, std::string& s) {
   std::uint64_t n = s.size();
   a.word(n);
   if (a.writing) {
+    a.room(n);
     a.text += s;
   } else {
     if (n > a.text.size() - a.at) refuse("truncated record");
+    a.charge(n,1);
     s.assign(a.text, a.at, static_cast<std::size_t>(n));
     a.at += static_cast<std::size_t>(n);
   }
@@ -90,6 +104,7 @@ template <class T>
 void io(Archive& a, std::vector<T>& v) {
   std::uint64_t n = v.size();
   a.word(n);
+  a.charge(n,sizeof(T));
   if (!a.writing) {
     if (n > kMaxItems || n > a.text.size()) refuse("list too long");
     v.clear();
@@ -263,6 +278,44 @@ void validate(const Analysis& a) {
   }
 }
 
+void checkWhole(const Analysis& a) {
+  const auto n=a.recipes.size(), m=a.donorFrames.size();
+  const auto& opt=a.settings.performance;
+  if (!a.settings.followPerformance || a.sampled || opt.sampling!=Sampling::Whole ||
+      !opt.anchors.empty() || opt.priority>Priority::Lips || n==0 || m==0 || n>4096 || m>4096 ||
+      a.decisions.size()!=n || a.donorNative.size()!=m || a.shots.empty() || a.shots.size()>n ||
+      !a.samples.rows.empty() || !a.samples.slots.empty() || !a.samples.donors.empty() || !a.samples.veto.empty())
+    refuse("invalid Whole Follow record");
+  const auto frame=[](std::int64_t f) {return f>=INT32_MIN && f<=INT32_MAX;};
+  if (!frame(a.targetStart) || !frame(a.targetStart+static_cast<std::int64_t>(n)-1) ||
+      !frame(a.donorFrames.front()) || (opt.holdAfter && !frame(*opt.holdAfter))) refuse("Follow frame overflow");
+  for (std::size_t j=0;j<m;++j)
+    if (!frame(a.donorFrames[j]) || a.donorFrames[j]!=a.donorFrames.front()+static_cast<std::int64_t>(j) ||
+        a.donorNative[j]!=static_cast<std::int64_t>(j)) refuse("invalid evaluated Source position");
+  for (const auto& shot:a.shots)
+    if (shot.targetBegin>=shot.targetEnd || shot.targetEnd>n || shot.sourceBegin>=shot.sourceEnd ||
+        shot.sourceEnd>m) refuse("invalid Follow shot bounds");
+  for (std::size_t i=0;i<n;++i) {
+    const auto& d=a.decisions[i];
+    const auto& r=a.recipes[i];
+    if (!frame(r.targetFrame) || d.graph!=r.targetFrame || d.donor>=m || d.shot>=a.shots.size() ||
+        d.native!=a.donorNative[d.donor] || d.frame!=a.donorFrames[d.donor] || d.status>RowStatus::Unresolved ||
+        !std::isfinite(d.phase) || d.hold!=r.held || d.hold!=(opt.holdAfter && d.graph>*opt.holdAfter) ||
+        r.donorIndex[1]!=d.donor || d.anchor || d.status==RowStatus::Manual)
+      refuse("invalid Follow decision");
+    if (d.hold && (i==0 || d.donor!=a.decisions[i-1].donor || d.shot!=a.decisions[i-1].shot ||
+                   d.phase!=a.decisions[i-1].phase || d.status!=a.decisions[i-1].status))
+      refuse("inconsistent Follow hold");
+    const auto& shot=a.shots[d.shot];
+    if ((!d.hold && (i<shot.targetBegin || i>=shot.targetEnd)) ||
+        d.donor<shot.sourceBegin || d.donor>=shot.sourceEnd) refuse("Follow decision outside shot");
+    for (auto channel:{d.patchChannel,d.landmarkChannel}) {
+      for (auto j:{channel.fwdWinner,channel.fwdRunner}) if (j && *j>=m) refuse("invalid Forward rank");
+      for (auto j:{channel.revWinner,channel.revRunner}) if (j && *j>=n) refuse("invalid Reverse rank");
+    }
+  }
+  validate(a);
+}
 }  // namespace
 
 std::string serializeAnalysis(const Analysis& analysis) {
@@ -273,18 +326,30 @@ std::string serializeAnalysis(const Analysis& analysis) {
   return a.text;
 }
 
-bool parseAnalysis(const std::string& text, Analysis& out, std::string& error) {
+std::string serializeWholeAnalysis(const Analysis& analysis) {
+  checkWhole(analysis);
+  Archive a;
+  a.bounded=true;
+  a.text=std::string(kFormat)+"\n";
+  Analysis copy=analysis;
+  io(a,copy);
+  return std::move(a.text);
+}
+
+static bool parseRecord(const std::string& text, Analysis& out, std::string& error, bool bounded) {
   try {
     const std::string head = std::string(kFormat) + "\n";
     if (text.compare(0, head.size(), head) != 0) refuse("unsupported analysis format");
     Archive a;
+    a.bounded=bounded;
+    if (bounded && text.size()>(8u<<20)) refuse("oversized Follow record");
     a.writing = false;
     a.text = text;
     a.at = head.size();
     Analysis parsed;
     io(a, parsed);
     if (a.at != text.size()) refuse("trailing data");
-    validate(parsed);
+    if (bounded) checkWhole(parsed); else validate(parsed);
     out = std::move(parsed);
     return true;
   } catch (const std::exception& e) {
@@ -293,4 +358,10 @@ bool parseAnalysis(const std::string& text, Analysis& out, std::string& error) {
   }
 }
 
+bool parseAnalysis(const std::string& text, Analysis& out, std::string& error) {
+  return parseRecord(text,out,error,false);
+}
+bool parseWholeAnalysis(const std::string& text, Analysis& out, std::string& error) {
+  return parseRecord(text,out,error,true);
+}
 }  // namespace shiftloom::ma::perf

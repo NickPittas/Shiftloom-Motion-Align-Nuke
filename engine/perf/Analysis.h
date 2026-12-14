@@ -44,6 +44,10 @@ struct Analysis {
   SamplesData samples;  // valid when sampled
 };
 
+// Bounded, whole-frame Follow records for the native Nuke adapter.
+std::string serializeWholeAnalysis(const Analysis& analysis);
+bool parseWholeAnalysis(const std::string& text, Analysis& out, std::string& error);
+
 // Deterministic text; floats and doubles are stored as their bit patterns.
 std::string serializeAnalysis(const Analysis& analysis);
 // Strict parse and structural validation; `out` is untouched on failure.

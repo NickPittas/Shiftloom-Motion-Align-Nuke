@@ -1,0 +1,325 @@
+#include "nuke/FollowNuke.h"
+#include "engine/NativeInput.h"
+#include "framerepair/Memory.h"
+#include "framerepair/Rife.h"
+#include "nuke/NativeJob.h"
+#include <DDImage/Knob.h>
+#include <DDImage/MetaData.h>
+#include <DDImage/Read.h>
+#include <DDImage/Reader.h>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <sstream>
+#include <thread>
+
+namespace shiftloom::ma::nuke {
+namespace fs = std::filesystem;
+using DD::Image::Iop;
+using DD::Image::Op;
+using DD::Image::Read;
+namespace {
+void require(bool ok, const char *message) {
+  if (!ok)
+    throw HostAcquireError(message);
+}
+bool reformat(Op *op) { return op && !std::strcmp(op->Class(), "Reformat"); }
+int endpoint(Op &op, const char *name) {
+  auto *k = op.knob(name);
+  require(k && !k->isAnimated() && !k->hasExpression(), "Follow requires static movie frame limits.");
+  const auto value = k->get<double>(&op.outputContext());
+  require(std::isfinite(value) && value >= INT_MIN && value <= INT_MAX && std::floor(value) == value,
+          "Follow requires integral movie bounds.");
+  return static_cast<int>(value);
+}
+void fullScale(Iop &op, std::int64_t frame, int view) {
+  const auto &ctx = op.outputContext();
+  require(ctx.frame() == frame && ctx.view() == view && ctx.scale_x() == 1 && ctx.scale_y() == 1 &&
+              !ctx.translate_x() && !ctx.translate_y() && !op.inErrorState() && !op.hasError() && !op.aborted(),
+          "Follow needs the exact input frame and view at full resolution.");
+}
+} // namespace
+
+Clip snapshotClip(Op &owner, int input) {
+  Clip c;
+  auto *op = owner.node_input(input, Op::ANY_CONTEXT);
+  c.reformatted = reformat(op);
+  if (c.reformatted)
+    op = op->node_input(0, Op::ANY_CONTEXT);
+  auto *read = dynamic_cast<Read *>(op);
+  require(read && !std::strcmp(read->Class(), "Read"), "Follow needs a movie Read or a single Reformat over it.");
+  c.nodeEdit = read->editVersionHash().value();
+  c.display = {endpoint(*read, "first"), endpoint(*read, "last")};
+  c.original = {endpoint(*read, "origfirst"), endpoint(*read, "origlast")};
+  require(c.display.first >= c.original.first && c.display.last <= c.original.last && c.display.count() > 0 &&
+              c.display.count() <= 4096,
+          "Follow needs 1 to 4096 frames inside the original movie range.");
+  return c;
+}
+
+std::uint64_t FollowCapture::budget() const {
+  auto ram = fr::availableRam();
+  // External MediaPipe process, including interpreter, RGB uploads and inference.
+  const auto worker = (512ull << 20) + 32 * pixels;
+  require(ram.measured && ram.bytes > worker, "Follow cannot reserve memory for the Face worker.");
+  auto cap = std::min<std::uint64_t>(analysisAllowance(), (ram.bytes - worker) / 4);
+  const auto native = (128ull << 20) + 4096 * rows + 4 * pixels + 64 * std::max(geometry[0].width, geometry[1].width);
+  require(cap >= native + 65536 * rows + (64ull << 20) + 96 * pixels,
+          "Insufficient memory for Follow. Reduce the input range or format.");
+  return cap - native;
+}
+
+void FollowCapture::inspect(HostFrameAcquirer &acq) {
+  acq.inspectWith([this](Iop &image, int role, std::int64_t frame, int view) {
+    require(role == 0 || role == 1, "Invalid Follow role.");
+    budget();
+    auto &clip = clips[role];
+    const auto &g = geometry[role];
+    fullScale(image, frame, view);
+    const auto &fmt = image.format();
+    const auto par = hostFpsRational(fmt.pixel_aspect());
+    require(image.first_frame() == clip.display.first && image.last_frame() == clip.display.last &&
+                frame >= clip.display.first && frame <= clip.display.last && !fmt.x() && !fmt.y() &&
+                fmt.width() == g.width && fmt.height() == g.height && par.num == g.par.num && par.den == g.par.den &&
+                image.x() >= 0 && image.y() >= 0 && image.r() <= g.width && image.t() <= g.height &&
+                image.r() > image.x() && image.t() > image.y() && image.haveHash(),
+            "Follow input geometry, range or graph identity changed.");
+    require(reformat(&image) == clip.reformatted, "Follow input topology changed.");
+    Op *op = &image;
+    if (clip.reformatted) {
+      require(image.inputs() == 1, "Follow requires a single spatial Reformat.");
+      op = image.input(0);
+    }
+    auto *rd = dynamic_cast<Read *>(op);
+    require(rd && rd->editVersionHash().value() == clip.nodeEdit, "Follow movie Read changed.");
+    rd->validate(true);
+    fullScale(*rd, frame, view);
+    auto *reader = rd->getReader();
+    require(reader && reader->videosequence() && rd->videosequence() && !rd->raw() &&
+                rd->output_type() == Read::IMAGE && !rd->ignore_missing_clip() && rd->frame_for_reader() == frame &&
+                reader->frame() == frame && rd->view_for_reader() == view &&
+                rd->current_view(&rd->outputContext()) == view,
+            "Follow requires an unretimed movie Read without proxy, raw, holds or missing frames.");
+    const char *file = rd->filename();
+    require(file && *file && reader->filename() && !std::strcmp(file, reader->filename()),
+            "Follow cannot identify the original movie.");
+    const std::string filename(file);
+    const auto path = fs::u8path(filename);
+    require(path.is_absolute() && fs::is_regular_file(path), "Follow requires a local movie file.");
+    const auto bytes = fs::file_size(path);
+    const auto modified = fs::last_write_time(path).time_since_epoch().count();
+    const auto key = DD::Image::MetaData::FRAME_RATE;
+    const auto mediaFps = rd->fetchMetaData(key).getDouble(key);
+    require(std::isfinite(mediaFps) && mediaFps > 0, "Follow cannot establish the movie frame rate.");
+    const auto rate = hostFpsRational(mediaFps);
+    if (clip.file.empty()) {
+      clip.file = filename;
+      clip.rate = rate;
+      clip.bytes = bytes;
+      clip.modified = modified;
+    }
+    require(bytes && clip.file == filename && clip.bytes == bytes && clip.modified == modified &&
+                clip.rate.num == rate.num && clip.rate.den == rate.den,
+            "The movie file or media rate changed during Follow.");
+  });
+}
+
+namespace {
+struct Reader final : perf::FrameReader, perf::InputIdentity {
+  FollowCapture &capture;
+  HostFrameAcquirer &acq;
+  FollowInputs inputs;
+  int view;
+  Rational fps;
+  const std::thread::id thread = std::this_thread::get_id();
+  const float *pending = nullptr;
+  perf::Role pendingRole{};
+  std::int64_t pendingFrame = 0;
+  Reader(FollowCapture &c, HostFrameAcquirer &a, FollowInputs i, int v, Rational f)
+      : capture(c), acq(a), inputs(i), view(v), fps(f) {}
+  bool read(perf::Role role, std::int64_t frame, perf::Picture &out, std::string &) override {
+    require(thread == std::this_thread::get_id() && !pending, "Invalid Follow read sequence.");
+    capture.budget();
+    const int slot = role == perf::Role::Source ? 1 : 0;
+    const auto &g = capture.geometry[slot];
+    const auto &range = capture.clips[slot].display;
+    const auto n = static_cast<std::size_t>(g.width * g.height);
+    out.width = out.formatWidth = g.width;
+    out.height = out.formatHeight = g.height;
+    if (role == perf::Role::Mask) {
+      require(frame == range.first + static_cast<std::int64_t>(inputs.masks.size()) &&
+                  inputs.targetMeta.size() == inputs.masks.size() + 1,
+              "Invalid Follow mask read order.");
+      std::vector<float> alpha;
+      alpha.reserve(n);
+      const auto mask = acq.acquireMask(inputs.targetMeta.back(), frame, view, alpha, n, nullptr, true);
+      require(mask.hasAlpha && alpha.size() == n, "Follow requires full Target mask coverage.");
+      inputs.masks.push_back(mask);
+      out.scalarMask = true;
+      out.alpha = perf::Alpha::None;
+      out.rgba.resize(4 * n);
+      for (std::size_t y = 0; y < out.height; ++y)
+        for (std::size_t x = 0; x < out.width; ++x)
+          out.rgba[4 * ((out.height - 1 - y) * out.width + x)] = alpha[y * out.width + x];
+    } else {
+      auto &cap = slot ? inputs.source : inputs.target;
+      auto &metas = slot ? inputs.sourceMeta : inputs.targetMeta;
+      require(frame == range.first + static_cast<std::int64_t>(cap.frames.size()), "Invalid Follow frame order.");
+      HostFrameRequest req;
+      req.isTarget = !slot;
+      req.opInput = slot;
+      req.frame = frame;
+      req.view = view;
+      req.timing = makeTiming(range, frame, fps);
+      out.rgba.assign(4 * n, 0);
+      auto picture = acq.acquire(req, [&](std::int64_t y, std::int64_t x, const std::uint8_t *src, std::size_t count) {
+        require(y >= 0 && y < g.height && x >= 0 && x <= g.width && count <= static_cast<std::size_t>(g.width - x),
+                "Follow row outside format.");
+        std::memcpy(out.rgba.data() + 4 * ((g.height - 1 - y) * g.width + x), src, 16 * count);
+      });
+      out.alpha = picture.meta.channels == "RGBA" ? perf::Alpha::Premultiplied : perf::Alpha::None;
+      cap.add(picture);
+      metas.push_back(std::move(picture.meta));
+    }
+    pending = out.rgba.data();
+    pendingRole = role;
+    pendingFrame = frame;
+    return true;
+  }
+  bool record(perf::Role role, std::int64_t frame, const perf::Picture &pic, std::string &error) override {
+    if (pic.rgba.data() != pending || role != pendingRole || frame != pendingFrame) {
+      error = "Follow identity does not match the acquired picture.";
+      return false;
+    }
+    pending = nullptr;
+    return true;
+  }
+  bool verify(perf::Role, std::int64_t, const perf::Picture &) override {
+    throw HostAcquireError("Whole Follow cannot stage fractional samples.");
+  }
+};
+} // namespace
+
+void solveFollow(FollowCapture &c, HostFrameAcquirer &acq, FollowInputs inputs, int view, Rational fps,
+                 const perf::Settings &settings, const std::function<bool()> &cancel,
+                 const std::function<void(double)> &progress) {
+  perf::Request req;
+  req.settings = settings;
+  inputs.target.role = "target";
+  inputs.source.role = "source";
+  for (int role = 0; role < 2; ++role) {
+    const auto &g = c.geometry[role];
+    require(g.width > 0 && g.height > 0 && g.width <= 16777216 / g.height, "Follow format exceeds 16,777,216 pixels.");
+    c.pixels = std::max(c.pixels, static_cast<std::uint64_t>(g.width * g.height));
+    c.rows += c.clips[role].display.count();
+  }
+  c.inspect(acq);
+  req.followBudgetBytes = c.budget();
+  std::uint64_t done = 0;
+  for (int role = 0; role < 2; ++role) {
+    auto &t = role ? req.source : req.target;
+    const auto &clip = c.clips[role];
+    t.start = clip.display.first;
+    t.formatWidth = c.geometry[role].width;
+    t.formatHeight = c.geometry[role].height;
+    t.fps = {fps.num, fps.den};
+    t.rows.reserve(clip.display.count());
+    for (std::int64_t i = 0; i < clip.display.count(); ++i) {
+      if (cancel())
+        throw Cancelled{};
+      acq.probe(role, t.start + i, view);
+      t.rows.push_back(
+          {perf::SampleKind::Native, i, {clip.rate.num, clip.rate.den}, static_cast<std::uint64_t>(role + 1), {}});
+      progress(0.10 * ++done / c.rows);
+    }
+  }
+  const auto module = loadedModuleDirectory();
+  require(!module.empty(), "Cannot locate Follow worker.");
+  if (settings.performance.holdAfter) {
+    auto h = *settings.performance.holdAfter;
+    require(h >= c.clips[0].display.first && h <= c.clips[0].display.last, "Hold frame is outside the Target range.");
+  }
+  req.face = perf::appFaceProvision(fr::defaultDataDir().u8string(), (fs::u8path(module) / "tools").u8string(),
+                                    fs::temp_directory_path().u8string());
+  Reader reader(c, acq, inputs, view, fps);
+  perf::Hooks hooks;
+  hooks.reader = &reader;
+  hooks.identity = &reader;
+  std::atomic<bool> stop{false};
+  std::atomic<float> fraction{0};
+  hooks.cancelled = [&] { return stop.load(); };
+  hooks.progress = [&](perf::Stage, float f) { fraction.store(f); };
+  hooks.callerCheckpoint = [&] {
+    if (cancel())
+      stop.store(true);
+    progress(0.1 + 0.9 * fraction.load());
+  };
+  perf::Analysis result;
+  perf::Failure failure;
+  auto status = perf::analyse(req, hooks, result, failure);
+  if (failure.workerExitUnconfirmed)
+    throw UnsettledWorker(failure.message);
+  if (status == perf::Status::Cancelled || cancel())
+    throw Cancelled{};
+  require(status == perf::Status::Ok, failure.message.c_str());
+  require(!reader.pending, "Follow did not finish recording an input.");
+  c.budget();
+  std::ostringstream header;
+  header << "evaluated-clip-v1";
+  for (const auto &clip : c.clips) {
+    header << " " << clip.display.first << " " << clip.display.last << " " << clip.rate.num << " " << clip.rate.den
+           << " " << perf::sha256Hex(clip.file.data(), clip.file.size()) << " " << clip.bytes << " " << clip.modified;
+  }
+  c.record = header.str() + "\n" + perf::serializeWholeAnalysis(result);
+}
+
+void restoreFollow(ViewRecord &v, Rational fps) {
+  const auto pos = v.followRecord.find('\n');
+  require(pos < 512, "Invalid Follow clip header.");
+  std::istringstream input(v.followRecord.substr(0, pos));
+  std::string tag;
+  input >> tag;
+  require(tag == "evaluated-clip-v1", "Unsupported Follow clip.");
+  perf::Rate rates[2];
+  for (int role = 0; role < 2; ++role) {
+    std::int64_t first, last, modified;
+    std::uint64_t bytes;
+    std::string pathHash;
+    auto &rate = rates[role];
+    require((input >> first >> last >> rate.num >> rate.den >> pathHash >> bytes >> modified) &&
+                first == (role ? v.sourceFirst : v.targetFirst) && last == (role ? v.sourceLast : v.targetLast) &&
+                rate.num > 0 && rate.den > 0 && bytes && pathHash.size() == 64 &&
+                pathHash.find_first_not_of("0123456789abcdef") == std::string::npos,
+            "Invalid Follow media identity.");
+  }
+  require((input >> std::ws).eof(), "Unexpected Follow metadata.");
+  perf::Analysis a;
+  std::string error;
+  if (!perf::parseWholeAnalysis(v.followRecord.substr(pos + 1), a, error))
+    throw HostAcquireError(error);
+  require(a.targetStart == v.targetFirst && a.targetFps == perf::Rate{fps.num, fps.den} && a.sourceRate == rates[1] &&
+              a.donorFrames.front() == v.sourceFirst && a.donorFrames.back() == v.sourceLast &&
+              a.recipes.back().targetFrame == v.targetLast && !a.originX && !a.originY &&
+              a.targetWidth == v.targetFormat[0] && a.targetHeight == v.targetFormat[1] &&
+              a.sourceWidth == v.sourceFormat[0] && a.sourceHeight == v.sourceFormat[1] &&
+              a.targetWidth <= 16777216 / a.targetHeight && a.sourceWidth <= 16777216 / a.sourceHeight,
+          "The Follow result and its input ranges disagree.");
+  for (const auto &shot : a.shots) {
+    v.result.targetShots.push_back({shot.targetBegin, shot.targetEnd});
+    v.result.sourceShots.push_back({shot.sourceBegin, shot.sourceEnd});
+  }
+  for (std::size_t i = 0; i < a.decisions.size(); ++i) {
+    const auto &d = a.decisions[i];
+    FastRecipe r;
+    r.targetIndex = static_cast<std::uint32_t>(i);
+    r.targetFrame = d.graph;
+    r.targetShot = r.sourceShot = d.shot;
+    r.donorIndex[0] = r.donorIndex[1] = r.displayDonor = d.donor;
+    r.donorFrame[0] = r.donorFrame[1] = a.donorFrames[d.donor];
+    r.flagged = a.recipes[i].flagged;
+    v.result.recipes.push_back(r);
+    v.unresolved += d.status == perf::RowStatus::Unresolved;
+    v.heldCount += d.hold;
+  }
+}
+} // namespace shiftloom::ma::nuke

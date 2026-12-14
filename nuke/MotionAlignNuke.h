@@ -150,13 +150,16 @@ public:
   // bytes, written fully: all zeros when the mask carries no alpha). The mask format may differ from the Target's if the display aspect
   // (format x pixel aspect) is equal (makeGeometry rule; otherwise HostAcquireError). Throws ma::Cancelled / HostAcquireError.
   // A null plane requests digest verification only, with one row of scratch and no resampling.
-  MaskFrame acquireMask(const FrameMeta& targetMeta, std::int64_t frame, int view, std::vector<float>& rasterScratch, std::uint64_t maxFloats, std::uint8_t* plane);
+  MaskFrame acquireMask(const FrameMeta& targetMeta, std::int64_t frame, int view, std::vector<float>& rasterScratch, std::uint64_t maxFloats, std::uint8_t* plane, bool fullMask = false);
 
+  using Inspector = std::function<void(DD::Image::Iop&, int, std::int64_t, int)>;
+  void inspectWith(Inspector fn) { inspect_ = std::move(fn); }
   void setTimers(HostTimers* t) { timers_ = t; }
 
 private:
   AcquiredFrame read(const HostFrameRequest& req, const NativeRowSink& sink,
                      const FrameMeta* expected, bool& representative);
+  Inspector inspect_;
   const Layout layout_;
   DD::Image::Op* owner_;
   std::function<bool()> cancelled_;
@@ -215,6 +218,8 @@ struct ViewRecord {
   // v5 stores sparse manual pairs separately. The original timing and repair
   // decisions remain intact, including holds immediately after a pin.
   std::map<std::int64_t, FastRecipe> pins;
+  std::string followRecord;
+  std::size_t unresolved = 0, heldCount = 0;
   bool pin(std::int64_t target, std::int64_t source);
 };
 

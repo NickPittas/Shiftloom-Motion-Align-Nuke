@@ -57,3 +57,15 @@ if(TARGET shiftloom_fr_core AND TARGET shiftloom_store)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/framerepair/rife_worker.py"
       "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools/rife_worker.py" VERBATIM)
 endif()
+
+if(TARGET shiftloom_ma_perf AND TARGET shiftloom_fr_core)
+  target_sources(ShiftloomMotionAlignNuke17_1 PRIVATE nuke/FollowNuke.cpp)
+  target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_ma_perf)
+  target_compile_definitions(ShiftloomMotionAlignNuke17_1 PRIVATE SHIFTLOOM_NUKE_FOLLOW)
+  add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion_align_face.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion-align-face-lock.txt"
+      "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools" VERBATIM)
+endif()

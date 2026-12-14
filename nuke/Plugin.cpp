@@ -48,6 +48,9 @@ static const char* const HELP =
 #include "engine/NativeInput.h"
 #include "nuke/MotionAlignNuke.h"
 #include "nuke/NativeJob.h"
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+#include "nuke/FollowNuke.h"
+#endif
 
 using namespace DD::Image;
 namespace ma = shiftloom::ma;
@@ -308,6 +311,21 @@ public:
     Bool_knob(f, &_wholeFrames, "whole_frames", "Keep whole Source frames");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Off (default): uncertain frames may be repaired with a warp or blend of Source frames. On: every Target frame is one unaltered whole Source frame (no warp, no blend); uncertain frames are still listed in Status. Used by the next Analyze; an existing result is not changed.");
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+    Bool_knob(f, &_follow, "follow_performance", "Follow Performance");
+    SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    Tooltip(f, "Enable Keep whole Source frames and Analyze to match facial performance. Use movie Reads, optionally through one Reformat. Each displayed range is a new clip, so trimming can change matches. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
+    static const char* const priorities[] = {"Face", "Lips", nullptr};
+    Enumeration_knob(f, &_priority, priorities, "priority", "Priority");
+    SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    Tooltip(f, "For Follow Performance, choose Face for overall expression or Lips for mouth movement. Analyze again to apply.");
+    Bool_knob(f, &_hold, "hold_enabled", "Hold after");
+    SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    Tooltip(f, "With Follow Performance enabled, repeat the match at the chosen Target frame through the rest of the clip. Manual matches affect only their pinned frames.");
+    Int_knob(f, &_holdFrame, "hold_frame", "Target frame");
+    SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    Tooltip(f, "Last Target frame included in the Follow solve. Enable Hold after and Analyze to apply. Use the actual Nuke frame number.");
+#endif
     static const char* const ranges[] = {"Source", "Target", "User Defined", nullptr};
     Enumeration_knob(f, &_rangeMode, ranges, "shiftloomRange", "Output range");
     SetFlags(f, Knob::NO_ANIMATION | Knob::EARLY_STORE);
@@ -354,6 +372,7 @@ public:
     _runLifetime.reset();
     _revision = {};
     _startError.clear();
+    _workerUnsettled=false;
     if (!Thread::OnMainThread()) _startError = "Analysis setup requires the Nuke main thread.";
     else if (auto* nodeOwner = static_cast<MotionAlignNuke*>(firstOp())) {
       _runLifetime = nodeOwner->_lifetime;
@@ -378,6 +397,22 @@ public:
         _runDetectCuts = live<bool>("detect_cuts");
         _runWholeFrames = live<bool>("whole_frames");
         _runPairs = live<std::string>("pairs");
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+        _runFollow = live<bool>("follow_performance");
+        if (_runFollow) {
+          if (!_runWholeFrames) throw mn::HostAcquireError("Enable Keep whole Source frames to use Follow Performance.");
+          _clip = {};
+          for (int i=0;i<2;++i) _clip.clips[i]=mn::snapshotClip(owner(),i);
+          _settings = {};
+          _settings.followPerformance = true;
+          _settings.wholeFrames = true;
+          _settings.detectCuts = _runDetectCuts;
+          int priority = live<int>("priority");
+          if (priority<0 || priority>1) throw mn::HostAcquireError("Choose Face or Lips.");
+          _settings.performance.priority = static_cast<ma::perf::Priority>(priority);
+          if (live<bool>("hold_enabled")) _settings.performance.holdAfter=live<int>("hold_frame");
+        }
+#endif
       } catch (const std::exception& e) { _startError = e.what(); }
     }
     _analyzing.store(true);
@@ -392,7 +427,8 @@ public:
       _readyText.clear();
     } else if (Thread::OnMainThread()) {
       try {
-        if (cancelled()) _outcome = "Cancelled. Previous result unchanged.";
+        if (_workerUnsettled) { _readyText.clear(); }
+        else if (cancelled()) _outcome = "Cancelled. Previous result unchanged.";
         else if (!_readyText.empty() && !_ended) {
           mn::AnalysisColorBinding now;
           std::string why;
@@ -410,6 +446,16 @@ public:
             throw mn::HostAcquireError("Analysis settings or saved mapping changed. Analyse again.");
           const auto fps = mn::hostFpsRational(static_cast<double>(DD::Image::root_real_fps()));
           if (fps.num != _fps.num || fps.den != _fps.den) throw mn::HostAcquireError("Frame rate changed. Analyse again.");
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+          if (_runFollow) for (int i=0;i<2;++i) {
+            const auto now=mn::snapshotClip(owner(),i);
+            const auto& was=_clip.clips[i];
+            if (now.display.first!=was.display.first || now.display.last!=was.display.last ||
+                now.original.first!=was.original.first || now.original.last!=was.original.last ||
+                now.reformatted!=was.reformatted || now.nodeEdit!=was.nodeEdit)
+              throw mn::HostAcquireError("Follow input changed before publication.");
+          }
+#endif
           Knob* rk = knob("recipe");
           if (!rk) throw mn::HostAcquireError("The record knob is unavailable.");
           rk->set_text(_readyText.c_str());
@@ -445,10 +491,11 @@ public:
         }
       } release{*this};
       std::string why;
-      if (!mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
+      if (!_runFollow && !mn::ensureFastPolicy(why)) throw mn::HostAcquireError(why);
       auto selected = viewsToExecute();
       if (selected.empty()) selected = views();
       if (selected.empty()) selected.insert(outputContext().view());
+      if (_runFollow && selected.size()!=1) throw mn::HostAcquireError("Select exactly one view for Follow.");
       _viewCount = selected.size();
       _viewIndex = 0;
       for (int view : selected) {
@@ -627,6 +674,13 @@ private:
       if (!control) throw mn::HostAcquireError(std::string("Missing setting: ") + name);
       settings.append(control->editVersionHash());
     }
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+    for (const char* name : {"follow_performance","priority","hold_enabled","hold_frame"}) {
+      const auto* control=node.knob(name);
+      if (!control) throw mn::HostAcquireError("Missing Follow controls.");
+      settings.append(control->editVersionHash());
+    }
+#endif
     revision.settings = settings.value();
     return revision;
   }
@@ -693,6 +747,26 @@ private:
       vj.sourceRange = source;
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      if (_runFollow) {
+        vj.maskWired=acq.maskConnected();
+        _settings.matchMask=vj.maskWired;
+        _clip.geometry[0]=tp;
+        _clip.geometry[1]=sp;
+        vj.maskFloats=ma::checkedMul(tp.width,tp.height);
+        progressMessage("Following facial performance");
+        const auto start=std::chrono::steady_clock::now();
+        try {
+          mn::solveFollow(_clip,acq,{vj.target,vj.source,vj.targetMeta,vj.sourceMeta,vj.maskFrames},
+                          view,_fps,_settings,[this]{return cancelled();},[this](double fraction){viewProgress(0.9*fraction);});
+        } catch (const mn::UnsettledWorker&) {
+          _workerUnsettled=true;
+          throw;
+        }
+        _solveSeconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+        return;
+      }
+#endif
       // Admission before any allocation, counted once each: plane storage still retained by other views of this Analyze (Q planes, mask
       // planes), this view's Q planes, the one native frame buffer (RGBA32F, 16 bytes/pixel), and for a Match mask its planes plus two
       // live one-channel float rasters (the reused buffer growing while the old one is alive, and the resampler's full-size copy).
@@ -853,6 +927,9 @@ private:
     progressMessage("Checking inputs before publishing");
     if (cancelled()) throw ma::Cancelled{};
     mn::HostFrameAcquirer fresh(this, [this]() { return cancelled(); });
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+    if (_runFollow) _clip.inspect(fresh);
+#endif
     std::vector<mn::ViewRecord> records;
     std::uint64_t total = 0, done = 0;
     for (const auto& entry : _views) {
@@ -896,6 +973,9 @@ private:
             std::vector<float>().swap(row);
             row.reserve(saved.width);
           }
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+          if (_runFollow) _clip.budget();
+#endif
           const auto mf = fresh.acquireMask(vj.targetMeta[i], vj.target.frames[i], vj.view, row, vj.maskFloats, nullptr);
           if (!mf.haveHash || mf.hash != saved.hash || mf.hasAlpha != saved.hasAlpha ||
               mf.width != saved.width || mf.height != saved.height || mf.alphaDigest != saved.alphaDigest)
@@ -918,6 +998,13 @@ private:
       vr.targetDigest = vj.target.frameIdentity;
       vr.sourceDigest = vj.source.frameIdentity;
       vr.result = std::move(vj.result);
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      if (_runFollow) {
+        _clip.budget();
+        vr.followRecord=std::move(_clip.record);
+        mn::restoreFollow(vr,_fps);
+      }
+#endif
       std::istringstream matches(_runPairs);
       std::string token;
       while (matches >> token) {
@@ -950,6 +1037,13 @@ private:
     emitFraction(1.0);
   }
 
+  bool _runFollow=false, _workerUnsettled=false;
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+  bool _follow=false, _hold=false;
+  int _priority=0, _holdFrame=1;
+  mn::FollowCapture _clip;
+  ma::perf::Settings _settings;
+#endif
   std::string _status = "Connect Target and Source, then click Analyze.";
   std::string _recipe, _pairs, _runPairs;
   int _rangeMode = 1, _rangeStart = 1, _rangeEnd = 100;
