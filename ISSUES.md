@@ -1,6 +1,5 @@
 # Plug-in issues
 
-- [ ] Shot 46 full Follow Face reports 31 unresolved timing matches in Nuke. The full range renders. Where tracking loses the face, unresolved fills use the solver’s eligible whole donor instead of interpolating an unverified pair. Timing quality across the gap remains open.
 
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
 - [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
@@ -11,6 +10,8 @@
 - [ ] Clean installation in both environments after fixes.
 
 ## Verified on Linux
+
+- [x] Shot 46 full Follow Face with RIFE CUDA on Nuke 17.1v1. Restored Shiftloom’s square-crop detection retry. Unresolved matches fell from 31 to 0 with Hold disabled. All 100 saved frames rendered, all 40 interpolated outputs matched GPU samples exactly, and frame 30 matched Source 1. See build/storage-live/face10-evidence.txt and face10-pixels.txt.
 
 - [x] Nuke Follow mismatch diagnostic reports both ranges and restores playback after format restoration.
 - [x] Removed unused publication scratch allocation. Frame Repair publication and reopen verified.
@@ -24,4 +25,4 @@
 - [x] Linux Nuke rejects late Frame Repair and Follow updates after Save As changes a saved script. First save and cancelled Save As followed by ordinary Save both allowed Frame Repair to update. Record hashes in build/storage-live/save-records.txt.
 - [x] Motion Align Clear memory cache removed a cached entry in Nuke. Playback at the next frame succeeded without reanalysis. This affects process memory only.
 - [x] Frame Repair RIFE CUDA on Dathomir, Linux Nuke 17.1v1. Shot 46 frame 50 generated and played after reopening. Private runtime measured on RTX 3080. See build/storage-live/rife/nuke-gpu.log and gpuReopen.png.
-- [x] Motion Align RIFE CUDA on Dathomir, Linux Nuke 17.1v1, RTX 3080. Fast interpolated 40 frames, Follow with Hold after 55 interpolated 17, full Follow interpolated 25. Reopened full Follow rendered all 100 frames. All 25 GPU samples matched float RGB exactly and manual match 30 to 1 was exact. See build/storage-live/ma-full-pixels.txt, final-frames.txt and rife/full9.log. Private build only.
+- [x] Motion Align RIFE CUDA on Dathomir, Linux Nuke 17.1v1, RTX 3080. Fast interpolated 40 frames, Follow with Hold after 55 interpolated 17, full Follow initially interpolated 25 before the detection fix. Reopened full Follow rendered all 100 frames. All 25 GPU samples matched float RGB exactly and manual match 30 to 1 was exact. See build/storage-live/ma-full-pixels.txt, final-frames.txt and rife/full9.log. Private build only.

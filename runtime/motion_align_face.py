@@ -51,7 +51,7 @@ def finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def build_faces(result):
+def build_faces(result, *, crop=None):
     """The validated face list of one response, or a raised ValueError naming the mismatch."""
     landmarks_list = result.face_landmarks or []
     blendshapes_list = result.face_blendshapes or []
@@ -67,9 +67,18 @@ def build_faces(result):
             raise ValueError("a face does not have 478 landmarks")
         xyz = []
         for point in landmarks:
-            if not (finite(point.x) and finite(point.y) and finite(point.z)):
+            x, y, z = point.x, point.y, point.z
+            if not (finite(x) and finite(y) and finite(z)):
                 raise ValueError("a landmark is not finite")
-            xyz.append([point.x, point.y, point.z])
+            if crop is not None:
+                left, top, side, width, height = crop
+                # The caller scales depth by the full image width, just like x.
+                x = (x * side + left) / width
+                y = (y * side + top) / height
+                z = z * side / width
+                if not (finite(x) and finite(y) and finite(z)):
+                    raise ValueError("a remapped landmark is not finite")
+            xyz.append([x, y, z])
         scores = {}
         for category in blendshapes:
             name = category.category_name
@@ -168,6 +177,15 @@ def main():
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(data))
                 result = landmarker.detect(image)
                 faces = build_faces(result)
+                if not faces and width != height:
+                    side = min(width, height)
+                    left = (width - side) // 2
+                    top = (height - side) // 2
+                    image = mp.Image(
+                        image_format=mp.ImageFormat.SRGB,
+                        data=np.ascontiguousarray(data[top:top + side, left:left + side]),
+                    )
+                    faces = build_faces(landmarker.detect(image), crop=(left, top, side, width, height))
             except Exception as error:
                 # An explicit per-request failure; the caller ends the session on it.
                 try:
