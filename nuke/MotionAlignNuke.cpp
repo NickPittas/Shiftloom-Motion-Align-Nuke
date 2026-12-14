@@ -1565,9 +1565,12 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const 
 
 }  // namespace
 
-void releaseRenderCaches() {
-  std::lock_guard<std::mutex> lk(g_frameMu);
+std::size_t releaseRenderCaches() {
+  std::scoped_lock lock(g_frameMu, g_recordMu);
+  const auto count = g_frames.size() + g_records.size();
   g_frames.clear();
+  g_records.clear();
+  return count;
 }
 
 // The engine defines Direct on identical native extents as a bit copy.

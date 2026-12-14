@@ -389,6 +389,9 @@ public:
     SetFlags(f, Knob::NO_ANIMATION | Knob::EARLY_STORE);
     Tooltip(f, "Last delivered frame, inclusive. For 100 frames starting at 1001 use 1100.");
     mn::storageButton(f);
+    Button(f, "clearMotionCache", "Clear memory cache");
+    SetFlags(f, Knob::NO_RERENDER);
+    Tooltip(f, "Clear Motion Align's cached frames and parsed matches in this Nuke process. Saved matches, files and running renders are preserved.");
     String_knob(f, &_pairs, "pairs", "Manual matches");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Enter Target:Source frame numbers separated by spaces, for example 1001:1012 1015:1020. Analyse applies each match only to that Target frame. Clear the matches and analyse again to restore automatic timing.");
@@ -397,6 +400,11 @@ public:
   }
 
   int knob_changed(Knob* k) override {
+    if (k && k->is("clearMotionCache") && Thread::OnMainThread()) {
+      const auto count = mn::releaseRenderCaches();
+      setStatus("Motion Align memory cache cleared. Entries removed: " + std::to_string(count));
+      return 1;
+    }
     if (k == &Knob::showPanel && !_analyzing.load() && refreshStatusFromRecord()) return 1;  // Status rebuilt from the saved record
     return Iop::knob_changed(k);
   }

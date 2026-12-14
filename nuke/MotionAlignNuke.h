@@ -278,8 +278,8 @@ bool canReadDirectRows(const RenderJob& job);
 // changed hash whose saved digest exists is not an error: its bit is returned (1 Target, 2 donor A, 4 donor B) and the render
 // must prove the live pixels equal the saved digest before using the recipe. No pixel reads here.
 unsigned verifyLiveBindings(const RenderJob& job);
-// Drops every cached active frame (after a publish or when an analysis starts). Renders in flight keep their own references.
-void releaseRenderCaches();
+// Drop cached references only. In-flight renders keep their shared data.
+std::size_t releaseRenderCaches();
 
 // Exact fps rational from the host root rate (no rounding; throws HostAcquireError when not exactly representable).
 Rational hostFpsRational(double fps);
