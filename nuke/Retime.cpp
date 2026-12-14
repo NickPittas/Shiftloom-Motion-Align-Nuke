@@ -16,6 +16,9 @@ class Retime final : public PlanarIop {
   int mode = 0, first = 1, last = 100;
   bool limit = false;
   double speed = 1, pivot = 1, source = 1, left = 0, right = 0;
+  // Older scripts have no mapped-time expression. Preserve their original
+  // instantaneous speed calculation instead of changing previously rendered shots.
+  double mappedTime = -1.e20;
   struct Pair {
     double a, b, t;
   };
@@ -23,7 +26,12 @@ class Retime final : public PlanarIop {
     double f = outputContext().frame();
     if (mode == 2 && f > left && f < right)
       return {left, right, (f - left) / (right - left)};
-    double s = mode == 1 ? source : mode == 2 ? f : pivot + (f - pivot) * speed;
+    double s = mode == 1 ? source : mode == 2 ? f :
+               mappedTime == -1.e20 ? pivot + (f - pivot) * speed : mappedTime;
+    // Nuke curve integration can land a few hundredths of a microframe
+    // off an integer. Never re-interpolate those original frames.
+    if (mode == 0 && mappedTime != -1.e20 && std::abs(s - std::round(s)) < 1.e-6)
+      s = std::round(s);
     return {std::floor(s), std::ceil(s), s - std::floor(s)};
   }
 
@@ -32,7 +40,7 @@ public:
   const char *Class() const override { return "ShiftloomRetime"; }
   const char *node_help() const override {
     return "RIFE CUDA. Animate Source frame for absolute time remapping. Speed "
-           "scales time around Pivot. Repair interpolates between the two good "
+           "accumulates from Pivot on new nodes. Repair interpolates between the two good "
            "boundary frames.";
   }
   int minimum_inputs() const override { return 1; }
@@ -47,6 +55,9 @@ public:
     add(&speed, "speed", "Speed");
     SetRange(f, -4, 4);
     add(&pivot, "pivot", "Pivot");
+    ClearFlags(f, Knob::SLIDER);
+    add(&mappedTime, "mappedTime", "Mapped frame");
+    SetFlags(f, Knob::READ_ONLY);
     ClearFlags(f, Knob::SLIDER);
     add(&source, "sourceFrame", "Source frame");
     ClearFlags(f, Knob::SLIDER);
@@ -65,6 +76,7 @@ public:
         int current = int(choice->get_value());
         knob("speed")->visible(current == 0);
         knob("pivot")->visible(current == 0);
+        knob("mappedTime")->visible(current == 0 && knob("mappedTime")->hasExpression());
         knob("sourceFrame")->visible(current == 1);
         knob("before")->visible(current == 2);
         knob("after")->visible(current == 2);
