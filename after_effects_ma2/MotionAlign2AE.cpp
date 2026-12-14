@@ -1262,7 +1262,8 @@ struct KeyLess {
 class AeIdentity : public perf::InputIdentity {
  public:
   AeIdentity(const RoleTime& target, const RoleTime& source) : target_(target), source_(source) {}
-  // Render mode: the saved digests and the saved metadata of every input the render may read.
+  // RIFE checks its donors against the first analysis read. Smart Render
+  // initializes the same tables from the published record instead.
   std::map<store::InputKey, ma::Digest, KeyLess> expected;
   std::map<store::InputKey, ma::FrameMeta, KeyLess> metas;
   bool record(perf::Role role, std::int64_t frame, const perf::Picture& picture, std::string& error) override {
@@ -1272,19 +1273,21 @@ class AeIdentity : public perf::InputIdentity {
       key.frame = frame;
       key.view = "main";
       const RoleTime& r = role == perf::Role::Target ? target_ : source_;
-      const ma::Digest digest = digestPicture(key, frameMeta(r, frame), picture);
+      const auto meta = frameMeta(r, frame);
+      const ma::Digest digest = digestPicture(key, meta, picture);
       // The first digest of a key stands. A repeated read of the same key that evaluates different pixels refuses
       // the analysis instead of silently replacing the recorded input, so the publication certifies the pixels the
       // analysis actually used; an identical repeat changes nothing.
-      const auto it = recorded.find(key);
-      if (it != recorded.end()) {
+      const auto it = expected.find(key);
+      if (it != expected.end()) {
         if (it->second != digest) {
           error = r.name + " frame " + std::to_string(frame) + " evaluated differently on a repeated read";
           return false;
         }
         return true;
       }
-      recorded.emplace(key, digest);
+      expected.emplace(key, digest);
+      metas.emplace(key, meta);
       return true;
     } catch (const std::exception& e) {
       error = e.what();
@@ -1302,7 +1305,6 @@ class AeIdentity : public perf::InputIdentity {
     if (mt == metas.end()) return false;
     return digestPicture(key, mt->second, picture) == ex->second;
   }
-  std::map<store::InputKey, ma::Digest, KeyLess> recorded;
 
  private:
   const RoleTime& target_;
@@ -1315,8 +1317,13 @@ class SampleSlots : public perf::SlotStore {
  public:
   explicit SampleSlots(store::PublishJob* job = nullptr) : job_(job) {}
   bool reserve(std::uint64_t bytes, std::string& error) override {
-    if (job_ && job_->availablePayloadBytes() >= bytes) return true;
-    error = "unavailable or short of disk space";
+    std::uintmax_t available = 0;
+    if (!job_ || !job_->availablePayloadBytes(available)) {
+      error = "unavailable";
+      return false;
+    }
+    if (available >= bytes) return true;
+    error = "insufficient";
     return false;
   }
   bool put(std::uint32_t slot, const std::uint8_t* bytes, std::size_t size, std::string& error) override {
@@ -1324,8 +1331,13 @@ class SampleSlots : public perf::SlotStore {
       error = "read-only render";
       return false;
     }
-    job_->addPayload("slot-" + std::to_string(slot) + ".rgba", bytes, size);
-    return true;
+    try {
+      job_->addPayload("slot-" + std::to_string(slot) + ".rgba", bytes, size);
+      return true;
+    } catch (const store::StoreError& e) {
+      error = e.what();
+      return false;
+    }
   }
   void load(std::uint32_t slot, std::vector<std::uint8_t>&& data) {
     if (!slots_.emplace(slot, std::move(data)).second) refuse("duplicate saved sample");
@@ -1865,7 +1877,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     const RoleTime& rt = role == perf::Role::Target ? tg : sg;
     c.image(frameMeta(rt, key.frame));
     feedPicture(c, pic);
-    done.store(solved + (total - solved - 1) * ++verifiedInputs / std::max<std::size_t>(1, identity.recorded.size()));
+    done.store(solved + (total - solved - 1) * ++verifiedInputs / std::max<std::size_t>(1, identity.expected.size()));
   };
   // Publication identity: before any publication read, the Target picker must still select the same layer at the
   // same supported stage with the same positive cycle-safe evidence (SDK: re-query before each use). The published
@@ -1902,7 +1914,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
 
   // AeIdentity uses store::digestInput on the actual analysis pixels.
   // Keep the independent final re-read in publish(), without a third pass.
-  for (const auto& kv : identity.recorded) job.recordInputDigest(kv.first, kv.second);
+  for (const auto& kv : identity.expected) job.recordInputDigest(kv.first, kv.second);
 
   store::PublishCallbacks callbacks;
   callbacks.reader = inputReader;
@@ -1924,6 +1936,12 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   callbacks.cancelled = [&]() {
     pollCancel();
     if (cancelFlag.load()) return true;
+    // The host can dispatch pixel edits even after the last digest read.
+    // The SDK timestamp covers render-affecting changes across the project.
+    AEGP_TimeStamp now{};
+    ck(renderClock->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(publication)");
+    if (std::memcmp(&capturedAt, &now, sizeof now) != 0)
+      throw store::StoreError(store::Code::InputsChanged, "Project changed during Analyse. The previous result stays active.");
     AEGP_StreamValue2 val3;
     std::memset(&val3, 0, sizeof val3);
     AEGP_LayerParamStage stage3 = AEGP_LayerParamStage_SOURCE;
@@ -1936,12 +1954,6 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
        "AEGP_GetStreamInputStageCycleSafeLimit(Target, dialog pump re-check)");
     if (targetId3 != targetId || stage3 != AEGP_LayerParamStage_ALL_EFFECTS || limit3 != AEGP_LayerParamStage_ALL_EFFECTS)
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
-    // The host can dispatch pixel edits even after the last digest read.
-    // The SDK timestamp covers render-affecting changes across the project.
-    AEGP_TimeStamp now{};
-    ck(renderClock->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(publication)");
-    if (std::memcmp(&capturedAt, &now, sizeof now) != 0)
-      throw store::StoreError(store::Code::InputsChanged, "Project changed during Analyse. The previous result stays active.");
     const Options live = drawOptions(in);
     if (settingsOf(live) != snapshot.settings || !sameEdits(editsOf(live), snapshot.edits))
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");

@@ -229,7 +229,7 @@ public:
   // Accept evidence already computed by digestInput during acquisition.
   // publish() still independently verifies every recorded input.
   void recordInputDigest(const InputKey& key, const Digest& digest);
-  std::uintmax_t availablePayloadBytes() const;
+  bool availablePayloadBytes(std::uintmax_t& bytes) const;
 
   // Writes and flushes one payload file. `name` is a plain file name [A-Za-z0-9._-], not starting with '.'.
   void addPayload(const std::string& name, const void* data, std::size_t size);

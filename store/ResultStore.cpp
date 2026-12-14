@@ -275,7 +275,12 @@ PublishJob::PublishJob(Kind kind, const std::string& resultsRoot) {
 
 PublishJob::~PublishJob() {
   std::error_code ec;
-  if (!published_) fs::remove_all(detail::fromUtf8(staging_), ec);
+  if (!published_) {
+    fs::remove_all(detail::fromUtf8(staging_), ec);
+    // Each job owns a fresh instance UUID. Never recursively remove its parent.
+    const auto instance = detail::fromUtf8(instanceDir_);
+    if (fs::is_directory(fs::symlink_status(instance, ec))) fs::remove(instance, ec);
+  }
   fs::remove_all(detail::fromUtf8(scratch_), ec);
 }
 
@@ -288,6 +293,8 @@ Digest PublishJob::recordInput(const InputKey& key, const InputReader& reader) {
 
 void PublishJob::recordInputDigest(const InputKey& key, const Digest& d) {
   if (used_) invalid("the job has already published");
+  if (key.view.empty() || (key.role != Role::Source && key.role != Role::Target && key.role != Role::Mask))
+    invalid("invalid input role or view");
   if (const InputRecord* old = findInput(manifest_.inputs, key)) {
     if (old->digest != d)
       throw StoreError(Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
@@ -296,10 +303,12 @@ void PublishJob::recordInputDigest(const InputKey& key, const Digest& d) {
   }
 }
 
-std::uintmax_t PublishJob::availablePayloadBytes() const {
+bool PublishJob::availablePayloadBytes(std::uintmax_t& bytes) const {
   std::error_code ec;
   const auto space = fs::space(detail::fromUtf8(staging_), ec);
-  return ec || space.available == std::uintmax_t(-1) ? 0 : space.available;
+  if (ec || space.available == std::uintmax_t(-1)) return false;
+  bytes = space.available;
+  return true;
 }
 
 void PublishJob::addPayload(const std::string& name, const void* data, std::size_t size) {
