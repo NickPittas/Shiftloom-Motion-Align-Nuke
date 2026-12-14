@@ -1,6 +1,6 @@
 # Plug-in issues
 
-- [ ] Kamino After Effects trim verification via Computer Use.
+- [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
 - [ ] Frame Repair Viewer 50 display varies by up to two 8-bit levels per channel across cancellation captures. Saved payload and record are identical. Decoded output equality remains unverified.
 - [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
 - [ ] Motion Align framing under host control for new results in both hosts. Preserve existing matches.
