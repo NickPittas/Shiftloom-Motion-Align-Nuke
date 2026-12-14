@@ -374,7 +374,7 @@ void solveFollow(FollowCapture &c, HostFrameAcquirer &acq, FollowInputs inputs, 
   require(!reader.pending, "Follow did not finish recording an input.");
   c.budget();
   std::ostringstream header;
-  header << "evaluated-clip-v1";
+  header << "evaluated-clip-v2";
   for (const auto &clip : c.clips) {
     header << " " << clip.display.first << " " << clip.display.last << " " << clip.rate.num << " " << clip.rate.den
            << " " << perf::sha256Hex(clip.file.data(), clip.file.size()) << " " << clip.bytes << " " << clip.modified;
@@ -388,7 +388,8 @@ void restoreFollow(ViewRecord &v, Rational fps) {
   std::istringstream input(v.followRecord.substr(0, pos));
   std::string tag;
   input >> tag;
-  require(tag == "evaluated-clip-v1", "Unsupported Follow clip.");
+  v.sourceFraming = tag == "evaluated-clip-v2";
+  require(v.sourceFraming || tag == "evaluated-clip-v1", "Unsupported Follow clip.");
   perf::Rate rates[2];
   for (int role = 0; role < 2; ++role) {
     std::int64_t first, last, modified;

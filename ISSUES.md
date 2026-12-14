@@ -2,7 +2,7 @@
 
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
 - [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
-- [ ] Motion Align framing under host control for new results in both hosts. Preserve existing matches.
+- [ ] Host-controlled framing remains open for AE Motion Align and Nuke Fast. Preserve existing matches.
 - [ ] Persistent user folder and per-project override shared by Motion Align and Frame Repair.
 - [ ] Show actual cache location and safely clear disposable data. Preserve results, media and active work.
 - [ ] Windows builds and native verification for Nuke and After Effects.
@@ -16,3 +16,4 @@
 - [x] Frame Repair cancellation during saved input verification on Linux Nuke 17.1v1. Native cancellation confirmed, staged frame removed without publication, prior repair record, payload and source hashes unchanged. Evidence in build/trim-live/cancel-live.
 - [x] Linux Nuke Follow clones at Viewer 30. Reconnecting Source directly and beneath Reformat tracked the new Read, rejected stale trims and recovered on Undo. Disconnected edits beneath Reformat left playback intact. Evidence in build/trim-live/clones.
 - [x] Frame Repair output at frame 50 is identical before and after cancellation. Independent Nuke 17.1v1 full-float renders matched across all 6,220,800 RGB values. The difference in Viewer screenshots was absent from rendered output. See build/trim-live/cancel-live/renders/comparison.txt.
+- [x] New Nuke Follow results keep the Source format. Shot 46 with 1920×1088 Target and 1912×1084 Source rendered without Reformat. Output 30 matched Source 1 exactly in float RGB. The legacy saved match rendered identically with both builds. Evidence in build/native-framing.

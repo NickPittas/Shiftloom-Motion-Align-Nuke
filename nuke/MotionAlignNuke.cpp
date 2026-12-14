@@ -1513,7 +1513,8 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const 
   bool tAlpha = false;
   describeInput(job.target, "target", e.targetMeta, tAlpha);
   // Fail on unsupported geometry before any pixel is read.
-  for (unsigned k = 0; k < e.nd; ++k) makeGeometry(e.targetMeta, e.donor[k].meta);
+  for (unsigned k = 0; k < e.nd; ++k)
+    makeGeometry(job.view->sourceFraming ? e.donor[k].meta : e.targetMeta, e.donor[k].meta);
   const auto rgbaBytes = [](const FrameMeta& m) { return checkedMul(checkedMul(m.format[2], m.format[3]), 16); };
   std::uint64_t keep = 0;
   for (unsigned k = 0; k < e.nd; ++k) {
@@ -1582,11 +1583,11 @@ bool canReadDirectRows(const RenderJob& job) {
   bool alpha;
   describeInput(job.target, "target", target, alpha);
   describeInput(job.donor[0], "source", source, alpha);
-  makeGeometry(target, source);
+  makeGeometry(job.view->sourceFraming ? source : target, source);
   for (const auto* m : {&target, &source}) {
     if (m->bbox[0] != 0 || m->bbox[1] != 0 || m->bbox[2] != m->format[2] || m->bbox[3] != m->format[3]) return false;
   }
-  return target.format[2] == source.format[2] && target.format[3] == source.format[3];
+  return job.view->sourceFraming || (target.format[2] == source.format[2] && target.format[3] == source.format[3]);
 }
 
 void requestRenderInputs(const RenderJob& job, int count) {
@@ -1681,7 +1682,7 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
     break;
   }
   out.erase(channels);
-  const FrameMeta& tm = entry->targetMeta;
+  const FrameMeta& tm = job.view->sourceFraming ? entry->donor[0].meta : entry->targetMeta;
   const std::int64_t fx = tm.format[0], fy = tm.format[1], w = tm.format[2], h = tm.format[3];
   if (y < fy || y >= fy + h) return;
   const std::int64_t cl = std::max<std::int64_t>(x, fx), cr = std::min<std::int64_t>(r, fx + w);

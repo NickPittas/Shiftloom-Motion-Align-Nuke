@@ -203,7 +203,7 @@ public:
     return &outputContext();  // Fetching a donor must not change the artist's playhead.
   }
 
-  // Output follows Target geometry, selected delivery range and Source channels.
+  // New Follow results keep the Source framing. Legacy and Fast results use Target geometry.
   void _validate(bool for_real) override {
     copy_info();  // Target geometry, format, PAR, frame range (validates input 0)
     _state.reset();
@@ -215,6 +215,14 @@ public:
       // like a successful result.
       set_out_channels(Mask_None);
       return;
+    }
+    if (!_analyzing.load()) {
+      _state = mn::loadRecord(_recipe, _stateWhy);
+      if (_state) {
+        const auto view = _state->views.find(outputContext().view());
+        if (view != _state->views.end() && view->second.sourceFraming && input(1))
+          copy_info(1);
+      }
     }
     Op* so = input(1);
     Iop* src = so ? so->iop() : nullptr;
@@ -238,8 +246,7 @@ public:
       set_out_channels(Mask_None);
       return;
     }
-    _state = mn::loadRecord(_recipe, _stateWhy);
-    if (_state && !_analyzing.load()) {
+    if (_state) {
       const auto view = _state->views.find(outputContext().view());
       if (view != _state->views.end()) {
         const auto range = delivery(view->second);
@@ -358,7 +365,7 @@ public:
 #ifdef SHIFTLOOM_NUKE_FOLLOW
     Bool_knob(f, &_follow, "follow_performance", "Follow Performance");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Enable Keep whole Source frames and Analyze to match facial performance. Use movie Reads, optionally through one Reformat. Each displayed range is a new clip, so trimming can change matches. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
+    Tooltip(f, "Enable Keep whole Source frames and Analyze to match facial performance. Use movie Reads, optionally through one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
     static const char* const priorities[] = {"Face", "Lips", nullptr};
     Enumeration_knob(f, &_priority, priorities, "priority", "Priority");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
@@ -953,15 +960,15 @@ private:
       targetGeometry = geometry(tp);
       sourceGeometry = geometry(sp);
       try {
-        (void)ma::makeGeometry(targetGeometry, sourceGeometry);
-      } catch (const ma::GeometryError& e) {
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-        if (_runFollow)
-          throw mn::HostAcquireError(std::string("Follow Source and Target geometry is incompatible. ") + e.what() + " " +
-              observedProbeText("initial Target probe", frame, view, tp.range) + ". " +
-              observedProbeText("repeat Source probe", sourceProbe, view, sp.range) +
-              ". Use Reformat to match Source and Target before Analyze.");
+        if (_runFollow) {
+          // Follow selects whole frames. Validate each input without imposing a shared aspect.
+          (void)ma::makeGeometry(targetGeometry, targetGeometry);
+          (void)ma::makeGeometry(sourceGeometry, sourceGeometry);
+        } else
 #endif
+          (void)ma::makeGeometry(targetGeometry, sourceGeometry);
+      } catch (const ma::GeometryError& e) {
         throw mn::HostAcquireError(std::string("Use Reformat to match Source and Target before Analyze. ") + e.what());
       }
 #ifdef SHIFTLOOM_NUKE_FOLLOW
