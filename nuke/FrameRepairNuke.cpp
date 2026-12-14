@@ -24,11 +24,12 @@ struct Capture {
   std::string frames, color;
   ma::Rational fps{};
   fr::Engine engine{};
+  int view{};
 
   bool matches(const Capture &other) const {
-    return topology == other.topology && upstream == other.upstream && framesVersion == other.framesVersion &&
-           engineVersion == other.engineVersion && frames == other.frames && color == other.color &&
-           engine == other.engine && fps.num == other.fps.num && fps.den == other.fps.den;
+    return view == other.view && topology == other.topology && upstream == other.upstream &&
+           framesVersion == other.framesVersion && engineVersion == other.engineVersion && frames == other.frames &&
+           color == other.color && engine == other.engine && fps.num == other.fps.num && fps.den == other.fps.den;
   }
 };
 
@@ -54,10 +55,10 @@ class FrameRepair final : public Iop, public Executable, private fr::Job {
       throw ma::Cancelled{};
     if (!total || done > total)
       throw mn::HostAcquireError("Invalid frame progress.");
-    percent_ = std::strcmp(stage, "verifying") == 0 ? 65 + 34 * done / total : 65 * done / total;
+    percent_ = static_cast<unsigned>(std::strcmp(stage, "verifying") == 0 ? 65 + 34 * done / total : 65 * done / total);
   }
 
-  Capture snapshot() const {
+  Capture snapshot() {
     if (!attached())
       throw mn::HostAcquireError("Source detached.");
     auto *node = firstOp();
@@ -69,6 +70,7 @@ class FrameRepair final : public Iop, public Executable, private fr::Job {
     if (!source || !list || !choice || !choice->enumerationKnob() || !DD::Image::root_real_fps)
       throw mn::HostAcquireError("Cannot read the Source, frame rate or controls.");
     Capture s;
+    s.view = requestedView();
     s.topology = node->nodeTopologyHash().value();
     s.upstream = source->editVersionHash().value();
     s.framesVersion = list->editVersionHash().value();
@@ -90,7 +92,7 @@ class FrameRepair final : public Iop, public Executable, private fr::Job {
     return s;
   }
 
-  void analyse() {
+  int requestedView() {
     auto viewsRequested = viewsToExecute();
     if (viewsRequested.empty())
       viewsRequested = views();
@@ -98,11 +100,17 @@ class FrameRepair final : public Iop, public Executable, private fr::Job {
       viewsRequested.insert(outputContext().view());
     if (viewsRequested.size() != 1)
       throw mn::HostAcquireError("Analyse one view at a time.");
+    return *viewsRequested.begin();
+  }
+
+  void analyse() {
+    if (requestedView() != capture_.view)
+      throw mn::HostAcquireError("Requested view changed. Analyse again.");
     const auto frame = outputContext().frame();
     if (!std::isfinite(frame) || frame != std::floor(frame) || frame < INT_MIN || frame > INT_MAX)
       throw mn::HostAcquireError("Analyse requires an integral first frame.");
     const auto first = static_cast<int>(frame);
-    mn::RepairSource source(this, *viewsRequested.begin(), first, capture_.fps, capture_.upstream, *this);
+    mn::RepairSource source(this, capture_.view, first, capture_.fps, capture_.upstream, *this);
     const auto old = fr::parseFrames(capture_.frames, first, source.count(), kMaxFrames);
     const auto result = fr::analyse(source, *this, {capture_.engine, 480}, source.budget());
     if (result.count != source.count() || result.automatic.size() > result.duplicates.size())

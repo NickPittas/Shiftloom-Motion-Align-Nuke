@@ -36,10 +36,12 @@ void RepairSource::check(const FrameMeta &m) {
   if (w != probe_.width || h != probe_.height || w <= 0 || h <= 0 || m.par.num != probe_.par.num ||
       m.par.den != probe_.par.den || (!channels_.empty() && m.channels != channels_) || m.view.size() > 1024)
     throw HostAcquireError("Source format, pixel aspect or channels changed during Analyse.");
+  if (w > 16777216 || h > 16777216)
+    throw HostAcquireError("Unsupported Source dimensions.");
   channels_ = m.channels;
   const auto extra = overhead(w, h);
-  budget_->admit(w, h, 480, false, false, 0, extra);
-  allowance(count()).admit(w, h, 480, false, false, 0, extra);
+  budget_->admit(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 480, false, false, 0, extra);
+  allowance(count()).admit(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 480, false, false, 0, extra);
 }
 
 HostFrameRequest RepairSource::request(std::size_t ordinal) {
