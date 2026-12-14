@@ -1886,6 +1886,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   perf::Analysis analysis;
   perf::Failure failure;
   const perf::Status status = perf::analyse(request, hooks, analysis, failure);
+  if (failure.workerExitUnconfirmed) refuse(failure.message);
   if (cancelFlag.load() || status == perf::Status::Cancelled) throw Aborted();
   if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the analysis failed") : failure.message);
   // The engine ran synchronously on this thread; refresh cancellation before serialization and any publication

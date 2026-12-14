@@ -44,6 +44,10 @@ struct Measurement {
   std::vector<FaceObservation> faces;
 };
 
+struct FaceWorkerExitUnconfirmed final : Error {
+  FaceWorkerExitUnconfirmed() : Error(Status::Failed, "could not confirm exit of the face worker") {}
+};
+
 class FaceSession {
  public:
   // Verifies the provisioning (receipt, platform, lock, model) and starts the worker.

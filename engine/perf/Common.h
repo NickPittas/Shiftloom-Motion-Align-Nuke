@@ -44,6 +44,7 @@ enum class Status : std::uint8_t { Ok = 0, Cancelled, InvalidInput, Failed };
 struct Failure {
   Status status = Status::Ok;
   std::string message;
+  bool workerExitUnconfirmed = false;
 };
 
 // Thrown inside engine/perf only; the public entry points (Dispatch.h) turn it into a Failure.

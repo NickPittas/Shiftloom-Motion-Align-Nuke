@@ -225,7 +225,7 @@ Measurement FaceSession::detect(const FaceKey& key, const Picture& picture) {
 }
 
 void FaceSession::stop() {
-  if (!process_.terminate()) broke("could not confirm exit of the face worker");
+  if (!process_.terminate()) throw FaceWorkerExitUnconfirmed();
 }
 
 void FaceSession::finish() {

@@ -1,5 +1,6 @@
 #include "engine/perf/Follow.h"
 #include "engine/perf/Dispatch.h"
+#include "engine/perf/Face.h"
 
 #include <algorithm>
 #include <atomic>
@@ -401,6 +402,11 @@ Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& fai
     progress(Stage::Solving, 1.0f);
     out = std::move(next);  // last: a throwing host progress callback must not leave `out` changed.
     return Status::Ok;
+  } catch (const FaceWorkerExitUnconfirmed& e) {
+    // Cleanup failed even if the host still has Cancel pressed.
+    surface(Status::Failed, e.what());
+    if (cp.failed()) failure.message += std::string(". ") + e.what();
+    failure.workerExitUnconfirmed = true;
   } catch (const Error& e) {
     try {
       surface(isCancelled(hooks.cancelled) ? Status::Cancelled : e.status, e.what());
