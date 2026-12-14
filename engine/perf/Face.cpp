@@ -31,9 +31,11 @@ std::string readFile(const std::string& path, const std::string& what, std::size
   char buffer[65536];
   while (in) {
     in.read(buffer, sizeof buffer);
-    out.append(buffer, static_cast<std::size_t>(in.gcount()));
-    if (out.size() > limit) notProvisioned(what);
+    const auto bytes = static_cast<std::size_t>(in.gcount());
+    if (bytes > limit - out.size()) notProvisioned(what);
+    out.append(buffer, bytes);
   }
+  if (!in.eof() || in.bad()) notProvisioned(what);
   return out;
 }
 
@@ -143,7 +145,7 @@ FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancell
   if (!fs::is_regular_file(fs::u8path(provision.worker), ec)) notProvisioned("the face worker script (motion_align_face.py)");
   if (!fs::is_regular_file(fs::u8path(provision.lock), ec)) notProvisioned("the face wheel lock (motion-align-face-lock.txt)");
   Json receipt;
-  if (!Json::parse(readFile((root / "ready.json").u8string(), "the readiness receipt", 1 << 20), receipt))
+  if (!Json::parse(readFile((root / "ready.json").u8string(), "the readiness receipt", 65536), receipt))
     notProvisioned("the readiness receipt is unreadable");
 #ifdef _WIN32
   const char* platform = "windows-x86_64";
@@ -160,10 +162,10 @@ FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancell
   if (!v || !v->isNumber(1)) notProvisioned("the receipt names another protocol than 1");
   v = receipt.get("model_sha256");
   if (!v || !v->isString(kModelSha)) notProvisioned("the receipt names another face model");
-  const std::string lock = readFile(provision.lock, "the wheel lock", 1 << 24);
+  const std::string lock = readFile(provision.lock, "the wheel lock", 65536);
   v = receipt.get("lock_sha256");
   if (!v || !v->isString(sha256Hex(lock.data(), lock.size()))) notProvisioned("the installed wheel lock does not match the receipt");
-  const std::string model = readFile(provision.model, "the face model", 1 << 24);
+  const std::string model = readFile(provision.model, "the face model", kModelBytes);
   if (model.size() != kModelBytes || sha256Hex(model.data(), model.size()) != kModelSha)
     notProvisioned("the face model does not match its pinned digest");
   if (!fs::is_regular_file(python, ec)) notProvisioned("the face Python environment");
@@ -201,7 +203,7 @@ Measurement FaceSession::detect(const FaceKey& key, const Picture& picture) {
   Json value;
   if (!Json::parse(reply, value)) {
     process_.terminate();
-    broke("the face worker's reply is not JSON");
+    broke("the face worker returned invalid, duplicate or excessive JSON data");
   }
   try {
     m.faces = checkReply(value, key, m.width, m.height);

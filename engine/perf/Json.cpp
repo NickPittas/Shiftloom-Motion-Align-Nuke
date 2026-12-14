@@ -3,16 +3,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <map>
+#include <set>
 
 namespace shiftloom::ma::perf {
 namespace {
 
 constexpr int kMaxDepth = 32;
+// A complete two-face reply uses fewer than 4,100 values, including XYZ
+// arrays. Limit expansion separately from the transport's byte limit.
+constexpr std::size_t kMaxValues = 8192;
 
 struct Parser {
   const char* p;
   const char* end;
+  std::size_t values = 0;
 
   void space() {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
@@ -103,23 +107,19 @@ struct Parser {
     return false;
   }
   bool value(Json& out, int depth) {
-    if (depth > kMaxDepth) return false;
+    if (depth > kMaxDepth || ++values > kMaxValues) return false;
     space();
     if (p >= end) return false;
     if (*p == '{') {
       ++p;
       out.type = Json::Type::Object;
       if (eat('}')) return true;
-      std::map<std::string, std::size_t> index;
+      std::set<std::string> keys;
       for (;;) {
         std::string key;
         Json item;
-        if (!string(key) || !eat(':') || !value(item, depth + 1)) return false;
-        const auto at = index.emplace(key, out.fields.size());
-        if (at.second)
-          out.fields.emplace_back(std::move(key), std::move(item));
-        else
-          out.fields[at.first->second].second = std::move(item);
+        if (!string(key) || !keys.insert(key).second || !eat(':') || !value(item, depth + 1)) return false;
+        out.fields.emplace_back(std::move(key), std::move(item));
         if (eat('}')) return true;
         if (!eat(',')) return false;
       }

@@ -15,12 +15,12 @@ struct Json {
   double number = 0.0;
   std::string text;                                 // String: decoded UTF-8
   std::vector<Json> items;                          // Array
-  std::vector<std::pair<std::string, Json>> fields;  // Object; a repeated key keeps the last value
+  std::vector<std::pair<std::string, Json>> fields;  // Object; repeated keys are invalid
 
   const Json* get(const std::string& key) const;
   bool isNumber(double value) const { return type == Type::Number && number == value; }
   bool isString(const std::string& value) const { return type == Type::String && text == value; }
-  // Strict parse of one complete document (bounded nesting).
+  // Strict parse of one complete document (bounded nesting and value count).
   static bool parse(const std::string& source, Json& out);
 };
 
