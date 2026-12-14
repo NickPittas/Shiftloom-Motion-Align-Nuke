@@ -637,24 +637,37 @@ private:
                  : roleText(target) + ": Nuke returned no Op.";
         return false;
       }
-      const auto matchExtent = [&](bool target, Iop& image, const mn::HostRange& saved) {
+      const auto matchExtent = [&](bool target, Iop& image, const mn::HostRange& saved, mn::HostRange& observed) {
         const auto first = image.first_frame();
-        if (first == saved.first && image.last_frame() == saved.last) return true;
+        if (first == saved.first) {
+          const auto last = image.last_frame();
+          if (last == saved.last) {
+            observed = {first, last};
+            return true;
+          }
+        }
         why = contextText(target, image) + ": observed extent " + rangeText({first, image.last_frame()}) +
               " differs from saved selected bounds " + rangeText(saved) + ". Run Analyze again.";
         return false;
       };
-      const auto matchFormat = [&](bool target, Iop& image, const std::int64_t* saved) {
+      const auto matchFormat = [&](bool target, Iop& image, const std::int64_t* saved,
+                                   const mn::HostRange& observed, const mn::HostRange& savedBounds) {
         const auto width = image.format().width();
         if (width == saved[0] && image.format().height() == saved[1]) return true;
         why = contextText(target, image) + ": observed format " + std::to_string(width) + " x " +
               std::to_string(image.format().height()) + " differs from saved format " + std::to_string(saved[0]) +
-              " x " + std::to_string(saved[1]) + ". Run Analyze again.";
+              " x " + std::to_string(saved[1]) + " (observed extent " + rangeText(observed) +
+              ", saved selected bounds " + rangeText(savedBounds) + "). Run Analyze again.";
         return false;
       };
-      return matchExtent(true, *t, {vr.targetFirst, vr.targetLast}) &&
-             matchExtent(false, *s, {vr.sourceFirst, vr.sourceLast}) &&
-             matchFormat(true, *t, vr.targetFormat) && matchFormat(false, *s, vr.sourceFormat);
+      const mn::HostRange targetBounds{vr.targetFirst, vr.targetLast};
+      const mn::HostRange sourceBounds{vr.sourceFirst, vr.sourceLast};
+      mn::HostRange targetExtent{};
+      mn::HostRange sourceExtent{};
+      return matchExtent(true, *t, targetBounds, targetExtent) &&
+             matchExtent(false, *s, sourceBounds, sourceExtent) &&
+             matchFormat(true, *t, vr.targetFormat, targetExtent, targetBounds) &&
+             matchFormat(false, *s, vr.sourceFormat, sourceExtent, sourceBounds);
     }
 #endif
     if (!t || !s) return false;
