@@ -361,8 +361,12 @@ public:
     _revision = 0;
     _startError.clear();
     if (!Thread::OnMainThread()) _startError = "Analysis setup requires the Nuke main thread.";
-    else if (!mn::readRootColorBinding(this, _color, _startError) && _startError.empty())
-      _startError = "cannot read the script colour settings";
+    else if (auto* nodeOwner = static_cast<MotionAlignNuke*>(firstOp())) {
+      _runLifetime = nodeOwner->_lifetime;
+      _runGeneration = _runLifetime->load();
+      if (!mn::readRootColorBinding(this, _color, _startError) && _startError.empty())
+        _startError = "cannot read the script colour settings";
+    } else _startError = "Analysis setup has no attached node.";
     if (_startError.empty()) {
       try {
         if (!DD::Image::root_real_fps) _startError = "host root frame rate is unavailable";
@@ -376,8 +380,6 @@ public:
     _lastFraction = 0.0;
     if (_startError.empty()) {
       try {
-        _runLifetime = owner()._lifetime;
-        _runGeneration = _runLifetime->load();
         _revision = nodeEditVersionHash().value();
         _runDetectCuts = live<bool>("detect_cuts");
         _runWholeFrames = live<bool>("whole_frames");
@@ -392,7 +394,7 @@ public:
     // this lifecycle callback can publish. Never retain a host pointer.
     if (!_analyzing.exchange(false)) return;
     if (detached()) {
-      // The node was removed during capture. Do not look up or write knobs.
+      // No live owner was established, or it detached. Even status is a knob write.
       _readyText.clear();
     } else if (Thread::OnMainThread()) {
       try {
@@ -596,7 +598,7 @@ private:
     return k->get<T>(&outputContext());
   }
 
-  bool detached() const { return _runLifetime && _runLifetime->load() != _runGeneration; }
+  bool detached() const { return !_runLifetime || _runLifetime->load() != _runGeneration; }
   bool cancelled() const { return detached() || aborted(); }
 
   // Monotonic: the bar never moves backwards (also across views).
