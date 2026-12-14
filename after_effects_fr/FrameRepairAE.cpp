@@ -317,14 +317,17 @@ CoTime makeCoTime(const Q& te, const Q& fd) {
 // C. Manifest parameter (kParamState) and handle text
 // ======================================================================================================================
 PF_Handle newHandleText(const PF_HandleSuite1* hs, const std::string& text) {
-  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(text.size()));
+  // An empty arbitrary parameter still needs lockable storage. The sentinel
+  // is in-memory only. All nonempty manifest bytes stay unchanged.
+  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(text.empty() ? 1 : text.size()));
   if (!h) return nullptr;
   void* p = hs->host_lock_handle(h);
   if (!p) {
     hs->host_dispose_handle(h);
     return nullptr;
   }
-  if (!text.empty()) std::memcpy(p, text.data(), text.size());
+  if (text.empty()) *static_cast<char*>(p) = 0;
+  else std::memcpy(p, text.data(), text.size());
   hs->host_unlock_handle(h);
   return h;
 }
@@ -332,12 +335,14 @@ PF_Handle newHandleText(const PF_HandleSuite1* hs, const std::string& text) {
 std::string readHandleText(const PF_HandleSuite1* hs, PF_Handle h) {
   if (!h) return std::string();
   const std::size_t n = static_cast<std::size_t>(hs->host_get_handle_size(h));
-  if (n == 0) return std::string();
+  if (!n) return {};  // Legacy empty handle.
+  std::string text(n, 0);
   const void* p = hs->host_lock_handle(h);
   if (!p) refuse("the Frame Repair state parameter could not be locked");
-  std::string s(static_cast<const char*>(p), n);
+  std::memcpy(text.data(), p, n);
   hs->host_unlock_handle(h);
-  return s;
+  if (n == 1 && text[0] == 0) text.clear();
+  return text;
 }
 
 // Arbitrary-data callbacks: the parameter holds the manifest text verbatim. Non-time-varying, so interpolation keeps the left value.
@@ -365,7 +370,7 @@ PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
         return PF_Err_NONE;
       }
       case PF_Arbitrary_FLAT_SIZE_FUNC:
-        *x->u.flat_size_func_params.flat_data_sizePLu = static_cast<A_u_long>(hs->host_get_handle_size(x->u.flat_size_func_params.arbH));
+        *x->u.flat_size_func_params.flat_data_sizePLu = static_cast<A_u_long>(readHandleText(hs.get(), x->u.flat_size_func_params.arbH).size());
         return PF_Err_NONE;
       case PF_Arbitrary_FLATTEN_FUNC: {
         const std::string t = readHandleText(hs.get(), x->u.flatten_func_params.arbH);
@@ -395,17 +400,18 @@ PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
                 : PF_ArbCompare_NOT_EQUAL;
         return PF_Err_NONE;
       case PF_Arbitrary_PRINT_SIZE_FUNC:
-        *x->u.print_size_func_params.print_sizePLu = 0;
+        *x->u.print_size_func_params.print_sizePLu = 1;
         return PF_Err_NONE;
       case PF_Arbitrary_PRINT_FUNC: {
         // SDK 27 AE_Effect.h print_func_params: print_bufferPC / print_sizeLu. Empty description,
         // bounded null-terminated write within the declared buffer size.
         auto& pp = x->u.print_func_params;
-        if (pp.print_bufferPC && pp.print_sizeLu > 0) pp.print_bufferPC[0] = '\0';
+        if (!pp.print_bufferPC || !pp.print_sizeLu) return PF_Err_BAD_CALLBACK_PARAM;
+        pp.print_bufferPC[0] = '\0';
         return PF_Err_NONE;
       }
       case PF_Arbitrary_SCAN_FUNC:
-        return PF_Err_NONE;
+        return PF_Err_CANNOT_PARSE_KEYFRAME_TEXT;
       default:
         return PF_Err_NONE;
     }
@@ -447,26 +453,22 @@ PF_Handle newTransientHandle(const PF_HandleSuite1* hs) {
 
 // Invalidates a live transient record in place (resetup, after duplication). Records of another size are replaced.
 PF_Handle resetupTransient(const PF_HandleSuite1* hs, PF_Handle existing) {
-  if (!existing || hs->host_get_handle_size(existing) != sizeof(Transient)) {
-    if (existing) hs->host_dispose_handle(existing);
-    return newTransientHandle(hs);
+  // AE locks incoming sequence data for the callback, including on re-entry.
+  if (!existing || hs->host_get_handle_size(existing) != sizeof(Transient) || !*existing) {
+    PF_Handle replacement = newTransientHandle(hs);
+    if (replacement && existing) hs->host_dispose_handle(existing);
+    return replacement;
   }
-  void* p = hs->host_lock_handle(existing);
-  if (!p) return newTransientHandle(hs);
-  Transient t;
-  std::memcpy(p, &t, sizeof t);
-  hs->host_unlock_handle(existing);
+  Transient t{};
+  std::memcpy(*existing, &t, sizeof t);
   return existing;
 }
-
-// A flattened copy holds no identity: an empty handle, which unflattens to an invalid record through resetup.
-PF_Handle newEmptyFlatHandle(const PF_HandleSuite1* hs) { return hs->host_new_handle(0); }
 
 // Allocates the empty flat replacement first, so an allocation failure leaves the live sequence data untouched.
 PF_Err flatSequenceHandle(PF_InData* in, PF_OutData* out, bool disposeLive) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
   if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
-  PF_Handle flat = newEmptyFlatHandle(hs.get());
+  PF_Handle flat = newTransientHandle(hs.get());  // Initialized invalid identity, never a zero-byte allocation.
   if (!flat) return PF_Err_OUT_OF_MEMORY;  // allocation failure: the live handle stays intact
   if (disposeLive && in->sequence_data) hs->host_dispose_handle(in->sequence_data);
   out->sequence_data = flat;
@@ -476,11 +478,10 @@ PF_Err flatSequenceHandle(PF_InData* in, PF_OutData* out, bool disposeLive) {
 // Reads the captured identity for an operation. Refuses when none is valid.
 Transient readTransient(const PF_HandleSuite1* hs, PF_Handle h) {
   if (!h || hs->host_get_handle_size(h) != sizeof(Transient)) refuse("Frame Repair: this instance has no captured identity.");
-  const void* p = hs->host_lock_handle(h);
+  const void* p = *h;
   if (!p) refuse("Frame Repair: the instance identity could not be read.");
   Transient t;
   std::memcpy(&t, p, sizeof t);
-  hs->host_unlock_handle(h);
   if (t.magic != kTransientMagic || t.valid == 0) {
     refuse(
         "Frame Repair: the instance identity has not been captured yet. Open the Effect Controls panel so the Status row draws, "
@@ -1198,12 +1199,11 @@ fr::Engine currentEngine(PF_InData* in);
 void setLastAnalysis(PF_InData* in, PF_OutData* out, const std::string& text) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
   if (!hs || !in->sequence_data || hs->host_get_handle_size(in->sequence_data)!=sizeof(Transient)) return;
-  auto* t=static_cast<Transient*>(hs->host_lock_handle(in->sequence_data));
+  auto* t=static_cast<Transient*>(*in->sequence_data);
   if (!t) return;
   const auto n=std::min(sizeof(t->lastAnalysis)-1,text.size());
   std::memcpy(t->lastAnalysis,text.data(),n);
   t->lastAnalysis[n]=0;
-  hs->host_unlock_handle(in->sequence_data);
   out->out_flags |= PF_OutFlag_REFRESH_UI;
 }
 
@@ -2011,11 +2011,10 @@ PF_Err smartRender(PF_InData* in, PF_OutData* /*out*/, PF_SmartRenderExtra* x) {
 // ======================================================================================================================
 bool transientCaptured(const PF_HandleSuite1* hs, PF_Handle h) {
   if (!h || hs->host_get_handle_size(h) != sizeof(Transient)) return false;
-  const void* p = hs->host_lock_handle(h);
+  const void* p = *h;
   if (!p) return false;
   Transient t;
   std::memcpy(&t, p, sizeof t);
-  hs->host_unlock_handle(h);
   return t.magic == kTransientMagic && t.valid != 0;
 }
 
@@ -2048,11 +2047,10 @@ void captureInstanceIdentity(PF_InData* in) {
   t.streamId = engineStreamId(s, eff);
   t.valid = 1;
 
-  // Written in place into the existing sequence data; the handle is locked only for the copy.
-  void* p = s.handle->host_lock_handle(in->sequence_data);
+  // Written in place into the existing sequence data; AE owns the incoming lock.
+  void* p = *in->sequence_data;
   if (!p) refuse("Frame Repair: the instance state could not be locked.");
   std::memcpy(p, &t, sizeof t);
-  s.handle->host_unlock_handle(in->sequence_data);
 }
 
 // Pending-edit comparison (store::pendingChanges): the exact ordered Source marker starts against the published identity.

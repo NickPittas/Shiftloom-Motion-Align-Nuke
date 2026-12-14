@@ -259,25 +259,31 @@ struct Defer {
 
 // Handle helpers (PF handle suite). Text handles hold the hidden manifest; the state is never typed or keyframed.
 PF_Handle newHandleText(const PF_HandleSuite1* hs, const std::string& text) {
-  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(text.size()));
+  // An empty arbitrary parameter still needs lockable storage. The sentinel
+  // is in-memory only. All nonempty manifest bytes stay unchanged.
+  PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(text.empty() ? 1 : text.size()));
   if (!h) return nullptr;
   void* p = hs->host_lock_handle(h);
   if (!p) {
     hs->host_dispose_handle(h);
     return nullptr;
   }
-  if (!text.empty()) std::memcpy(p, text.data(), text.size());
+  if (text.empty()) *static_cast<char*>(p) = 0;
+  else std::memcpy(p, text.data(), text.size());
   hs->host_unlock_handle(h);
   return h;
 }
 std::string readHandleText(const PF_HandleSuite1* hs, PF_Handle h) {
   if (!h) return std::string();
   const std::size_t n = static_cast<std::size_t>(hs->host_get_handle_size(h));
+  if (!n) return {};  // Legacy empty handle.
+  std::string text(n, 0);
   const void* p = hs->host_lock_handle(h);
   if (!p) refuse("the Motion Align 2 state parameter could not be locked");
-  std::string s(static_cast<const char*>(p), n);
+  std::memcpy(text.data(), p, n);
   hs->host_unlock_handle(h);
-  return s;
+  if (n == 1 && text[0] == 0) text.clear();
+  return text;
 }
 
 // ======================================================================================================================
@@ -296,22 +302,21 @@ struct UiIdentity {
   std::int32_t detectCutsStreamId = 0;  // AEGP_GetUniqueStreamID of this instance's Detect cuts stream
 };
 
+// Incoming sequence handles are already locked by AE. Do not disturb nested calls.
 UiIdentity readUi(const PF_HandleSuite1* hs, PF_Handle h) {
   UiIdentity u;
   if (!h || static_cast<std::size_t>(hs->host_get_handle_size(h)) < sizeof(UiIdentity)) return UiIdentity();
-  const void* p = hs->host_lock_handle(h);
+  const void* p = *h;
   if (!p) return UiIdentity();
   std::memcpy(&u, p, sizeof u);
-  hs->host_unlock_handle(h);
   if (u.magic != 0x4D413249 || u.valid != uiGeneration.load()) return UiIdentity();
   return u;
 }
 bool writeUi(const PF_HandleSuite1* hs, PF_Handle h, const UiIdentity& u) {
   if (!h || static_cast<std::size_t>(hs->host_get_handle_size(h)) < sizeof(UiIdentity)) return false;
-  void* p = hs->host_lock_handle(h);
+  void* p = *h;
   if (!p) return false;
   std::memcpy(p, &u, sizeof u);
-  hs->host_unlock_handle(h);
   return true;
 }
 
@@ -341,7 +346,7 @@ PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
         return PF_Err_NONE;
       }
       case PF_Arbitrary_FLAT_SIZE_FUNC:
-        *x->u.flat_size_func_params.flat_data_sizePLu = static_cast<A_u_long>(hs->host_get_handle_size(x->u.flat_size_func_params.arbH));
+        *x->u.flat_size_func_params.flat_data_sizePLu = static_cast<A_u_long>(readHandleText(hs.get(), x->u.flat_size_func_params.arbH).size());
         return PF_Err_NONE;
       case PF_Arbitrary_FLATTEN_FUNC: {
         const std::string t = readHandleText(hs.get(), x->u.flatten_func_params.arbH);
@@ -643,10 +648,14 @@ PF_Err sequenceSetup(PF_InData* in, PF_OutData* out) {
   if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
   PF_Handle h = hs->host_new_handle(static_cast<A_HandleSize>(sizeof(UiIdentity)));
   if (!h) return PF_Err_OUT_OF_MEMORY;
-  if (!writeUi(hs.get(), h, UiIdentity())) {
+  void* data = hs->host_lock_handle(h);
+  if (!data) {
     hs->host_dispose_handle(h);
     return PF_Err_OUT_OF_MEMORY;
   }
+  const UiIdentity empty{};
+  std::memcpy(data, &empty, sizeof empty);
+  hs->host_unlock_handle(h);
   out->sequence_data = h;
   return PF_Err_NONE;
 }
@@ -2176,11 +2185,15 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
     if (!hs) refuse("the handle suite is unavailable");
     manifestText = readHandleText(hs.get(), co.def.u.arb_d.value);
   }
-  if (manifestText.empty()) refuse("Shiftloom Motion Align 2: no analysis yet; press Analyse");
-  try {
-    plan->active = store::parseManifest(manifestText);
-  } catch (const store::StoreError& err) {
-    refuse(store::renderFailureText(store::Kind::MotionAlign, in->current_time, err.reason()));
+  // Before the first Analyse use the same Source checkout as an unsolved time.
+  if (!manifestText.empty()) {
+    try {
+      plan->active = store::parseManifest(manifestText);
+    } catch (const store::StoreError& err) {
+      refuse(store::renderFailureText(store::Kind::MotionAlign, in->current_time, err.reason()));
+    }
+    if (plan->active.kind != store::Kind::MotionAlign || plan->active.snapshot.outputs.empty())
+      refuse("Invalid Motion Align 2 result.");
   }
   if (in->time_scale == 0) refuse("the host reported time scale 0");
   const Q now = qMake(in->current_time, in->time_scale);
