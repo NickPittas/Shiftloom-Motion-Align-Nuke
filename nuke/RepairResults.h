@@ -13,6 +13,6 @@ struct SavedRepairs {
   const store::OutputRecord *lookup(double frame, int view) const;
 };
 std::shared_ptr<const SavedRepairs> savedRepairs(const std::string &text);
-fr::Image repairedImage(const SavedRepairs &, const store::OutputRecord &, DD::Image::Iop *inputs[3], Rational,
-                        const std::function<bool()> &);
+fr::Image repairedImage(PixelReservation &pixels, const SavedRepairs &, const store::OutputRecord &,
+                        DD::Image::Iop *inputs[3], Rational, const std::function<bool()> &);
 } // namespace shiftloom::ma::nuke

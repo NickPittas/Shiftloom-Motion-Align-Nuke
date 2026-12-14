@@ -221,12 +221,11 @@ const store::OutputRecord *SavedRepairs::lookup(double frame, int view) const {
   return o && o->state == store::OutputState::Resolved ? o : nullptr;
 }
 
-fr::Image repairedImage(const SavedRepairs &saved, const store::OutputRecord &row, DD::Image::Iop *inputs[3],
-                        Rational fps, const std::function<bool()> &cancel) {
+fr::Image repairedImage(PixelReservation &pixels, const SavedRepairs &saved, const store::OutputRecord &row,
+                        DD::Image::Iop *inputs[3], Rational fps, const std::function<bool()> &cancel) {
   int w = inputs[0]->format().width(), h = inputs[0]->format().height();
   require(w > 0 && h > 0 && uint64_t(w) * h <= 16777216, "Unsupported repair dimensions.");
   const auto p = uint64_t(w) * h;
-  PixelReservation pixels;
   pixels.reserve(96 * p + 64ull * w + (16ull << 20));
   auto &m = saved.manifest;
   auto file = std::find_if(m.files.begin(), m.files.end(), [&](const auto &f) { return f.name == row.files.front(); });

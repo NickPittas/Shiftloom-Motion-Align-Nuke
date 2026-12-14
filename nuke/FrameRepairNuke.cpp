@@ -342,7 +342,8 @@ public:
       Iop *ops[] = {input(0), input(1), input(2)};
       if (!ops[0] || !ops[1] || !ops[2])
         throw mn::HostAcquireError("Disconnected repair input.");
-      auto picture = mn::repairedImage(*saved_, *row, ops, linkedFps(), [this] { return aborted(); });
+      mn::PixelReservation pixels; // Release only after the restored plane has been copied and destroyed.
+      auto picture = mn::repairedImage(pixels, *saved_, *row, ops, linkedFps(), [this] { return aborted(); });
       const auto &b = plane.bounds();
       for (int y = b.y(); y < b.t(); ++y) {
         if (aborted())
