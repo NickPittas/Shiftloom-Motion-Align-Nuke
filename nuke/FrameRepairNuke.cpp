@@ -66,6 +66,7 @@ class FrameRepair final : public RepairBase, public Executable, private fr::Job 
     }
     ~Lease() { release(); }
   } lease_;
+  mn::JobScript script_;
   std::atomic<bool> generating_{false};
   std::atomic<unsigned> overlap_{0};
   int command_ = 0;
@@ -496,6 +497,7 @@ public:
 #endif
         if (action != 1 && !generating_)
           throw mn::HostAcquireError("Use the Frame Repair action buttons.");
+        script_ = mn::JobScript::capture(*owner);
         capture_ = snapshot();
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
         if (generating_) jobFolder_ = mn::storageFolder(*owner, true, capture_.folder);
@@ -548,6 +550,7 @@ public:
             auto *list = firstOp()->knob(generating_ ? "repairRecord" : "frames");
             if (!list)
               throw mn::HostAcquireError("Frames unavailable.");
+            script_.requireCurrent(*firstOp());
             KnobUndoGroup undo(list);
             if (!list->set_text(candidate_.c_str()))
               throw mn::HostAcquireError("Nuke refused the repair update.");

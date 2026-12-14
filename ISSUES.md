@@ -3,7 +3,7 @@
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
 - [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
 - [ ] Host-controlled framing remains open for AE Motion Align. Preserve existing matches.
-- [ ] Verify save transitions during active jobs, Windows folder persistence and shared After Effects preferences.
+- [ ] Failed-save handling during active jobs, Windows folder persistence and shared After Effects preferences.
 - [ ] Safe clearing of disposable files remains open. The Face worker scratch directory was empty after the Linux run. Preserve results, media and active work.
 - [ ] Windows builds and native verification for Nuke and After Effects.
 - [ ] Clean installation in both environments after fixes.
@@ -19,3 +19,4 @@
 - [x] New Nuke Follow results keep the Source format. Shot 46 with 1920×1088 Target and 1912×1084 Source rendered without Reformat. Output 30 matched Source 1 exactly in float RGB. The legacy saved match rendered identically with both builds. Evidence in build/native-framing.
 - [x] New Nuke Fast results keep the Source format for direct, single warp and blend. Shot 46 rendered at 1912×1084. All five frames of an older v5 result with a 960×540 Source kept 1920×1080 Target framing and matched the prior build exactly. Evidence in build/fast-framing.
 - [x] Linux Nuke Storage on Motion Align and Frame Repair. Shared user default, project override, Undo/Redo, reopen and Inherit verified. Generated repair landed in project/results, saved playback survived reset, and the live Face worker received project/scratch. Evidence in build/storage-live.
+- [x] Linux Nuke rejects late Frame Repair and Follow updates after Save As changes a saved script. First save and cancelled Save As followed by ordinary Save both allowed Frame Repair to update. Record hashes in build/storage-live/save-records.txt.

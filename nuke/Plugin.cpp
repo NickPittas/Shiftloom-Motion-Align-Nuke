@@ -446,6 +446,7 @@ public:
     _lastFraction = 0.0;
     if (_startError.empty()) {
       try {
+        _script = mn::JobScript::capture(owner());
         _revision = analysisRevision();
         _runDetectCuts = live<bool>("detect_cuts");
         _runWholeFrames = live<bool>("whole_frames");
@@ -530,6 +531,7 @@ public:
 #endif
           Knob* rk = knob("recipe");
           if (!rk) throw mn::HostAcquireError("The record knob is unavailable.");
+          _script.requireCurrent(owner());
           rk->set_text(_readyText.c_str());
           emitSummary("completed");
         } else if (_outcome.empty()) _outcome = "Incomplete Target range. Previous result unchanged.";
@@ -1290,6 +1292,7 @@ private:
   std::map<int, ViewJob> _views;
   std::vector<float> _frameBuffer;
   mn::AnalysisColorBinding _color;
+  mn::JobScript _script;
   AnalysisRevision _revision{};
   std::string _readyText, _outcome, _startError;
   ma::Rational _fps{0, 1};
