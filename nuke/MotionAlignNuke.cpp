@@ -838,6 +838,7 @@ bool ensureFastPolicy(std::string& why) {
 namespace {
 
 const char kRecordMagic[] = "shiftloom.motion_alignment.nuke_record v3";
+const char kRecordMagicV6[] = "shiftloom.motion_alignment.nuke_record v6";  // v5 layout, Source framing
 const char kRecordMagicV5[] = "shiftloom.motion_alignment.nuke_record v5";
 const char kRecordMagicV4[] = "shiftloom.motion_alignment.nuke_record v4";  // v3 + one strict per-view timing line (tier + guided per Target frame)
 const char kRecordMagicV2[] = "shiftloom.motion_alignment.nuke_record v2";
@@ -954,16 +955,13 @@ std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, 
         v.followRecord.size()+96*(v.targetHash.size()+v.sourceHash.size())+32*v.pins.size()+16384>(6u<<20)-16)
       throw HostAcquireError("Follow record exceeds 8 MiB.");
   }
-  bool anyPins = follow, anyTiming = false;
   for (const ViewRecord& v : views) {
-    anyPins |= !v.pins.empty();
     if (v.result.timing.empty()) continue;
     if (v.result.timing.size() != v.result.recipes.size()) throw std::runtime_error("record: timing data does not cover every Target frame");
     for (const FastTiming& t : v.result.timing)
       if (t.tier == FastTimingTier::NotRun) throw std::runtime_error("record: timing tier not set");
-    anyTiming = true;
   }
-  o << (follow ? "follow-evaluated-v1" : anyPins ? kRecordMagicV5 : anyTiming ? kRecordMagicV4 : kRecordMagic) << "\n";  // an unmasked/no-timing result keeps writing the existing v3 text
+  o << (follow ? "follow-evaluated-v1" : kRecordMagicV6) << "\n";
   o << "color " << static_cast<int>(color) << " " << pctEscape(colorIdentity) << "\n";
   o << "fps " << fps.num << " " << fps.den << "\n";
   o << "views " << views.size() << "\n";
@@ -984,17 +982,13 @@ std::string encodeRecord(AnalysisColor color, const std::string& colorIdentity, 
       for (const Digest& d : ds) o << " " << toHex(d);
       o << "\n";
     }
-    if (anyTiming || anyPins) {
-      o << "timing " << v.result.timing.size() << " ";
-      if (v.result.timing.empty()) o << "-";
-      for (const FastTiming& t : v.result.timing) o << timingChar(t);
-      o << "\n";
-    }
-    if (anyPins) {
-      o << "pins " << v.pins.size();
-      for (const auto& pin : v.pins) o << " " << pin.first << " " << pin.second.donorFrame[0];
-      o << "\n";
-    }
+    o << "timing " << v.result.timing.size() << " ";
+    if (v.result.timing.empty()) o << "-";
+    for (const FastTiming& t : v.result.timing) o << timingChar(t);
+    o << "\n";
+    o << "pins " << v.pins.size();
+    for (const auto& pin : v.pins) o << " " << pin.first << " " << pin.second.donorFrame[0];
+    o << "\n";
   }
   return (follow ? "SLF1:" : "") + b64encode(o.str());
 }
@@ -1044,7 +1038,8 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
   if (!std::getline(is, line)) return bad("unsupported format");
   if (line == kRecordMagicV1) return bad("it carries no input bindings");
   if (follow != (line=="follow-evaluated-v1")) return bad("Follow version");
-  const bool v5 = follow || line == kRecordMagicV5;
+  const bool v6 = line == kRecordMagicV6;
+  const bool v5 = v6 || follow || line == kRecordMagicV5;
   const bool v4 = v5 || line == kRecordMagicV4;
   const bool v3 = v4 || line == kRecordMagic;  // v4 carries everything v3 does (fps, digests) plus the timing line
   if (!v3 && line != kRecordMagicV2) return bad("unsupported format");
@@ -1081,6 +1076,7 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
     std::istringstream ls(line);
     std::string tag, vname;
     ViewRecord v;
+    v.sourceFraming = v6;
     std::size_t bytes = 0;
     if (!(ls >> tag >> v.view >> vname >> v.targetFirst >> v.targetLast >> v.sourceFirst >> v.sourceLast >> v.targetFormat[0] >> v.targetFormat[1] >> v.sourceFormat[0] >>
           v.sourceFormat[1] >> bytes) ||

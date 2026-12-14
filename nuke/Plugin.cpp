@@ -203,7 +203,7 @@ public:
     return &outputContext();  // Fetching a donor must not change the artist's playhead.
   }
 
-  // New Follow results keep the Source framing. Legacy and Fast results use Target geometry.
+  // New results keep Source framing. Legacy results use Target geometry.
   void _validate(bool for_real) override {
     copy_info();  // Target geometry, format, PAR, frame range (validates input 0)
     _state.reset();
@@ -355,7 +355,7 @@ public:
                      "    node['status'].setValue('Connect Target and Source before analysing.')\n",
                   "analyze", "Analyze");
     SetFlags(f, Knob::STARTLINE);
-    Tooltip(f, "Connect the original clip to Target and the clip to retime to Source. Analyze the full Target range, then select an output range. Use Cancel in Nuke's Progress panel to stop and keep the previous mapping.");
+    Tooltip(f, "Connect the original clip to Target and the clip to retime to Source. New results keep the Source format and pixel aspect. Use Reformat to change framing and Output range to change timing. Use Cancel in Nuke's Progress panel to stop and keep the previous mapping.");
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Off (default): each of Target and Source is analysed as one single shot. On: shot cuts are detected automatically in both. Used by the next Analyze; an existing result is not changed.");
@@ -956,21 +956,11 @@ private:
 #endif
         throw mn::HostAcquireError("The Source frame range changed during analysis.");
       }
-      // Use the renderer's exact pixel-aspect rule before reserving or solving.
+      // Matching uses normalized analysis planes. Output uses the Source raster.
       targetGeometry = geometry(tp);
       sourceGeometry = geometry(sp);
-      try {
-#ifdef SHIFTLOOM_NUKE_FOLLOW
-        if (_runFollow) {
-          // Follow selects whole frames. Validate each input without imposing a shared aspect.
-          (void)ma::makeGeometry(targetGeometry, targetGeometry);
-          (void)ma::makeGeometry(sourceGeometry, sourceGeometry);
-        } else
-#endif
-          (void)ma::makeGeometry(targetGeometry, sourceGeometry);
-      } catch (const ma::GeometryError& e) {
-        throw mn::HostAcquireError(std::string("Use Reformat to match Source and Target before Analyze. ") + e.what());
-      }
+      (void)ma::makeGeometry(targetGeometry, targetGeometry);
+      (void)ma::makeGeometry(sourceGeometry, sourceGeometry);
 #ifdef SHIFTLOOM_NUKE_FOLLOW
       if (!_runFollow)
 #endif
