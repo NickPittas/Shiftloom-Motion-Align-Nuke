@@ -1076,6 +1076,7 @@ std::filesystem::path directMovie(SPBasicSuite* basic, AEGP_LayerH layer,
 struct RoleTime {
   std::filesystem::path movie;
   A_long footageId=0;
+  bool precomp=false;
   std::string name;
   AEGP_LayerH layer = nullptr;
   AEGP_CompH comp = nullptr;
@@ -1144,6 +1145,7 @@ RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& 
   ck(itm->AEGP_GetItemDuration(item, &dur), "AEGP_GetItemDuration");
   const Q itemDur = qFromTime(dur);
 
+  Q contentEnd = itemDur;
   if (it == AEGP_ItemType_FOOTAGE) {
     AEGP_ItemFlags iflags = 0;
     ck(itm->AEGP_GetItemFlags(item, &iflags), "AEGP_GetItemFlags");
@@ -1180,6 +1182,24 @@ RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& 
     g.fd = qFromTime(fdur);
     if (g.fd.n <= 0) refuse(L + " composition reports an invalid frame duration");
     g.rate = qDiv(qFromInt(1), g.fd);
+    g.precomp = true;
+    ck(itm->AEGP_GetItemID(item,&g.footageId),"AEGP_GetItemID(precomp)");
+    // A longer, native-rate container gives AE room to render the full Target.
+    // Exclude the transparent tail of a single source layer from the donor grid.
+    // Read nested remaps at the precomp's evaluated times, never raw file times.
+    if (name == "source") {
+      A_long count = 0;
+      ck(lay->AEGP_GetCompNumLayers(ch, &count), "AEGP_GetCompNumLayers");
+      if (count == 1) {
+        AEGP_LayerH inner = nullptr;
+        ck(lay->AEGP_GetCompLayerByIndex(ch, 0, &inner), "AEGP_GetCompLayerByIndex");
+        A_Time begin{}, length{};
+        ck(lay->AEGP_GetLayerInPoint(inner, AEGP_LTimeMode_CompTime, &begin), "Source precomp in-point");
+        ck(lay->AEGP_GetLayerDuration(inner, AEGP_LTimeMode_CompTime, &length), "Source precomp duration");
+        const auto end = qAdd(qFromTime(begin), qFromTime(length));
+        if (qLess(end, contentEnd)) contentEnd = end;
+      }
+    }
   }
 
   A_Time t;
@@ -1189,10 +1209,12 @@ RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& 
   g.dur = qFromTime(t);
   if (g.inPt.n < 0) refuse(L + " layer starts before its source begins (negative source time)");
   if (qSub(qAdd(g.inPt, g.dur), itemDur).n > 0) refuse(L + " layer extends past the end of its source (frames would be held or looped)");
-  const std::int64_t k0 = qFloor(qDiv(g.inPt, g.fd)), kEnd = qCeil(qDiv(qAdd(g.inPt, g.dur), g.fd));
+  auto donorEnd = qAdd(g.inPt, g.dur);
+  if (qLess(contentEnd, donorEnd)) donorEnd = contentEnd;
+  const std::int64_t k0 = qFloor(qDiv(g.inPt, g.fd)), kEnd = qCeil(qDiv(donorEnd, g.fd));
   if (kEnd - k0 < 2) refuse(L + " layer has fewer than two frames");
   if (kEnd - k0 > 4096) refuse(L + " layer has more than 4096 frames (the analysis limit)");
-  if (direct && (g.movie.empty() || qSub(g.inPt,qMul(qFromInt(k0),g.fd)).n!=0))
+  if (direct && !g.precomp && (g.movie.empty() || qSub(g.inPt,qMul(qFromInt(k0),g.fd)).n!=0))
     refuse("Follow RIFE requires a direct movie starting on a native frame.");
   g.k0 = k0;
   g.n = kEnd - k0;
@@ -1219,7 +1241,7 @@ std::int64_t frameIndex(const RoleTime& r, std::int64_t ordinal) {
 // identical: layer IDs, comp item, dimensions, rates, in point, duration, frame count and every frame time are all
 // part of the identity.
 bool sameCapture(const RoleTime& a, const RoleTime& b) {
-  if (a.movie!=b.movie || a.footageId!=b.footageId) return false;
+  if (a.precomp!=b.precomp || a.movie!=b.movie || a.footageId!=b.footageId) return false;
   if (a.layerId != b.layerId || a.compItemId != b.compItemId || a.width != b.width || a.height != b.height) return false;
   if (a.k0 != b.k0 || a.n != b.n) return false;
   const auto qSame = [](const Q& x, const Q& y) { return x.n == y.n && x.d == y.d; };
@@ -1913,6 +1935,15 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   };
   std::optional<std::pair<std::uint64_t,ma::Digest>> movieIdentity;
   if (direct) request.verifyDirectSource=[&] {
+    if (sg.precomp) {
+      // A comp has no single underlying file. Verify its render revision here.
+      // Publication also re-resolves the layer and rehashes the rendered frames.
+      AEGP_TimeStamp now{};
+      ck(renderClock->AEGP_GetCurrentTimestamp(&now), "Source precomp revision");
+      if (std::memcmp(&capturedAt, &now, sizeof now) != 0)
+        throw store::StoreError(store::Code::InputsChanged, "Source precomp changed during Analyse.");
+      return;
+    }
     std::error_code ec;
     const auto length=std::filesystem::file_size(sg.movie,ec);
     if (ec) refuse("Cannot read the Source movie size.");

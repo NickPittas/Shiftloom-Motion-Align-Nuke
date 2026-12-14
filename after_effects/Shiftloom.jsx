@@ -144,6 +144,44 @@
         },true);
     }
     edit(motion,ma);edit(repair,fr);
+    // Keep the effect on the existing outer layer. Only the container grows.
+    // The inner layer keeps the real donor interval, including any Source trim.
+    btn(motion,"Extend Source to Target",function(l){
+        var c=l.containingComp,fx=effect(l,ma),index=fx(1).value;
+        if(!index||index===l.index)throw Error("Choose a different Target layer in Effect Controls.");
+        var targetLayer=c.layer(index),end=targetLayer.outPoint,src=l.source;
+        if(l.timeRemapEnabled||l.stretch!==100||l.collapseTransformation)
+            throw Error("Use 100% stretch with remapping and collapse off on the outer layer.");
+        if(l.inPoint>targetLayer.inPoint+0.000001)throw Error("Move Source to cover the start of Target first.");
+        if(end>c.duration+0.000001)throw Error("Extend the composition to the Target out-point first.");
+        if(end<=l.outPoint+0.000001){status.text="Source already covers Target.";return;}
+        if(!src.hasVideo||!(src.frameDuration>0)||src.duration<=0)throw Error("Choose a movie or precomp.");
+        var start=l.startTime,first=l.inPoint,last=l.outPoint,fd=src.frameDuration;
+        if(first<start-0.000001)throw Error("Source starts before its media.");
+        var duration=Math.ceil((end-start)/fd-0.000001)*fd,container=null;
+        try{
+            container=app.project.items.addComp("Shiftloom Source - "+src.name,src.width,src.height,src.pixelAspect,duration,1/fd);
+            container.preserveNestedFrameRate=true;
+            var inner=container.layers.add(src);
+            inner.startTime=0;
+            inner.inPoint=first-start;
+            inner.outPoint=Math.min(src.duration,last-start);
+            l.replaceSource(container,false);
+            l.startTime=start;l.inPoint=first;l.outPoint=end;
+            if(Math.abs(l.outPoint-end)>0.000001||Math.abs(l.inPoint-first)>0.000001||
+               Math.abs(container.frameDuration-fd)>0.000001||effect(l,ma)(1).value!==index)
+                throw Error("AE could not retain the layer timing and Target.");
+        }catch(e){
+            if(container){
+                if(l.source.id===container.id){
+                    l.replaceSource(src,false);l.startTime=start;l.inPoint=first;l.outPoint=last;
+                }
+                if(!container.usedIn.length)container.remove();
+            }
+            throw e;
+        }
+        status.text="Source extended to Target. Run Analyse in Effect Controls.";
+    },true);
     var matchGraph=graph(motion,"Manual matches"),repairGraph=graph(repair,"Repair markers");
     function refresh(l,f,align){
         var points=[],i,summary=[];
