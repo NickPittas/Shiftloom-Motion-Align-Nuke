@@ -43,6 +43,7 @@ struct Analysis {
 
 // Throws Error (empty range, geometry/placement change, read failure, cancel).
 Analysis analyse(Source& source, Job& job, const AnalyseOptions& options = {});
+Analysis analyse(Source& source, Job& job, const AnalyseOptions& options, RepairMemory& memory);
 
 // ---------------------------------------------------------------- requests
 
@@ -64,7 +65,8 @@ Requests normaliseRequests(const std::vector<std::int64_t>& frameNumbers, std::i
                            std::size_t count);
 // Nuke Frames list: integers and a-b ranges separated by commas or whitespace.
 // Throws Error(Input) "Frames list: cannot read '<token>'".
-Requests parseFrames(std::string_view text, std::int64_t firstNumber, std::size_t count);
+Requests parseFrames(std::string_view text, std::int64_t firstNumber, std::size_t count,
+                     std::size_t expansionLimit = static_cast<std::size_t>(-1));
 
 // ---------------------------------------------------------------- generate
 

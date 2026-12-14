@@ -40,3 +40,10 @@ if(MSVC)
   # Nuke SDK headers (fnVC.h) require C++ exception handling; scoped to this target only.
   target_compile_options(ShiftloomMotionAlignNuke17_1 PRIVATE /EHsc)
 endif()
+
+# Both classes share this module and one capture permit. Fast-only builds
+# have no Rust or Frame Repair dependencies.
+if(SHIFTLOOM_BUILD_FR_CORE)
+  target_sources(ShiftloomMotionAlignNuke17_1 PRIVATE nuke/RepairSource.cpp nuke/FrameRepairNuke.cpp)
+  target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_fr_core)
+endif()

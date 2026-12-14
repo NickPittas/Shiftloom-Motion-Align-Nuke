@@ -108,7 +108,12 @@ Rational exactPositiveRational(double value, const char* what) {
 }
 
 // Flattened op input index -> role: 0 = Target, 1/2 = Source donor A/B (plan sec. 7.3). Anything else is rejected.
-void checkRoleAndIndex(const DD::Image::Op* owner, bool isTarget, int opInput) {
+void checkRoleAndIndex(const DD::Image::Op* owner, bool isTarget, int opInput, HostFrameAcquirer::Layout layout) {
+  if (layout == HostFrameAcquirer::Layout::RepairSource) {
+    if (isTarget || opInput != 0 || owner->inputs() != 1)
+      throw HostAcquireError("Frame Repair requires one Source input.");
+    return;
+  }
   if (opInput < 0 || opInput > 2) throw HostAcquireError("host acquisition: op input index must be 0 (Target) or 1/2 (Source)");
   if (opInput >= owner->inputs()) throw HostAcquireError("host acquisition: op input index is not connected on the owner");
   if (isTarget != (opInput == 0)) throw HostAcquireError("host acquisition: role does not match the flattened op input index");
@@ -164,14 +169,14 @@ void refuseDirectRaw(DD::Image::Op* op, const char* role) {
 
 }  // namespace
 
-HostFrameAcquirer::HostFrameAcquirer(DD::Image::Op* owner, std::function<bool()> cancelled)
-    : owner_(owner), cancelled_(std::move(cancelled)) {
+HostFrameAcquirer::HostFrameAcquirer(DD::Image::Op* owner, std::function<bool()> cancelled, Layout layout)
+    : layout_(layout), owner_(owner), cancelled_(std::move(cancelled)) {
   if (!owner_) throw HostAcquireError("host acquisition: null owner op");
 }
 
 HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t frame, int view) {
   using namespace DD::Image;
-  checkRoleAndIndex(owner_, opInput == 0, opInput);
+  checkRoleAndIndex(owner_, layout_ == Layout::MotionAlign && opInput == 0, opInput, layout_);
   if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
   ResetGuard guard{exec_};
   Op* op = exec_.generateOp(owner_, opInput, acquisitionContext(owner_, frame, view));
@@ -352,7 +357,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
     std::memcpy(&first, &one, 1);
     if (first != 1) throw HostAcquireError("host acquisition: big-endian hosts are not supported");
   }
-  checkRoleAndIndex(owner_, req.isTarget, req.opInput);
+  checkRoleAndIndex(owner_, req.isTarget, req.opInput, layout_);
   // Owner cancellation (Abort, job cancel, engine flag) is a Cancelled; a failure of the generated op's own tree or an
   // upstream error is a HostAcquireError. Owner cancellation is always tested first.
   auto stop = [&]() {
@@ -442,6 +447,13 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
                    m.format[2] != expected->format[2] || m.format[3] != expected->format[3] ||
                    m.proxy[0].num != 1 || m.proxy[0].den != 1 || m.proxy[1].num != 1 || m.proxy[1].den != 1))
     throw HostAcquireError("Input range, format or proxy changed during analysis.");
+  if (layout_ == Layout::RepairSource) {
+    if (!req.admit || fmt.x() || fmt.y() || ctx.scale_x() != 1 || ctx.scale_y() != 1 ||
+        iop->first_frame() != m.rangeFirst || iop->last_frame() != m.rangeLast ||
+        req.frame < m.rangeFirst || req.frame > m.rangeLast)
+      throw HostAcquireError("Frame Repair requires a fixed Source range and full scale with zero format origin.");
+    req.admit(m);
+  }
   out.local.haveHash = true;
   out.local.hash = op->hash().value();
   out.local.opInput = req.opInput;

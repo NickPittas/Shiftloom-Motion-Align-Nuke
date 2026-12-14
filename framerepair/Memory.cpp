@@ -21,11 +21,11 @@
 #endif
 
 namespace shiftloom::fr {
-RepairMemory::RepairMemory(std::uint64_t count) {
+RepairMemory::RepairMemory(std::uint64_t count, std::uint64_t ceiling) {
   const auto ram = availableRam();
   if (!ram.measured || !count || count > 500001)
     throw Error(ErrorKind::Input, "cannot establish Frame Repair memory allowance");
-  remaining_ = std::min<std::uint64_t>(2ull << 30, ram.bytes / 4);
+  remaining_ = std::min<std::uint64_t>({2ull << 30, ram.bytes / 4, ceiling});
   retain((64ull << 20) + 4096ull * count);
 }
 void RepairMemory::retain(std::uint64_t bytes) {

@@ -16,7 +16,7 @@ struct MemoryReading {
 // Per-action reservation, exclusive of the worker's independent admission.
 class RepairMemory {
  public:
-  explicit RepairMemory(std::uint64_t count);
+  explicit RepairMemory(std::uint64_t count, std::uint64_t ceiling = 2ull << 30);
   void admit(std::uint32_t width, std::uint32_t height, std::uint32_t proxy,
              bool solving, bool ffmpeg, std::uint64_t returned, std::uint64_t extra) const;
   void publish(std::uint32_t width, std::uint32_t height, std::uint64_t receipt) const;

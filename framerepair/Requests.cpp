@@ -56,7 +56,7 @@ Requests normaliseRequests(const std::vector<std::int64_t>& frameNumbers, std::i
   return fromSpans(std::move(spans), firstNumber, count);
 }
 
-Requests parseFrames(std::string_view text, std::int64_t firstNumber, std::size_t count) {
+Requests parseFrames(std::string_view text, std::int64_t firstNumber, std::size_t count, std::size_t expansionLimit) {
   auto separator = [](char c) { return c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
   std::vector<FrameSpan> spans;
   std::size_t i = 0;
@@ -79,6 +79,12 @@ Requests parseFrames(std::string_view text, std::int64_t firstNumber, std::size_
       ok = ok && readNumber(token, at, span.last) && at == token.size() && span.last >= span.first;
     }
     if (!ok) throw Error(ErrorKind::Input, "Frames list: cannot read '" + std::string(token) + "'");
+    if (expansionLimit != static_cast<std::size_t>(-1)) {
+      const auto distance = static_cast<std::uint64_t>(span.last) - static_cast<std::uint64_t>(span.first);
+      if (distance >= expansionLimit)
+        throw Error(ErrorKind::Input, "Frames list exceeds the expanded frame limit.");
+      expansionLimit -= static_cast<std::size_t>(distance) + 1;
+    }
     spans.push_back(span);
   }
   return fromSpans(std::move(spans), firstNumber, count);

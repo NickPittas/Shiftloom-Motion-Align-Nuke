@@ -47,6 +47,7 @@ static const char* const HELP =
 
 #include "engine/NativeInput.h"
 #include "nuke/MotionAlignNuke.h"
+#include "nuke/NativeJob.h"
 
 using namespace DD::Image;
 namespace ma = shiftloom::ma;
@@ -60,11 +61,7 @@ namespace {
 
 constexpr std::size_t kQBytes = static_cast<std::size_t>(ma::kProxyWidth) * ma::kProxyHeight;
 
-std::uint64_t analysisAllowance() {
-  const std::uint64_t cap = Memory::max_usage(), used = Memory::current_usage();
-  return std::min<std::uint64_t>({Memory::total_ram_64() / 8, 1024ULL * 1024 * 1024,
-                                  cap > used ? (cap - used) / 2 : 0});
-}
+using mn::analysisAllowance;
 
 struct ViewJob {
   int view = 1;
@@ -82,9 +79,6 @@ struct ViewJob {
   std::vector<mn::HostFrameAcquirer::MaskFrame> maskFrames;
   ma::FastSolveResult result;
 };
-
-// One capture at a time across native instances. Never queue work on the UI.
-std::atomic_flag captureBusy = ATOMIC_FLAG_INIT;
 
 // Solver -> Analyze-thread hand-off (attempt-local). The solver lanes only store into these atomics (no host or NDK call).
 struct SolveProgress {
@@ -440,14 +434,14 @@ public:
     try {
       if (Thread::OnMainThread()) throw mn::HostAcquireError("Nuke scheduled analysis on the UI thread. Choose a background-capable render.");
       if (!_startError.empty()) throw mn::HostAcquireError(_startError);
-      if (captureBusy.test_and_set()) throw mn::HostAcquireError("Another Motion Align analysis is running.");
+      mn::CapturePermit permit;
+      if (!permit) throw mn::HostAcquireError("Another Shiftloom analysis is running.");
       // Keep the permit and all large buffers local to this callback. The
       // host may discard the Op without calling endExecuting after a cancel.
       struct ReleaseCapture {
         MotionAlignNuke& op;
         ~ReleaseCapture() {
           op.releaseInputs();
-          captureBusy.clear();
         }
       } release{*this};
       std::string why;

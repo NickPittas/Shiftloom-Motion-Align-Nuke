@@ -342,8 +342,12 @@ void detail::execute(Source &source, Job &job, const AnalyseOptions &opts,
 }
 
 Analysis analyse(Source &source, Job &job, const AnalyseOptions &options) {
-  Analysis result;
   RepairMemory memory(source.count());
+  return analyse(source, job, options, memory);
+}
+
+Analysis analyse(Source &source, Job &job, const AnalyseOptions &options, RepairMemory &memory) {
+  Analysis result;
   detail::execute(source, job, options, result, memory);
   return result;
 }

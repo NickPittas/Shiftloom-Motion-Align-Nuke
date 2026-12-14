@@ -52,6 +52,7 @@ struct HostFrameRequest {
   std::int64_t frame = 0;  // integral host frame
   int view = 1;            // host view index
   FrameTiming timing;
+  std::function<void(const FrameMeta&)> admit;  // validated metadata, before scratch or picture allocation
   QCapture q;              // optional; q8 == nullptr disables
 };
 
@@ -101,7 +102,8 @@ class HostFrameAcquirer {
 public:
   // `owner` is the analysis op itself (never an upstream op); it must outlive this object. `cancelled` (optional)
   // is polled on every row in addition to owner->aborted() and the engine cancel flag.
-  explicit HostFrameAcquirer(DD::Image::Op* owner, std::function<bool()> cancelled = std::function<bool()>());
+  enum class Layout { MotionAlign, RepairSource };
+  explicit HostFrameAcquirer(DD::Image::Op* owner, std::function<bool()> cancelled = {}, Layout layout = Layout::MotionAlign);
   HostFrameAcquirer(const HostFrameAcquirer&) = delete;
   HostFrameAcquirer& operator=(const HostFrameAcquirer&) = delete;
 
@@ -155,6 +157,7 @@ public:
 private:
   AcquiredFrame read(const HostFrameRequest& req, const NativeRowSink& sink,
                      const FrameMeta* expected, bool& representative);
+  const Layout layout_;
   DD::Image::Op* owner_;
   std::function<bool()> cancelled_;
   HostTimers* timers_ = nullptr;
