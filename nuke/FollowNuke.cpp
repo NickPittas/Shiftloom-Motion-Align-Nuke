@@ -70,7 +70,7 @@ std::uint64_t FollowCapture::budget() const {
 }
 
 namespace {
-Clip movieAt(Iop &image, std::int64_t frame, int view, const Clip *expected) {
+Clip movieAt(Iop &image, int role, std::int64_t frame, int view, const Clip *expected) {
   Op *op = &image;
   if (reformat(&image)) {
     require(image.inputs() == 1, "Follow requires a single spatial Reformat.");
@@ -80,12 +80,25 @@ Clip movieAt(Iop &image, std::int64_t frame, int view, const Clip *expected) {
   require(rd && (!expected || rd->editVersionHash().value() == expected->nodeEdit), "Follow movie Read changed.");
   rd->validate(true);
   fullScale(*rd, frame, view);
+  const auto check = [&](const char *field, std::int64_t actual, std::int64_t required) {
+    if (actual == required)
+      return;
+    std::ostringstream message;
+    message << "Follow " << (role ? "Source" : "Target") << " frame " << frame << " view " << view
+            << " requires " << field << " = " << required << ", got " << actual << ".";
+    throw HostAcquireError(message.str());
+  };
   auto *reader = rd->getReader();
-  require(reader && reader->videosequence() && rd->videosequence() && !rd->raw() &&
-              rd->output_type() == Read::IMAGE && !rd->ignore_missing_clip() && rd->frame_for_reader() == frame &&
-              reader->frame() == frame && rd->view_for_reader() == view &&
-              rd->current_view(&rd->outputContext()) == view,
-          "Follow requires an unretimed movie Read without proxy, raw, holds or missing frames.");
+  check("Reader available", reader != nullptr, true);
+  check("Reader video", reader->videosequence(), true);
+  check("Read video", rd->videosequence(), true);
+  check("raw", rd->raw(), false);
+  check("output type", rd->output_type(), Read::IMAGE);
+  check("ignore missing clip", rd->ignore_missing_clip(), false);
+  check("frame for Reader", rd->frame_for_reader(), frame);
+  check("Reader frame", reader->frame(), frame);
+  check("view for Reader", rd->view_for_reader(), view);
+  check("current view", rd->current_view(&rd->outputContext()), view);
   const char *file = rd->filename();
   require(file && *file && reader->filename() && !std::strcmp(file, reader->filename()),
           "Follow cannot identify the original movie.");
@@ -120,7 +133,7 @@ void verifyFollowMovies(const RenderJob &job) {
     require(image->first_frame() == (role ? v.sourceFirst : v.targetFirst) &&
                 image->last_frame() == (role ? v.sourceLast : v.targetLast),
             "Follow movie range changed. Run Analyze again.");
-    const auto live = movieAt(*image, frame, job.outView, nullptr);
+    const auto live = movieAt(*image, role, frame, job.outView, nullptr);
     const auto &saved = v.movies[role];
     require(live.bytes == saved.bytes && live.modified == saved.modified &&
                 live.rate.num == saved.rate.num && live.rate.den == saved.rate.den &&
@@ -145,7 +158,7 @@ void FollowCapture::inspect(HostFrameAcquirer &acq) {
                 image.r() > image.x() && image.t() > image.y() && image.haveHash(),
             "Follow input geometry, range or graph identity changed.");
     require(reformat(&image) == clip.reformatted, "Follow input topology changed.");
-    const auto live = movieAt(image, frame, view, &clip);
+    const auto live = movieAt(image, role, frame, view, &clip);
     const auto &filename = live.file;
     const auto rate = live.rate;
     const auto bytes = live.bytes;
