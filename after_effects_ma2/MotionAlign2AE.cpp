@@ -1549,7 +1549,7 @@ Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
   A_long numProjects = 0;
   ck(proj->AEGP_GetNumProjects(&numProjects), "AEGP_GetNumProjects");
   Reacquired found;
-  int matches = 0;
+  int compMatches = 0;
   for (A_long p = 0; p < numProjects; ++p) {
     AEGP_ProjectH projH = nullptr;
     ck(proj->AEGP_GetProjectByIndex(p, &projH), "AEGP_GetProjectByIndex");
@@ -1565,49 +1565,49 @@ Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
       if (type == AEGP_ItemType_COMP && id == u.compItemId) {
         AEGP_CompH c = nullptr;
         ck(cmp->AEGP_GetCompFromItem(projItem, &c), "AEGP_GetCompFromItem");
-        A_long layers = 0;
-        ck(lay->AEGP_GetCompNumLayers(c, &layers), "AEGP_GetCompNumLayers");
-        for (A_long li = 0; li < layers; ++li) {
-          AEGP_LayerH lh = nullptr;
-          ck(lay->AEGP_GetCompLayerByIndex(c, li, &lh), "AEGP_GetCompLayerByIndex");
-          AEGP_LayerIDVal lid = 0;
-          ck(lay->AEGP_GetLayerID(lh, &lid), "AEGP_GetLayerID");
-          if (lid != u.layerId) continue;
-          A_long effects = 0;
-          ck(effectS->AEGP_GetLayerNumEffects(lh, &effects), "AEGP_GetLayerNumEffects");
-          for (A_long ei = 0; ei < effects; ++ei) {
-            AEGP_EffectRefH eh = nullptr;
-            ck(effectS->AEGP_GetLayerEffectByIndex(g_pluginId, lh, ei, &eh), "AEGP_GetLayerEffectByIndex");
-            AEGP_StreamRefH st = nullptr;
-            int32_t sid = 0;
-            const bool ok = eh && stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eh, ma2::kParamDetectCuts, &st) == A_Err_NONE && st &&
-                            stream->AEGP_GetUniqueStreamID(st, &sid) == A_Err_NONE;
-            if (st) stream->AEGP_DisposeStream(st);
-            if (ok && sid == u.detectCutsStreamId) {
-              ++matches;
-              found.layer = lh;
-              found.comp = c;
-              if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
-              found.effect = eh;
-            } else if (eh) {
-              effectS->AEGP_DisposeEffect(eh);
-            }
-          }
-        }
+        found.comp = c;
+        ++compMatches;
       }
       AEGP_ItemH next = nullptr;
       ck(item->AEGP_GetNextProjItem(projH, projItem, &next), "AEGP_GetNextProjItem");
       projItem = next;
     }
   }
-  if (matches == 0) {
-    if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
-    refuse("the Motion Align 2 effect could not be found again; open the effect controls and press Analyse again");
+  if (compMatches != 1 || !found.comp) refuse("the Motion Align 2 composition is missing or ambiguous");
+  ck(lay->AEGP_GetLayerFromLayerID(found.comp, u.layerId, &found.layer), "AEGP_GetLayerFromLayerID");
+  if (!found.layer) refuse("the Motion Align 2 layer is missing");
+
+  A_long effects = 0;
+  ck(effectS->AEGP_GetLayerNumEffects(found.layer, &effects), "AEGP_GetLayerNumEffects");
+  bool keep = false;
+  Defer releaseMatch([&] { if (!keep && found.effect) effectS->AEGP_DisposeEffect(found.effect); });
+  for (A_long ei = 0; ei < effects; ++ei) {
+    AEGP_EffectRefH eh = nullptr;
+    Defer releaseCandidate([&] { if (eh) effectS->AEGP_DisposeEffect(eh); });
+    ck(effectS->AEGP_GetLayerEffectByIndex(g_pluginId, found.layer, ei, &eh), "AEGP_GetLayerEffectByIndex");
+    if (!eh) refuse("an applied effect could not be identified");
+    AEGP_InstalledEffectKey key = AEGP_InstalledEffectKey_NONE;
+    ck(effectS->AEGP_GetInstalledKeyFromLayerEffect(eh, &key), "AEGP_GetInstalledKeyFromLayerEffect");
+    A_char name[AEGP_MAX_EFFECT_MATCH_NAME_SIZE] = {};
+    ck(effectS->AEGP_GetEffectMatchName(key, name), "AEGP_GetEffectMatchName");
+    if (std::strcmp(name, ma2::kMatchName) != 0) continue;
+
+    A_long count = 0;
+    ck(stream->AEGP_GetEffectNumParamStreams(eh, &count), "AEGP_GetEffectNumParamStreams");
+    if (count <= ma2::kParamDetectCuts) refuse("a Motion Align 2 instance is missing its Detect cuts stream");
+    AEGP_StreamRefH st = nullptr;
+    Defer releaseStream([&] { if (st) stream->AEGP_DisposeStream(st); });
+    ck(stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, eh, ma2::kParamDetectCuts, &st), "AEGP_GetNewEffectStreamByIndex");
+    if (!st) refuse("the Detect cuts stream is unavailable");
+    int32_t sid = 0;
+    ck(stream->AEGP_GetUniqueStreamID(st, &sid), "AEGP_GetUniqueStreamID");
+    if (sid != u.detectCutsStreamId) continue;
+    if (found.effect) refuse("more than one Motion Align 2 effect matches this instance; Analyse refused as ambiguous");
+    found.effect = eh;
+    eh = nullptr;
   }
-  if (matches > 1) {
-    if (found.effect) effectS->AEGP_DisposeEffect(found.effect);
-    refuse("more than one Motion Align 2 effect matches this instance; Analyse refused as ambiguous");
-  }
+  if (!found.effect) refuse("the Motion Align 2 effect could not be found again; open the effect controls and press Analyse again");
+  keep = true;
   return found;
 }
 
