@@ -419,7 +419,9 @@ public:
   }
 
   void execute() override {
-    if (_started.exchange(true)) return;
+    // A render clone without beginExecuting has no validated settings.
+    // Never capture through it or acquire the process-wide solve permit.
+    if (!_analyzing.load() || _started.exchange(true)) return;
     try {
       if (Thread::OnMainThread()) throw mn::HostAcquireError("Nuke scheduled analysis on the UI thread. Choose a background-capable render.");
       if (!_startError.empty()) throw mn::HostAcquireError(_startError);
