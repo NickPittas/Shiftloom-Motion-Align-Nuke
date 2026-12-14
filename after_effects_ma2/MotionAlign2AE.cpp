@@ -1574,7 +1574,9 @@ Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
     }
   }
   if (compMatches != 1 || !found.comp) refuse("the Motion Align 2 composition is missing or ambiguous");
-  ck(lay->AEGP_GetLayerFromLayerID(found.comp, u.layerId, &found.layer), "AEGP_GetLayerFromLayerID");
+  const auto layerId = static_cast<AEGP_LayerIDVal>(u.layerId);
+  if (static_cast<std::int64_t>(layerId) != u.layerId) refuse("invalid captured layer identity");
+  ck(lay->AEGP_GetLayerFromLayerID(found.comp, layerId, &found.layer), "AEGP_GetLayerFromLayerID");
   if (!found.layer) refuse("the Motion Align 2 layer is missing");
 
   A_long effects = 0;
@@ -2174,6 +2176,15 @@ std::uint32_t slotIndexFromName(const std::string& name) {
   return static_cast<std::uint32_t>(value);
 }
 
+// Saved AE frames are native, zero-origin grids. Never size a Target checkout from the Source layer.
+PF_LRect nativeRect(const ma::FrameMeta& m) {
+  const auto w = m.format[2], h = m.format[3];
+  if (m.format[0] || m.format[1] || w <= 0 || h <= 0 || w > std::numeric_limits<A_long>::max() ||
+      h > std::numeric_limits<A_long>::max() || w * h > 16777216)
+    refuse("the saved result has invalid native frame dimensions");
+  return PF_LRect{0, 0, static_cast<A_long>(w), static_cast<A_long>(h)};
+}
+
 PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
   (void)out;
   auto plan = std::make_unique<RenderPlan>();
@@ -2216,7 +2227,7 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
   }
 
   const PF_LRect rq = x->input->output_request.rect;
-  const PF_LRect full = {0, 0, in->width, in->height};
+  const PF_LRect full = match ? nativeRect(targetMeta) : PF_LRect{0, 0, in->width, in->height};
   PF_LRect res;
   res.left = std::max<A_long>(rq.left, full.left);
   res.top = std::max<A_long>(rq.top, full.top);
@@ -2238,10 +2249,11 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
     plan->row = *match;
     plan->targetMeta = targetMeta;
     // Every solved row declares at least one donor; an empty donor list is a corrupt recipe, refused before checkout.
-    if (plan->donors.empty()) refuse("the saved result has a corrupt donor record");
+    if (plan->donors.empty() || plan->donors.size() > 2) refuse("the saved result has a corrupt donor record");
     // Current Target at the current time (checkout id 1), then every solved donor at its layer time (ids 2 and 3).
     PF_RenderRequest treq = x->input->output_request;
-    treq.rect = full;
+    treq.rect = nativeRect(targetMeta);
+    treq.channel_mask = PF_ChannelMask_ARGB;
     PF_CheckoutResult tr;
     std::memset(&tr, 0, sizeof tr);
     const PF_Err te = x->cb->checkout_layer(in->effect_ref, ma2::kParamTarget, 1, &treq, in->current_time, in->time_step, in->time_scale, &tr);
@@ -2249,7 +2261,8 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
     for (std::size_t d = 0; d < plan->donors.size() && d < 2; ++d) {
       const CoTime ct = makeCoTime(plan->donors[d].layerTime, plan->donors[d].frameDuration);
       PF_RenderRequest dreq = x->input->output_request;
-      dreq.rect = full;  // the full native donor: reconstruction reads the whole frame
+      dreq.rect = nativeRect(plan->donors[d].meta);
+      dreq.channel_mask = PF_ChannelMask_ARGB;
       PF_CheckoutResult dr;
       std::memset(&dr, 0, sizeof dr);
       const PF_Err de = x->cb->checkout_layer(in->effect_ref, ma2::kParamInput, static_cast<A_long>(2 + d), &dreq, ct.time, ct.step, ct.scale, &dr);
@@ -2343,18 +2356,21 @@ class RenderFrameReader : public perf::FrameReader {
 };
 
 // Verification reader for the store: the same checked-out pixels, identified by key.
-void writeOutput(SPBasicSuite* basic, PF_SmartRenderCallbacks* cb, PF_InData* in, const perf::Picture& pic) {
+void writeOutput(SPBasicSuite* basic, PF_SmartRenderCallbacks* cb, PF_InData* in, const perf::Picture& pic, bool solved = false) {
   PF_EffectWorld* outW = nullptr;
   const PF_Err e = cb->checkout_output(in->effect_ref, &outW);
   if (e != PF_Err_NONE || !outW || !outW->data) refuse("the output buffer could not be checked out");
   const AEGP_WorldType type = worldType(basic, outW);
   if (!shiftloom::ae::validWorld(outW->data, outW->width, outW->height, outW->rowbytes, pixelBytes(type)))
     refuse("invalid output pixel buffer or row stride");
+  const std::int64_t ox = solved ? outW->origin_x : 0, oy = solved ? outW->origin_y : 0;
+  if (ox < 0 || oy < 0 || (solved && (ox + outW->width > pic.width || oy + outW->height > pic.height)))
+    refuse("the output region lies outside the solved Target frame");
   const std::int64_t w = std::min<std::int64_t>(outW->width, pic.width), h = std::min<std::int64_t>(outW->height, pic.height);
   for (std::int64_t y = 0; y < h; ++y) {
     std::uint8_t* row = static_cast<std::uint8_t*>(static_cast<void*>(outW->data)) + y * static_cast<std::ptrdiff_t>(outW->rowbytes);
     for (std::int64_t x = 0; x < w; ++x) {
-      const float* s = &pic.rgba[static_cast<std::size_t>(y * pic.width + x) * 4];
+      const float* s = &pic.rgba[static_cast<std::size_t>((y + oy) * pic.width + x + ox) * 4];
       if (type == AEGP_WorldType_8) {
         PF_Pixel8* o = reinterpret_cast<PF_Pixel8*>(row) + x;
         o->alpha = static_cast<A_u_char>(std::clamp(s[3], 0.0f, 1.0f) * 255.0f + 0.5f);
@@ -2399,6 +2415,22 @@ PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
   if (plan->donors.size() > 1) d1.get();
   const std::int64_t d0Ord = plan->donors.size() > 0 ? plan->donors[0].ordinal : -1;
   const std::int64_t d1Ord = plan->donors.size() > 1 ? plan->donors[1].ordinal : -1;
+
+  const auto checkWorld = [&](const char* role, const PF_EffectWorld* w, const ma::FrameMeta& meta) {
+    const auto rect = nativeRect(meta);
+    if (!w || !w->data) refuse(std::string(role) + " checkout returned no pixels");
+    if (w->width != rect.right || w->height != rect.bottom || w->origin_x || w->origin_y) {
+      std::ostringstream msg;
+      msg << role << " frame " << meta.frame << " expected " << rect.right << "x" << rect.bottom
+          << " at 0,0; got " << w->width << "x" << w->height << " at " << w->origin_x << "," << w->origin_y
+          << ", " << x->input->bitdepth << " bpc, scale " << in->downsample_x.num << "/" << in->downsample_x.den
+          << " x " << in->downsample_y.num << "/" << in->downsample_y.den << ". Use Full resolution.";
+      refuse(msg.str());
+    }
+  };
+  checkWorld("Target", tgt.w, plan->targetMeta);
+  for (std::size_t i = 0; i < plan->donors.size(); ++i)
+    checkWorld("Source", i == 0 ? d0.w : d1.w, plan->donors[i].meta);
 
   // Verify through the store (the saved files and every recorded input digest). Any mismatch is the named F-4 / M-5 text.
   RenderFrameReader engineReader(in->pica_basicP, tgt.w, plan->donors.size() > 0 ? d0.w : nullptr, plan->donors.size() > 1 ? d1.w : nullptr,
@@ -2459,7 +2491,7 @@ PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
   perf::Failure failure;
   const perf::Status status = perf::render(analysis, plan->row.frame, sources, result, failure);
   if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the reconstruction failed") : failure.message);
-  writeOutput(in->pica_basicP, x->cb, in, result);
+  writeOutput(in->pica_basicP, x->cb, in, result, true);
   return PF_Err_NONE;
 }
 
