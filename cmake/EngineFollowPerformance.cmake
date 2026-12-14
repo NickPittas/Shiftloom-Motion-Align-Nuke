@@ -11,14 +11,14 @@ add_library(shiftloom_ma_perf STATIC
   engine/perf/Coverage.cpp
   engine/perf/Dispatch.cpp
   engine/perf/Face.cpp
-  engine/perf/Features.cpp
+  engine/perf/Follow.cpp
   engine/perf/Images.cpp
   engine/perf/Json.cpp
   engine/perf/Process.cpp
   engine/perf/Reconstruction.cpp
   engine/perf/Sampling.cpp
   engine/perf/Shots.cpp
-  engine/perf/Timing.cpp)
+)
 set_target_properties(shiftloom_ma_perf PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden

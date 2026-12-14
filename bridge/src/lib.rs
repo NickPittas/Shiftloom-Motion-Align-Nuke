@@ -56,4 +56,5 @@ unsafe fn borrowed<'a, T>(p: *const T, n: usize) -> Res<&'a [T]> {
     }
     Ok(unsafe { std::slice::from_raw_parts(p, n) })
 }
+mod align;
 mod repair;

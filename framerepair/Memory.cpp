@@ -1,6 +1,9 @@
 #include "framerepair/Memory.h"
 
 #include <cstdlib>
+#include <algorithm>
+#include <cmath>
+#include "framerepair/Frame.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -18,6 +21,35 @@
 #endif
 
 namespace shiftloom::fr {
+RepairMemory::RepairMemory(std::uint64_t count) {
+  const auto ram = availableRam();
+  if (!ram.measured || !count || count > 500001)
+    throw Error(ErrorKind::Input, "cannot establish Frame Repair memory allowance");
+  remaining_ = std::min<std::uint64_t>(2ull << 30, ram.bytes / 4);
+  retain((64ull << 20) + 4096ull * count);
+}
+void RepairMemory::retain(std::uint64_t bytes) {
+  if (bytes >= remaining_) throw Error(ErrorKind::Sink,"insufficient memory for repair records");
+  remaining_ -= bytes;
+}
+void RepairMemory::admit(std::uint32_t w, std::uint32_t h, std::uint32_t proxy,
+                         bool solving, bool ffmpeg, std::uint64_t returned, std::uint64_t extra) const {
+  const auto p = std::uint64_t(w) * h;
+  if (!p || p > 16777216 || returned > 64) throw Error(ErrorKind::Sink,"unsupported repair geometry or span");
+  const std::uint64_t x = proxy && proxy < w ? proxy : w;
+  const auto y = std::max<std::uint64_t>(1, static_cast<std::uint64_t>(std::round(double(x)*h/w)));
+  const auto tiles = ((x+15)/16)*((y+15)/16);
+  const auto peak = solving ? 208*p + (ffmpeg ? (15+35*returned)*p : 68*p+30)
+                            : 96*p + 160*x*y + 192*tiles;
+  if (peak > remaining_ || extra > remaining_ - peak)
+    throw Error(ErrorKind::Sink,"the selected repair needs more working memory than available");
+}
+void RepairMemory::publish(std::uint32_t w, std::uint32_t h, std::uint64_t receipt) const {
+  const auto p = std::uint64_t(w)*h;
+  if (!p || p > 16777216 || 96*p > remaining_ || std::max(receipt,16*p) > remaining_-96*p)
+    throw Error(ErrorKind::Sink,"insufficient memory for repair verification");
+}
+
 namespace {
 
 MemoryReading none(const std::string& reason) { return {false, 0, reason}; }

@@ -883,7 +883,7 @@ class UpstreamSource final : public fr::Source {
   // Rows are taken top-first using the host rowbytes. Output is straight-or-premultiplied as the host supplies it; the frame is
   // tagged Premultiplied, the same state the SmartFX input uses. Values are not converted to another colour space.
   fr::Frame frameFromReceipt(AEGP_WorldH world, const fr::Admit& admit) {
-    if (!world) refuse("Frame Repair: the host returned no pixels for a Source frame.");
+    if (!world) throw fr::Error(fr::ErrorKind::Input,"Frame Repair: no pixels for a Source frame.");
     if (!s_.aegpWorld) refuse("Frame Repair: the AEGP World Suite is unavailable in this After Effects build.");
     AEGP_WorldType type = AEGP_WorldType_NONE;
     ck(s_.aegpWorld->AEGP_GetType(world, &type), "AEGP_GetType");
@@ -1005,7 +1005,9 @@ std::vector<A_Time> readMarkerStarts(Suites& s, AEGP_LayerH layer) {
   Defer dMs([&] { s.stream->AEGP_DisposeStream(ms); });
   A_long n = 0;
   ck(s.keyframe->AEGP_GetStreamNumKFs(ms, &n), "AEGP_GetStreamNumKFs");
+  if (n<0 || n>500001) refuse("Frame Repair cannot process more than 500001 marker starts.");
   std::vector<A_Time> out;
+  out.reserve(n);
   for (A_long i = 0; i < n; ++i) {
     A_Time t{};
     ck(s.keyframe->AEGP_GetKeyframeTime(ms, i, AEGP_LTimeMode_LayerTime, &t), "AEGP_GetKeyframeTime");
@@ -1516,7 +1518,11 @@ class ResultSink final : public fr::Sink {
   // Payload: u32 width, u32 height, f32 blend (little-endian), then width*height RGBA float32 rows top to bottom.
   void stage(const fr::SolvedFrame& f, fr::Job& /*job*/) override {
     const std::uint32_t W = f.image.width, H = f.image.height;
-    std::vector<std::uint8_t> bytes(12 + static_cast<std::size_t>(W) * H * 16);
+    const auto bytesNeeded = 12ull + std::uint64_t(W)*H*16;
+    std::uintmax_t available=0;
+    if (!job_.availablePayloadBytes(available)) throw fr::Error(fr::ErrorKind::Sink,"Cannot determine available staging space.");
+    if (available < bytesNeeded) throw fr::Error(fr::ErrorKind::Sink,"Insufficient staging space.");
+    std::vector<std::uint8_t> bytes(bytesNeeded);
     std::memcpy(bytes.data(), &W, 4);
     std::memcpy(bytes.data() + 4, &H, 4);
     std::memcpy(bytes.data() + 8, &f.blend, 4);
@@ -1672,12 +1678,9 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
     if (k.role != st::Role::Source) refuse("Frame Repair: an unexpected input role was requested");
     if (k.frame < tm.k0 || k.frame >= tm.k0 + tm.count) refuse("Frame Repair: an input frame is outside the layer range");
-    const fr::Frame f = source.read(static_cast<std::size_t>(k.frame - tm.k0), [](uint32_t w,uint32_t h,uint64_t storage) {
-      const auto ram=fr::availableRam();
-      const auto p=uint64_t(w)*h;
-      const auto budget=std::min<uint64_t>(2ull<<30,ram.bytes/4);
-      if (!ram.measured || p>16777216 || storage>budget || (64ull<<20)+64*p>budget-storage)
-        refuse("Frame Repair: insufficient memory to verify the source.");
+    fr::RepairMemory memory(tm.count);
+    const auto f = source.read(static_cast<std::size_t>(k.frame - tm.k0), [&](uint32_t w,uint32_t h,uint64_t storage) {
+      memory.publish(w,h,storage);
     });
     feedFrame(f, k.frame, tm, c);
     job.verifiedInput(source.count());
@@ -2389,7 +2392,7 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutD
     switch (cmd) {
       case PF_Cmd_ABOUT:
         std::snprintf(out_data->return_msg, sizeof(out_data->return_msg),
-                      "Shiftloom Frame Repair 1.0\rRepairs marked repeated frames of the generated Source layer. Analyse adds markers; Generate publishes saved repairs.");
+                      "Shiftloom Frame Repair 1.0\rRepairs marked repeated frames of the generated Source layer. Analyse adds markers. Generate scans every frame before repair. Missing input stops the job even with cut protection off.");
         return PF_Err_NONE;
       case PF_Cmd_GLOBAL_SETUP:
         return globalSetup(in_data, out_data);

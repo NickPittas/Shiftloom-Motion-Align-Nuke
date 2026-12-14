@@ -37,6 +37,8 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include "engine/ContentIdentity.h"
 #include <functional>
 #include <limits>
 #include <map>
@@ -984,7 +986,50 @@ class AnalyzeProgress {
 };
 
 // The resolved frame model of one role. "target" is the picker layer; "source" is this effect's own layer.
+// Only fractional Follow needs unmodified, directly addressable movie samples.
+std::filesystem::path directMovie(SPBasicSuite* basic, AEGP_LayerH layer,
+                                  const AEGP_FootageSuite5* fot, AEGP_FootageH fh) {
+  SuiteRef<AEGP_MemorySuite1> memory(basic,kAEGPMemorySuite,kAEGPMemorySuiteVersion1);
+  SuiteRef<AEGP_MaskSuite6> masks(basic,kAEGPMaskSuite,kAEGPMaskSuiteVersion6);
+  SuiteRef<AEGP_EffectSuite5> effects(basic,kAEGPEffectSuite,kAEGPEffectSuiteVersion5);
+  if (!memory || !masks || !effects) refuse("Follow RIFE cannot verify direct Source footage.");
+  A_long count=0, perFrame=0, maskCount=0, effectCount=0;
+  ck(fot->AEGP_GetFootageNumFiles(fh,&count,&perFrame),"AEGP_GetFootageNumFiles");
+  ck(masks->AEGP_GetLayerNumMasks(layer,&maskCount),"AEGP_GetLayerNumMasks");
+  ck(effects->AEGP_GetLayerNumEffects(layer,&effectCount),"AEGP_GetLayerNumEffects");
+  if (count!=1 || perFrame!=1 || maskCount!=0 || effectCount!=1)
+    refuse("Follow RIFE needs one movie on Source with no masks or other effects.");
+  AEGP_MemHandle handle=nullptr;
+  ck(fot->AEGP_GetFootagePath(fh,0,AEGP_FOOTAGE_MAIN_FILE_INDEX,&handle),"AEGP_GetFootagePath");
+  if (!handle) refuse("Follow RIFE cannot identify the Source movie.");
+  struct PathGuard {
+    const AEGP_MemorySuite1* memory;
+    AEGP_MemHandle handle;
+    bool locked=false;
+    ~PathGuard(){
+      if(locked) memory->AEGP_UnlockMemHandle(handle);
+      memory->AEGP_FreeMemHandle(handle);
+    }
+  } guard{memory.get(),handle};
+  AEGP_MemSize size=0;
+  ck(memory->AEGP_GetMemHandleSize(handle,&size),"AEGP_GetMemHandleSize");
+  if (!size || size>65536 || size%sizeof(A_UTF16Char)) refuse("Invalid Source movie path length.");
+  void* data=nullptr;
+  ck(memory->AEGP_LockMemHandle(handle,&data),"AEGP_LockMemHandle");
+  guard.locked=true;
+  if (!data) refuse("Missing Source movie path.");
+  auto* start=static_cast<const A_UTF16Char*>(data);
+  auto* end=start+size/sizeof(A_UTF16Char);
+  auto* z=std::find(start,end,A_UTF16Char{});
+  if (z==start || z==end) refuse("Invalid Source movie path.");
+  const std::filesystem::path path(std::wstring(start,z));
+  if(!path.is_absolute() || !std::filesystem::is_regular_file(path)) refuse("Source movie unavailable.");
+  return std::filesystem::canonical(path);
+}
+
 struct RoleTime {
+  std::filesystem::path movie;
+  A_long footageId=0;
   std::string name;
   AEGP_LayerH layer = nullptr;
   AEGP_CompH comp = nullptr;
@@ -1002,7 +1047,7 @@ Q captureTime(const RoleTime& r, std::int64_t i) {
 }
 
 // Resolves one role's layer into its exact native frame model. Anything ambiguous or unsupported is refused with the reason.
-RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& name) {
+RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& name, bool direct=false) {
   SuiteRef<AEGP_LayerSuite9> lay(basic, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   SuiteRef<AEGP_CompSuite13> cmp(basic, kAEGPCompSuite, kAEGPCompSuiteVersion13);
   SuiteRef<AEGP_ItemSuite9> itm(basic, kAEGPItemSuite, kAEGPItemSuiteVersion9);
@@ -1068,8 +1113,12 @@ RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& 
     AEGP_FootageInterp fi;
     std::memset(&fi, 0, sizeof fi);
     ck(fot->AEGP_GetFootageInterpretation(item, FALSE, &fi), "AEGP_GetFootageInterpretation");
-    // UNVERIFIED GAP: the field-order (interlace) check needs the SDK FIEL_* constants, which are not in the headers
-    // available here. Field-separated footage is therefore not refused yet; reported as a limitation.
+    if (direct) {
+      if (fi.il.type!=FIEL_Type_FRAME_RENDERED || (fi.conform_fpsF!=0 && fi.conform_fpsF!=fi.native_fpsF))
+        refuse("Follow RIFE needs progressive footage at its native rate.");
+      g.movie=directMovie(basic,layer,fot.get(),fh);
+      ck(itm->AEGP_GetItemID(item,&g.footageId),"AEGP_GetItemID(Source)");
+    }
     if (fi.pd != AEGP_PulldownPhase_NO_PULLDOWN) refuse(L + " footage has a pulldown interpretation (unsupported)");
     if (fi.loop.loops != 1) refuse(L + " footage is looped in its interpretation (unsupported)");
     Q fps;
@@ -1097,6 +1146,8 @@ RoleTime resolveRole(SPBasicSuite* basic, AEGP_LayerH layer, const std::string& 
   const std::int64_t k0 = qFloor(qDiv(g.inPt, g.fd)), kEnd = qCeil(qDiv(qAdd(g.inPt, g.dur), g.fd));
   if (kEnd - k0 < 2) refuse(L + " layer has fewer than two frames");
   if (kEnd - k0 > 4096) refuse(L + " layer has more than 4096 frames (the analysis limit)");
+  if (direct && (g.movie.empty() || qSub(g.inPt,qMul(qFromInt(k0),g.fd)).n!=0))
+    refuse("Follow RIFE requires a direct movie starting on a native frame.");
   g.k0 = k0;
   g.n = kEnd - k0;
   for (std::int64_t i = 0; i < g.n; ++i) {
@@ -1122,6 +1173,7 @@ std::int64_t frameIndex(const RoleTime& r, std::int64_t ordinal) {
 // identical: layer IDs, comp item, dimensions, rates, in point, duration, frame count and every frame time are all
 // part of the identity.
 bool sameCapture(const RoleTime& a, const RoleTime& b) {
+  if (a.movie!=b.movie || a.footageId!=b.footageId) return false;
   if (a.layerId != b.layerId || a.compItemId != b.compItemId || a.width != b.width || a.height != b.height) return false;
   if (a.k0 != b.k0 || a.n != b.n) return false;
   const auto qSame = [](const Q& x, const Q& y) { return x.n == y.n && x.d == y.d; };
@@ -1366,6 +1418,7 @@ class SampleSlots : public perf::SlotStore {
 // Reads one native frame of a role through the AEGP render chain. Receipts are checked in on every path. UI thread only.
 class AeFrameReader : public perf::FrameReader {
  public:
+  std::uint64_t followLimit=0;
   AeFrameReader(SPBasicSuite* basic, const RoleTime& target, const RoleTime& source, AEGP_EffectRefH effect, AnalyzeProgress& progress,
                 std::atomic<bool>& cancelFlag, std::atomic<std::uint64_t>& done, std::uint64_t total)
       : basic_(basic), target_(target), source_(source), effect_(effect), progress_(progress), cancelFlag_(cancelFlag), done_(done), total_(total) {}
@@ -1438,6 +1491,13 @@ class AeFrameReader : public perf::FrameReader {
         base = p;
       }
       if (!base) refuse(r.name + " frame " + std::to_string(frame) + " has no pixels from the host");
+      if (followLimit) {
+        const auto pixels=std::uint64_t(wl)*hl;
+        const auto padded=std::uint64_t(rowbytes)*hl;
+        const auto overhead=(64ull<<20)+65536ull*(target_.n+source_.n);
+        if (pixels>16777216 || padded>followLimit || overhead+80*pixels>followLimit-padded)
+          refuse("The Follow Performance frame exceeds the memory budget.");
+      }
       worldToPicture(type, base, static_cast<std::uint32_t>(rowbytes), static_cast<std::uint32_t>(wl), static_cast<std::uint32_t>(hl), out);
       return true;
     } catch (const Refusal& r) {
@@ -1677,7 +1737,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   AnalyzeProgress progress(in);
   progress.pump(0, 1, true);
   RoleTime tg = resolveRole(in->pica_basicP, targetLayer, "target");
-  RoleTime sg = resolveRole(in->pica_basicP, re.layer, "source");
+  const bool direct=opt.followPerformance && (opt.sampling==ma2::kSamplingRifeCpu || opt.sampling==ma2::kSamplingRifeCuda);
+  RoleTime sg = resolveRole(in->pica_basicP, re.layer, "source",direct);
   if (tg.compItemId != sg.compItemId) refuse("the Target layer belongs to another composition");
 
   // Engine timelines: one row per native frame of each role.
@@ -1709,10 +1770,11 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
 
   perf::Request request;
   request.settings.followPerformance = opt.followPerformance;
-  if (!opt.followPerformance) {
+  {
     MEMORYSTATUSEX available{};
     available.dwLength = sizeof available;
     if (!GlobalMemoryStatusEx(&available)) refuse("Cannot determine available memory for analysis.");
+    request.followBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 1ULL << 30);
     request.fastBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
   }
   request.settings.detectCuts = opt.detectCuts;
@@ -1746,6 +1808,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   std::atomic<bool> cancelFlag{false};
   std::atomic<std::uint64_t> done{0};
   AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
+  if(opt.followPerformance)reader.followLimit=request.followBudgetBytes;
   AeIdentity identity(tg, sg);
   store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
   SampleSlots slots(&job);
@@ -1761,6 +1824,28 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     } else if (r != PF_Err_NONE) {
       refuse("the Analyse progress dialog failed (host error " + std::to_string(static_cast<int>(r)) + ")");
     }
+  };
+  std::optional<std::pair<std::uint64_t,ma::Digest>> movieIdentity;
+  if (direct) request.verifyDirectSource=[&] {
+    const auto length=std::filesystem::file_size(sg.movie);
+    const auto stamp=std::filesystem::last_write_time(sg.movie);
+    std::ifstream file(sg.movie,std::ios::binary);
+    if (!length || !file) refuse("Cannot open the Source movie for identity verification.");
+    ma::Sha256 hash;
+    std::vector<char> block(1u<<20);
+    std::uint64_t read=0;
+    while (read<length) {
+      pollCancel();
+      if(cancelFlag.load()) throw Aborted();
+      const auto bytes=static_cast<std::streamsize>(std::min<std::uint64_t>(block.size(),length-read));
+      if(!file.read(block.data(),bytes)) refuse("Source movie changed during verification.");
+      hash.update(block.data(),static_cast<size_t>(bytes));
+      read+=bytes;
+    }
+    const auto actual=std::make_pair(read,hash.finish());
+    if (std::filesystem::file_size(sg.movie)!=length || std::filesystem::last_write_time(sg.movie)!=stamp ||
+        (movieIdentity && *movieIdentity!=actual)) refuse("The Source movie changed during Analyse.");
+    movieIdentity=actual;
   };
   perf::Hooks hooks;
   hooks.reader = &reader;
@@ -1880,6 +1965,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     perf::Picture pic;
     std::string err;
     AeFrameReader publishReader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
+    publishReader.followLimit=reader.followLimit;
     if (!publishReader.read(role, key.frame, pic, err)) {
       if (cancelFlag.load()) throw Aborted();  // the read was refused by cancellation, not by the host
       refuse(err);
@@ -1914,7 +2000,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     if (lay->AEGP_GetLayerFromLayerID(re.comp, sourceId, &sourceLayer2) != A_Err_NONE || !sourceLayer2)
       throw store::StoreError(store::Code::InputsChanged, "Source layer changed during Analyse.");
     RoleTime tgFresh = resolveRole(in->pica_basicP, targetLayer2, "target");
-    RoleTime sgFresh = resolveRole(in->pica_basicP, sourceLayer2, "source");
+    RoleTime sgFresh = resolveRole(in->pica_basicP, sourceLayer2, "source",direct);
     if (!sameCapture(tgFresh, tg) || !sameCapture(sgFresh, sg))
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
     tg = std::move(tgFresh);
@@ -1928,7 +2014,13 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
 
   store::PublishCallbacks callbacks;
   callbacks.reader = inputReader;
-  callbacks.beforeRename = refreshRoles;
+  callbacks.beforeRename = [&] {
+    if(request.verifyDirectSource) {
+      request.verifyDirectSource();
+      if(callbacks.cancelled()) throw Aborted();
+    }
+    refreshRoles();
+  };
   // Fresh balanced reads for the final settings and edits comparison (the drawOptions precedent: balanced
   // read-only checkout of the contiguous parameters, checked in on every exit), not the parameter array values
   // captured when Analyse was pressed.

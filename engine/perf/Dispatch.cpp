@@ -1,3 +1,4 @@
+#include "engine/perf/Follow.h"
 #include "engine/perf/Dispatch.h"
 
 #include <algorithm>
@@ -305,24 +306,27 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   const float read = fractional ? 0.40f : 0.60f, solve = fractional ? 0.60f : 0.95f;
   cp.tick();
   cp.rethrow();  // surface a retained checkpoint failure before more work.
+  if(fractional && !request.verifyDirectSource) refuse("Follow RIFE requires verified direct movie footage");
+  if(fractional)request.verifyDirectSource();
   Inputs inputs = collectShots(request.target, request.source, request.settings.matchMask, request.settings.detectCuts, fractional,
-                               request.face, *hooks.reader, *hooks.identity, cancel,
+                               request.followBudgetBytes,request.face, *hooks.reader, *hooks.identity, cancel,
                                [&](float f) { progress(Stage::Reading, read * f); });
   cp.tick();
   cp.rethrow();
-  const std::vector<Decision> decisions = solveTiming(inputs, options, cancel,
-                                                      [&](float f) { progress(Stage::Solving, read + (solve - read) * f); });
+  std::vector<Decision> decisions;
+  std::vector<ResolvedSample> resolved;
+  inputs.follow->solve(inputs,options,decisions,resolved,
+                       [&](float f) { progress(Stage::Solving, read + (solve - read) * f); });
+  inputs.follow.reset();
   cp.tick();
   cp.rethrow();
   if (fractional) {
-    const std::vector<ResolvedSample> resolved = resolveSamples(inputs, decisions, options, cancel);
-    cp.tick();
-    cp.rethrow();
     out.samples = stageSamples(inputs, resolved, options.sampling == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu,
                                hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots, cancel,
                                [&](float f) { progress(Stage::Solving, solve + (0.99f - solve) * f); });
     cp.tick();
     cp.rethrow();
+    request.verifyDirectSource();
     out.sampled = true;
   }
   out.sourceRate = inputs.coverage.rate;

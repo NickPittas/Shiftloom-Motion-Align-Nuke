@@ -13,6 +13,18 @@ struct MemoryReading {
   std::string reason;  // why there is no reading
 };
 
+// Per-action reservation, exclusive of the worker's independent admission.
+class RepairMemory {
+ public:
+  explicit RepairMemory(std::uint64_t count);
+  void admit(std::uint32_t width, std::uint32_t height, std::uint32_t proxy,
+             bool solving, bool ffmpeg, std::uint64_t returned, std::uint64_t extra) const;
+  void publish(std::uint32_t width, std::uint32_t height, std::uint64_t receipt) const;
+  void retain(std::uint64_t bytes);
+ private:
+  std::uint64_t remaining_;
+};
+
 MemoryReading availableRam();  // MemAvailable / ullAvailPhys
 MemoryReading freeVram();      // NVML, only for one unambiguous device
 

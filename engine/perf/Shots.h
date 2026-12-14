@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <vector>
+#include <memory>
 
 #include "engine/perf/Coverage.h"
 #include "engine/perf/Features.h"
@@ -14,12 +15,13 @@ struct Shot {
   std::uint32_t sourceBegin = 0, sourceEnd = 0;  // donor table entries
 };
 
+class Follow;
 struct Inputs {
   DonorTable coverage;
   std::int64_t targetStart = 0;
   std::size_t targetCount = 0;
   Rate targetFps;
-  std::vector<Sample> targetSamples, sourceSamples;
+  std::unique_ptr<Follow,void(*)(Follow*)> follow{nullptr, +[](Follow*){}};
   std::vector<std::uint8_t> targetAdjacent;  // 0/1
   std::vector<std::uint8_t> sourceVeto;      // 0/1
   std::vector<Shot> shots;
@@ -28,7 +30,7 @@ struct Inputs {
 
 // Reads every Target row, its mask and every donor table frame; every read frame is reported to `identity` (M-3).
 Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, bool detectCuts, bool veto,
-                    const FaceProvision& face, FrameReader& reader, InputIdentity& identity, const CancelFn& cancelled,
+                    std::uint64_t budget,const FaceProvision& face, FrameReader& reader, InputIdentity& identity, const CancelFn& cancelled,
                     const std::function<void(float)>& progress);
 
 }  // namespace shiftloom::ma::perf

@@ -1,3 +1,5 @@
+#include "engine/perf/Follow.h"
+#include "framerepair/Memory.h"
 #include "engine/perf/Shots.h"
 
 #include <algorithm>
@@ -13,8 +15,8 @@ constexpr int kW = 640, kH = 360;
 constexpr std::size_t kCells = static_cast<std::size_t>(kW) * kH;
 constexpr std::int64_t kCutSum = 20 * static_cast<std::int64_t>(kCells);
 constexpr std::uint64_t kMaxPixels = 16777216;
-constexpr std::uint64_t kBudget = 1ull << 30;
-constexpr std::uint64_t kSlack = 32ull << 20;
+
+constexpr std::uint64_t kSlack = 64ull << 20;
 constexpr std::uint64_t kMaxPairs = 2000000;
 
 std::uint64_t checkedPixels(std::uint32_t w, std::uint32_t h, const std::string& what) {
@@ -92,8 +94,11 @@ std::vector<std::pair<std::size_t, std::size_t>> spans(const std::vector<std::si
 }  // namespace
 
 Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, bool detectCuts, bool veto,
-                    const FaceProvision& face, FrameReader& reader, InputIdentity& identity, const CancelFn& cancelled,
+                    std::uint64_t budget,const FaceProvision& face, FrameReader& reader, InputIdentity& identity, const CancelFn& cancelled,
                     const std::function<void(float)>& progress) {
+  const auto ram=fr::availableRam();
+  if (!ram.measured || !budget) refuse("Follow requires a measured memory budget");
+  const auto kBudget=std::min<std::uint64_t>({1ull<<30,ram.bytes/4,budget});
   Inputs in;
   in.coverage = performanceTable(source);
   const auto rows = targetRows(target);
@@ -111,12 +116,12 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
   const auto admit = [&](const Picture& p, const std::string& what) {
     largest = std::max(largest, checkedPixels(p.formatWidth, p.formatHeight, what + " format"));
     largest = std::max(largest, checkedPixels(p.width, p.height, what + " data window"));
-    const std::uint64_t needed = 64 * largest + rowBytes + kSlack;
+    const std::uint64_t needed = 96 * largest + rowBytes + kSlack;
     if (needed > kBudget)
       refuse("the analysis needs " + std::to_string(needed) + " bytes of analysis buffers; the limit is " + std::to_string(kBudget));
   };
   {
-    const std::uint64_t needed = 64 * largest + rowBytes + kSlack;
+    const std::uint64_t needed = 96 * largest + rowBytes + kSlack;
     if (needed > kBudget)
       refuse("the analysis needs " + std::to_string(needed) + " bytes of analysis buffers; the limit is " + std::to_string(kBudget));
   }
@@ -125,6 +130,7 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
     if (!identity.record(role, frame, p, error)) broke("the analysed input cannot be identified: " + error);
   };
 
+  in.follow={new Follow(in,target,source,cancelled), +[](Follow* f){delete f;}};
   FaceSession session(face, cancelled);
   const float total = static_cast<float>(n + m);
   std::uint64_t seq = 0;
@@ -151,7 +157,7 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
     }
     const FaceKey key{seq++, Stream::Target, g};
     if (!rows[i]) {
-      in.targetSamples.push_back(Sample::unavailable(key));
+      in.follow->push(key,i,nullptr,nullptr);
     } else {
       const Measurement measurement = session.detect(key, frame);
       std::vector<float> plane;
@@ -159,7 +165,7 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
         if (maskFrame.alpha == Alpha::None && !maskFrame.scalarMask) refuse("the Match mask carries no coverage");
         plane = maskPlane(maskFrame);
       }
-      in.targetSamples.push_back(extractSample(measurement, mask ? &plane : nullptr));
+      in.follow->push(measurement.key,i,&measurement,mask ? &plane : nullptr);
       if (detectCuts) {
         proxyPlane(frame, current, cancelled);
         if (havePrevious && planeSad(previous, current) > kCutSum) targetCuts.push_back(i);
@@ -178,7 +184,7 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
     admit(frame, "Source");
     record(Role::Source, g, frame);
     const Measurement measurement = session.detect(FaceKey{seq++, Stream::Source, g}, frame);
-    in.sourceSamples.push_back(extractSample(measurement, nullptr));
+    in.follow->push(measurement.key,index,&measurement,nullptr);
     if (detectCuts || veto) {
       proxyPlane(frame, current, cancelled);
       if (havePrevious && planeSad(previous, current) > kCutSum) {
@@ -198,7 +204,7 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
   for (std::size_t i = 1; i < n; ++i) {
     const bool pair = rows[i] && rows[i - 1] && *rows[i] - *rows[i - 1] == 1;
     in.targetAdjacent[i] = pair ? 1 : 0;
-    if (!pair) in.targetSamples[i].derivativeBroken = true;
+
   }
 
   const auto targetSpans = detectCuts ? spans(targetCuts, n) : spans({}, n);

@@ -1,3 +1,6 @@
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64)$")
+  message(FATAL_ERROR "Shared engines require x86-64")
+endif()
 set(SHIFTLOOM_ENGINES_DIR "" CACHE PATH "Standalone shiftloom-engines sources")
 set(SHIFTLOOM_CARGO_HOME "$ENV{CARGO_HOME}" CACHE PATH "Populated offline Cargo home")
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT IS_DIRECTORY "${SHIFTLOOM_CARGO_HOME}" OR
