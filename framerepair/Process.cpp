@@ -17,6 +17,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <pthread.h>
+#include <poll.h>
 #include <spawn.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -203,6 +204,14 @@ bool ChildProcess::writeAll(const void* data, std::size_t size) {
 }
 
 void ChildProcess::closeStdin() { impl_->in.reset(); }
+long ChildProcess::readAvailable(bool stderrPipe, void* data, std::size_t size) {
+  const HANDLE h = stderrPipe ? impl_->err.h : impl_->out.h;
+  DWORD available = 0;
+  if (!PeekNamedPipe(h, nullptr, 0, nullptr, &available, nullptr))
+    return GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
+  return available ? readPipe(h, data, std::min<std::size_t>(available, size)) : 0;
+}
+
 long ChildProcess::readStdout(void* data, std::size_t size) { return readPipe(impl_->out.h, data, size); }
 long ChildProcess::readStderr(void* data, std::size_t size) { return readPipe(impl_->err.h, data, size); }
 
@@ -355,6 +364,14 @@ bool ChildProcess::writeAll(const void* data, std::size_t size) {
 }
 
 void ChildProcess::closeStdin() { impl_->in.reset(); }
+long ChildProcess::readAvailable(bool stderrPipe, void* data, std::size_t size) {
+  pollfd pipe{stderrPipe ? impl_->err.fd : impl_->out.fd, POLLIN, 0};
+  const int result = ::poll(&pipe, 1, 0);
+  if (result < 0) return errno == EINTR ? 0 : -1;
+  if (pipe.revents & (POLLERR | POLLNVAL)) return -1;
+  return (pipe.revents & POLLIN) ? readFd(pipe.fd, data, size) : 0;
+}
+
 long ChildProcess::readStdout(void* data, std::size_t size) { return readFd(impl_->out.fd, data, size); }
 long ChildProcess::readStderr(void* data, std::size_t size) { return readFd(impl_->err.fd, data, size); }
 

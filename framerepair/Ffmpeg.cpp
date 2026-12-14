@@ -186,47 +186,30 @@ void ready(const CancelFn& cancel) {
   static std::atomic<bool> confirmed{false};
   if (cancel()) throw cancelledError();
   if (confirmed.load(std::memory_order_acquire)) return;
-  // Allocate on the owner thread. Keep draining on overflow so the child
-  // cannot block on stdout while the host is waiting for its exit.
-  std::string listing(1024 * 1024, '\0');
-  std::size_t used = 0;
-  bool invalid = false;
+  // Drain both streams on the owner thread. Never wait for pipe EOF:
+  // a descendant may still hold a writer after FFmpeg itself exits.
+  constexpr std::size_t limit = 1024 * 1024;
+  std::string listing;
+  listing.reserve(limit);
   auto child = start({"ffmpeg", "-hide_banner", "-filters"}, false);
-  std::thread writer, reader, drain;
-  Settle settle{*child, writer, reader, drain};
-  drain = std::thread([&] {
-    char buffer[4096];
-    while (child->readStderr(buffer, sizeof buffer) > 0) {}
-  });
-  reader = std::thread([&] {
-    char buffer[4096];
-    for (;;) {
-      const long got = child->readStdout(buffer, sizeof buffer);
-      if (got < 0) invalid = true;
-      if (got <= 0) return;
-      const auto count = static_cast<std::size_t>(got);
-      if (count > listing.size() - used) {
-        invalid = true;
-        continue;
-      }
-      std::copy_n(buffer, count, listing.data() + used);
-      used += count;
-    }
-  });
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   ExitStatus status;
-  while (!child->tryWait(status)) {
+  bool exited = false;
+  for (;;) {
     if (cancel()) throw cancelledError();
     if (std::chrono::steady_clock::now() >= deadline)
       throw engine("FFmpeg did not list its filters within ten seconds");
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!exited) exited = child->tryWait(status);
+    char buffer[8192];
+    const long got = child->readAvailable(false, buffer, sizeof buffer);
+    if (got < 0 || static_cast<std::size_t>(got) > limit - listing.size())
+      throw engine("FFmpeg returned an unreadable or oversized filter list");
+    listing.append(buffer, static_cast<std::size_t>(got));
+    const long errors = child->readAvailable(true, buffer, sizeof buffer);
+    if (errors < 0) throw engine("could not read FFmpeg diagnostics");
+    if (exited && !got) break;
+    if (!got && !errors) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  settle.exited = true;
-  reader.join();
-  drain.join();
-  if (cancel()) throw cancelledError();
-  if (invalid) throw engine("FFmpeg returned an unreadable or oversized filter list");
-  listing.resize(used);
   if (!status.success) throw engine("FFmpeg could not list its filters; repair duplicates is unavailable");
   if (listing.find("minterpolate") == std::string::npos)
     throw engine("this FFmpeg build has no minterpolate filter; repair duplicates is unavailable");

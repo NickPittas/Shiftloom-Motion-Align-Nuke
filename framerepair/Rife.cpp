@@ -57,11 +57,16 @@ fs::path envPath(const char* name) {
 #endif
 }
 
-std::vector<std::uint8_t> readBytes(const fs::path& path) {
+std::vector<std::uint8_t> readBytes(const fs::path& path, std::size_t limit) {
+  if (!fs::is_regular_file(path)) throw std::runtime_error("expected a regular file");
+  const auto size = fs::file_size(path);
+  if (size == 0 || size > limit) throw std::runtime_error("empty or oversized RIFE file");
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("cannot open the file");
-  std::vector<std::uint8_t> out((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  if (in.bad()) throw std::runtime_error("cannot read the file");
+  std::vector<std::uint8_t> out(static_cast<std::size_t>(size));
+  if (!in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size)) ||
+      in.peek() != std::char_traits<char>::eof() || in.bad())
+    throw std::runtime_error("cannot read the file or its size changed");
   return out;
 }
 
@@ -688,7 +693,7 @@ RifeProfile loadRifeProfile(const fs::path& dataDir, Backend backend) {
   const fs::path path = (dataDir.empty() ? defaultDataDir() : dataDir) / "rife-profiles" /
                         (std::string(backendLabel(backend)) + ".json");
   try {
-    const std::vector<std::uint8_t> bytes = readBytes(path);
+    const std::vector<std::uint8_t> bytes = readBytes(path, kMaxJson);
     return parseProfile(std::string(bytes.begin(), bytes.end()), backend);
   } catch (const std::exception& e) {
     throw engine(std::string("no qualified RIFE profile for ") + backendLabel(backend) + ": " + e.what() + " (" +
@@ -764,7 +769,7 @@ struct RifeSession::Impl {
     if (text(ready, "transport") != kTransport) throw wrong("transport");
     Digest again{};
     try {
-      const std::vector<std::uint8_t> bytes = readBytes(script);
+      const std::vector<std::uint8_t> bytes = readBytes(script, 1024 * 1024);
       again = sha256(bytes.data(), bytes.size());
     } catch (const std::exception& e) {
       throw engine(std::string("the RIFE worker script could not be re-read: ") + e.what());
@@ -930,7 +935,7 @@ std::unique_ptr<RifeSession> RifeSession::open(const RifeConfig& config, Backend
   // From here Impl's destructor settles the child and releases the permit.
   Digest scriptSha{};
   try {
-    const std::vector<std::uint8_t> bytes = readBytes(config.workerScript);
+    const std::vector<std::uint8_t> bytes = readBytes(config.workerScript, 1024 * 1024);
     scriptSha = sha256(bytes.data(), bytes.size());
   } catch (const std::exception& e) {
     throw engine(std::string("the RIFE worker script could not be read: ") + e.what());

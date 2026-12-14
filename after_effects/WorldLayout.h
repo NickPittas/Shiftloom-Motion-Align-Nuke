@@ -20,6 +20,9 @@ inline bool validWorld(const void* data, std::int64_t width, std::int64_t height
   if (lastByte > limit || rows - 1 > (limit - lastByte) / stride) return false;
   const auto offset = (rows - 1) * stride;
   const auto base = reinterpret_cast<std::uintptr_t>(data);
+  // Packed ARGB has four equally sized, naturally aligned components.
+  const auto alignment = pixelBytes / 4;
+  if (!alignment || base % alignment || stride % alignment) return false;
   const auto room = (std::numeric_limits<std::uintptr_t>::max)() - base;
   return step < 0 ? base > offset && room >= lastByte : room >= offset + lastByte;
 }

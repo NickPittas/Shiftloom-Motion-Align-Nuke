@@ -44,6 +44,8 @@ public:
   void closeStdin();
   long readStdout(void* data, std::size_t size);  // bytes, 0 at end, -1 on error
   long readStderr(void* data, std::size_t size);
+  // Single reader only. Returns bytes ready now, zero if idle or closed, -1 on error.
+  long readAvailable(bool stderrPipe, void* data, std::size_t size);
   bool tryWait(ExitStatus& status);  // true once the exit is observed (reaped)
   ExitStatus wait();
   void killAndWait();
