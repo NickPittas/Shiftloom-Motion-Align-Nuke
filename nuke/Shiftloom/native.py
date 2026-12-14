@@ -140,6 +140,7 @@ class Dock(W.QScrollArea):
         body = W.QWidget()
         body.setObjectName("loom")
         body.setStyleSheet(STYLE + """
+#loom QSpinBox:disabled {color:#82919b;border:1px solid #303a41}
 #loom QCheckBox::indicator {width:12px;height:12px;border:1px solid #536474;background:#141c21;border-radius:3px}
 #loom QCheckBox::indicator:checked {background:#47daca;border-color:#47daca}
 """)
@@ -150,20 +151,41 @@ class Dock(W.QScrollArea):
         row(layout, label("Motion Align" if self.motion else "Frame Repair", "heading"), None, self.name)
         main = card(layout)
         engine = self.control("engine", "Engine")
-        if engine:
-            row(main, "Engine", engine, None, self.control("detect_cuts" if self.motion else "protectCuts",
-                                                         "Detect cuts" if self.motion else "Protect cuts"))
-        elif self.motion:
-            row(main, self.control("detect_cuts", "Detect cuts"), None)
         if self.motion:
-            row(main, self.control("whole_frames", "Whole frames"), self.control("follow_performance", "Follow performance"), None)
+            form = W.QGridLayout()
+            form.setHorizontalSpacing(12)
+            form.setVerticalSpacing(8)
+            form.setColumnStretch(1, 1)
+            main.addLayout(form)
+            if engine:
+                form.addWidget(label("Engine"), 0, 0)
+                form.addWidget(engine, 0, 1)
+
+            options = W.QHBoxLayout()
+            options.addWidget(self.control("detect_cuts", "Detect cuts"))
+            options.addStretch()
+            options.addWidget(self.control("whole_frames", "Whole frames"))
+            follow = self.control("follow_performance", "Follow performance")
+            if follow:
+                options.addStretch()
+                options.addWidget(follow)
+            form.addLayout(options, 1, 0, 1, 2)
+
             if node.knob("priority"):
-                row(main, self.control("priority", "Priority"), None, self.control("hold_enabled", "Hold after"),
-                    self.control("hold_frame", "Hold frame"))
-            row(main, "Output", self.control("shiftloomRange", "Output range"), None,
-                self.control("rangeStart", "Output start"), self.control("rangeEnd", "Output end"))
+                self.priority_label = label("Follow priority")
+                form.addWidget(self.priority_label, 2, 0)
+                form.addWidget(self.control("priority", "Follow priority"), 2, 1)
+                form.addWidget(self.control("hold_enabled", "Hold after"), 3, 0)
+                form.addWidget(self.control("hold_frame", "Target frame"), 3, 1, Qt.AlignLeft)
+            form.addWidget(label("Output range"), 4, 0)
+            output = W.QHBoxLayout()
+            output.addWidget(self.control("shiftloomRange", "Output range"), 1)
+            output.addWidget(self.control("rangeStart", "Output start"))
+            output.addWidget(self.control("rangeEnd", "Output end"))
+            form.addLayout(output, 4, 1)
             main.addWidget(self.command("Analyze", "analyze", "main"))
         else:
+            row(main, "Engine", engine, None, self.control("protectCuts", "Protect cuts"))
             row(main, self.command("Analyze", "analyse"), self.command("Generate", "generate", "main"))
         self.status = label(wrap=True)
         main.addWidget(self.status)
@@ -308,9 +330,11 @@ class Dock(W.QScrollArea):
                         w.setText(value)
         if self.motion:
             follow = bool(n.knob("follow_performance") and n["follow_performance"].value())
-            for key in ("priority", "hold_enabled", "hold_frame"):
-                if key in self.controls:
-                    self.controls[key].setEnabled(follow and (key != "hold_frame" or n["hold_enabled"].value()))
+            if "priority" in self.controls:
+                self.priority_label.setVisible(follow)
+                for key in ("priority", "hold_enabled", "hold_frame"):
+                    self.controls[key].setVisible(follow)
+                self.controls["hold_frame"].setEnabled(bool(n["hold_enabled"].value()))
             for key in ("rangeStart", "rangeEnd"):
                 self.controls[key].setVisible(n["shiftloomRange"].value() == "User Defined")
             if "engine" in self.controls:
