@@ -17,6 +17,7 @@ struct Request {
   Timeline target, source;  // source frames are the Generated donor input; target sets output timing and placement
   FaceProvision face;       // Follow Performance only
   std::string expectedOpenCvDir;  // FastPolicyRequest; empty = derived from the bound libraries
+  std::uint64_t fastBudgetBytes = ~std::uint64_t(0);  // input planes and solver scratch
   bool sampleFast = false;  // Adapter opts into fractional sampling outside Follow Performance.
 };
 

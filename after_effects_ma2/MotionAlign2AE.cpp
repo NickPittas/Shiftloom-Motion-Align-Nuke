@@ -1203,15 +1203,14 @@ void worldToPicture(AEGP_WorldType type, const void* base, std::uint32_t rowbyte
 }
 
 // Store digest of one picture under its metadata: the store's own digest function is the single source of truth.
-std::vector<std::uint8_t> bottomUpBytes(const perf::Picture& p) {
-  std::vector<std::uint8_t> bytes(static_cast<std::size_t>(p.width) * p.height * 16);
-  std::size_t at = 0;
-  for (std::int64_t y = static_cast<std::int64_t>(p.height) - 1; y >= 0; --y) {
-    const float* row = &p.rgba[static_cast<std::size_t>(y) * p.width * 4];
-    std::memcpy(&bytes[at], row, static_cast<std::size_t>(p.width) * 16);
-    at += static_cast<std::size_t>(p.width) * 16;
+void feedPicture(store::FrameConsumer& consumer, const perf::Picture& picture) {
+  if (!picture.wellFormed()) refuse("Incomplete frame for identity verification.");
+  // Windows x64 RGBA floats are already little endian. Supply rows in
+  // store order without allocating a second full-size picture.
+  for (std::size_t y = picture.height; y-- > 0;) {
+    const auto* row = picture.rgba.data() + y * picture.width * 4;
+    consumer.pixels(reinterpret_cast<const std::uint8_t*>(row), picture.width);
   }
-  return bytes;
 }
 
 ma::FrameMeta frameMeta(const RoleTime& r, std::int64_t ordinal) {
@@ -1243,10 +1242,9 @@ ma::FrameMeta frameMeta(const RoleTime& r, std::int64_t ordinal) {
 store::Role storeRole(perf::Role r) { return r == perf::Role::Target ? store::Role::Target : store::Role::Source; }
 
 ma::Digest digestPicture(const store::InputKey& key, const ma::FrameMeta& meta, const perf::Picture& picture) {
-  const std::vector<std::uint8_t> le = bottomUpBytes(picture);
   store::InputReader reader = [&](const store::InputKey&, store::FrameConsumer& c) {
     c.image(meta);
-    c.pixels(le.data(), static_cast<std::size_t>(picture.width) * picture.height);
+    feedPicture(c, picture);
   };
   return store::digestInput(key, reader);
 }
@@ -1422,7 +1420,6 @@ class AeFrameReader : public perf::FrameReader {
       }
       if (!base) refuse(r.name + " frame " + std::to_string(frame) + " has no pixels from the host");
       worldToPicture(type, base, static_cast<std::uint32_t>(rowbytes), static_cast<std::uint32_t>(wl), static_cast<std::uint32_t>(hl), out);
-      done_.fetch_add(1);
       return true;
     } catch (const Refusal& r) {
       error = r.what();
@@ -1693,6 +1690,12 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
 
   perf::Request request;
   request.settings.followPerformance = opt.followPerformance;
+  if (!opt.followPerformance) {
+    MEMORYSTATUSEX available{};
+    available.dwLength = sizeof available;
+    if (!GlobalMemoryStatusEx(&available)) refuse("Cannot determine available memory for analysis.");
+    request.fastBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
+  }
   request.settings.detectCuts = opt.detectCuts;
   if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingWhole)
     refuse("Choose a supported sampling method.");
@@ -1715,8 +1718,9 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   const std::string tools = toolsDirectory();
   if (!tools.empty()) request.face = perf::appFaceProvision(dataDirectory(), tools, tempDirectory());
 
-  // Progress: total work = every frame read of both roles (the engine reads each once) plus one publication unit.
-  const std::uint64_t total = static_cast<std::uint64_t>(tg.n + sg.n) + 1;
+  // Reserve the last quarter for independent input verification and the switch.
+  constexpr std::uint64_t total = 10000;
+  constexpr std::uint64_t solved = 7500;
   std::atomic<bool> cancelFlag{false};
   std::atomic<std::uint64_t> done{0};
   AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
@@ -1747,7 +1751,12 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // thread that entered analyse(); the dispatcher retains any thrown checkpoint exception and surfaces
   // Status::Failed before any result is interpreted.
   hooks.cancelled = [&cancelFlag] { return cancelFlag.load(); };
-  hooks.progress = [](perf::Stage, float) {};
+  hooks.progress = [&](perf::Stage, float fraction) {
+    if (!(fraction >= 0 && fraction <= 1)) return;
+    const auto units = static_cast<std::uint64_t>(fraction * solved);
+    auto previous = done.load();
+    while (previous < units && !done.compare_exchange_weak(previous, units)) {}
+  };
   hooks.callerCheckpoint = pollCancel;
 
   perf::Analysis analysis;
@@ -1840,6 +1849,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   }
 
   // One reader serves both the recording of every input (digests) and the re-verification at publish time.
+  std::uint64_t verifiedInputs = 0;
   store::InputReader inputReader = [&](const store::InputKey& key, store::FrameConsumer& c) {
     // A cached cancellation stops the re-verification read immediately and is reported as a cancellation,
     // never as a refused input or a changed-input outcome (the store's cancelled contract, OFX 4429407).
@@ -1854,8 +1864,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     }
     const RoleTime& rt = role == perf::Role::Target ? tg : sg;
     c.image(frameMeta(rt, key.frame));
-    const std::vector<std::uint8_t> le = bottomUpBytes(pic);
-    c.pixels(le.data(), static_cast<std::size_t>(pic.width) * pic.height);
+    feedPicture(c, pic);
+    done.store(solved + (total - solved - 1) * ++verifiedInputs / std::max<std::size_t>(1, identity.recorded.size()));
   };
   // Publication identity: before any publication read, the Target picker must still select the same layer at the
   // same supported stage with the same positive cycle-safe evidence (SDK: re-query before each use). The published
@@ -2271,8 +2281,7 @@ PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
     if (!w) refuse("a required input is not available for this frame");
     const perf::Picture pic = pictureOf(in->pica_basicP, w);
     c.image(meta);
-    const std::vector<std::uint8_t> le = bottomUpBytes(pic);
-    c.pixels(le.data(), static_cast<std::size_t>(pic.width) * pic.height);
+    feedPicture(c, pic);
   };
   store::RenderResult verified;
   try {

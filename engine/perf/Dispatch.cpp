@@ -9,6 +9,7 @@
 
 #include "engine/FastSolve.h"
 #include "engine/Proxy.h"
+#include "engine/NativeInput.h"
 #include "engine/perf/Images.h"
 
 namespace shiftloom::ma::perf {
@@ -123,6 +124,8 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   std::string error;
   if (!initializeFastPolicy(policy, identity, error)) broke("OpenCV binding refused: " + error);
 
+  const auto planeBytes = checkedMul(checkedAdd(nS, checkedMul(nT, mask ? 2 : 1)), kQ);
+  if (planeBytes >= request.fastBudgetBytes) refuse("Not enough memory for the analysis planes. Shorten the range or free memory.");
   const float total = static_cast<float>(nT + nS);
   std::size_t done = 0;
   std::vector<std::uint8_t> sourceQ(nS * kQ), targetQ(nT * kQ), targetMask(mask ? nT * kQ : 0);
@@ -166,6 +169,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   ti.analysisIdentity = "linear-rec709";
   si.analysisIdentity = "linear-rec709";
   FastSolveOptions options;
+  options.maxResidentBytes = request.fastBudgetBytes - planeBytes;
   options.detectCuts = request.settings.detectCuts;
   const bool fractional = request.sampleFast && request.settings.performance.sampling != Sampling::Whole;
   if (fractional && !hooks.slots) refuse("fractional sampling needs sample storage");
