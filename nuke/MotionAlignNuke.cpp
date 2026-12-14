@@ -178,12 +178,22 @@ HostFrameAcquirer::HostFrameAcquirer(DD::Image::Op* owner, std::function<bool()>
   if (!owner_) throw HostAcquireError("host acquisition: null owner op");
 }
 
+DD::Image::Op* HostFrameAcquirer::generate(int input, std::int64_t frame, int view) {
+  const auto context = acquisitionContext(owner_, frame, view);
+  if (layout_ == Layout::Follow) {
+    // Follow indexes node inputs directly, never the flattened second donor.
+    if (input != 0 && input != 1) throw HostAcquireError("Invalid Follow movie input.");
+    return exec_.generateOpGraphForInput(owner_, input, context).op;
+  }
+  return exec_.generateOp(owner_, input, context);
+}
+
 HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t frame, int view) {
   using namespace DD::Image;
-  checkRoleAndIndex(owner_, layout_ == Layout::MotionAlign && opInput == 0, opInput, layout_);
+  checkRoleAndIndex(owner_, layout_ != Layout::RepairSource && opInput == 0, opInput, layout_);
   if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
   ResetGuard guard{exec_};
-  Op* op = exec_.generateOp(owner_, opInput, acquisitionContext(owner_, frame, view));
+  Op* op = generate(opInput, frame, view);
   if (!op) throw HostAcquireError("host acquisition: generateOp returned no op for the requested input");
   Iop* iop = op->iop();
   if (!iop) throw HostAcquireError("host acquisition: the generated op is not an image op");
@@ -378,7 +388,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   HostRoleTimes* tm = timers_ ? &timers_->role[req.isTarget ? 0 : 1] : nullptr;
   ResetGuard guard{exec_};  // reset runs last, after the Interest below is gone
   const Clock::time_point tGen0 = Clock::now();
-  Op* op = exec_.generateOp(owner_, req.opInput, acquisitionContext(owner_, req.frame, req.view));
+  Op* op = generate(req.opInput, req.frame, req.view);
   if (tm) tm->generate += secondsBetween(tGen0, Clock::now());
   if (!op) throw HostAcquireError("host acquisition: generateOp returned no op for the requested input/frame/view");
   Iop* iop = op->iop();

@@ -718,10 +718,15 @@ private:
     emitFraction(0.65 * (_viewIndex + fraction / 0.9) / _viewCount);
   }
 
+  mn::HostFrameAcquirer::Layout captureLayout() const {
+    using Layout = mn::HostFrameAcquirer::Layout;
+    return _runFollow ? Layout::Follow : Layout::MotionAlign;
+  }
+
   void solveView(int view) {
     // Execute owns graph locks. Construct, use and destroy it inside
     // this execution callback, including on cancellation and exceptions.
-    mn::HostFrameAcquirer acq(this, [this]() { return analysisStopped(); });
+    mn::HostFrameAcquirer acq(this, [this]() { return analysisStopped(); }, captureLayout());
     acq.setTimers(&_timers);
     ViewJob& vj = _views[view];
     vj.view = view;
@@ -748,7 +753,11 @@ private:
       vj.targetRange = tp.range;
       if (frame != vj.targetRange.first || !vj.targetRange.count())
         throw mn::HostAcquireError("Start Analyse at the first Target frame using the node button.");
-      const auto source = acq.rangeOf(1, frame, view);
+      std::int64_t sourceProbe = frame;
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+      if (_runFollow) sourceProbe = _clip.clips[1].display.first;
+#endif
+      const auto source = acq.rangeOf(1, sourceProbe, view);
       if (!source.count()) throw mn::HostAcquireError("The Source range is empty.");
       const auto sp = acq.probe(1, source.first, view);
       if (source.first != sp.range.first || source.last != sp.range.last)
@@ -943,7 +952,7 @@ private:
   void stageRecord() {
     progressMessage("Checking inputs before publishing");
     if (analysisStopped()) throw ma::Cancelled{};
-    mn::HostFrameAcquirer fresh(this, [this]() { return analysisStopped(); });
+    mn::HostFrameAcquirer fresh(this, [this]() { return analysisStopped(); }, captureLayout());
 #ifdef SHIFTLOOM_NUKE_FOLLOW
     if (_runFollow) _clip.inspect(fresh);
 #endif

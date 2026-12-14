@@ -102,7 +102,7 @@ class HostFrameAcquirer {
 public:
   // `owner` is the analysis op itself (never an upstream op); it must outlive this object. `cancelled` (optional)
   // is polled on every row in addition to owner->aborted() and the engine cancel flag.
-  enum class Layout { MotionAlign, RepairSource };
+  enum class Layout { MotionAlign, RepairSource, Follow };
   explicit HostFrameAcquirer(DD::Image::Op* owner, std::function<bool()> cancelled = {}, Layout layout = Layout::MotionAlign);
   HostFrameAcquirer(const HostFrameAcquirer&) = delete;
   HostFrameAcquirer& operator=(const HostFrameAcquirer&) = delete;
@@ -159,6 +159,7 @@ public:
 private:
   AcquiredFrame read(const HostFrameRequest& req, const NativeRowSink& sink,
                      const FrameMeta* expected, bool& representative);
+  DD::Image::Op* generate(int input, std::int64_t frame, int view);
   Inspector inspect_;
   const Layout layout_;
   DD::Image::Op* owner_;
