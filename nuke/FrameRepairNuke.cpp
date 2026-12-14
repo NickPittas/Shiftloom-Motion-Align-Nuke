@@ -352,10 +352,12 @@ public:
         if (aborted())
           return;
         for (int x = b.x(); x < b.r(); ++x) {
-          if (x < 0 || y < 0 || x >= int(picture.width) || y >= int(picture.height))
-            continue;
-          auto &pixel = picture.data[(picture.height - 1 - y) * picture.width + x];
-          for (auto c : {Chan_Red, Chan_Green, Chan_Blue})
+          // Nuke can request the complete layer even with Mask_RGB output.
+          // restoreAlpha preserves the original fourth component verbatim.
+          const std::array<float, 4> black{};
+          const bool inside = x >= 0 && y >= 0 && x < int(picture.width) && y < int(picture.height);
+          const auto &pixel = inside ? picture.data[(picture.height - 1 - y) * picture.width + x] : black;
+          for (auto c : {Chan_Red, Chan_Green, Chan_Blue, Chan_Alpha})
             if (plane.channels() & c)
               plane.writableAt(x, y, plane.chanNo(c)) = pixel[c - Chan_Red];
         }
