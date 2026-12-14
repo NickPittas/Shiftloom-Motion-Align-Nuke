@@ -356,7 +356,7 @@ public:
     _views.clear();
     _readyText.clear();
     _outcome.clear();
-    _revision = nodeEditVersionHash().value();
+    _revision = 0;
     _startError.clear();
     if (!Thread::OnMainThread()) _startError = "Analysis setup requires the Nuke main thread.";
     else if (!mn::readRootColorBinding(this, _color, _startError) && _startError.empty())
@@ -367,16 +367,14 @@ public:
         else _fps = mn::hostFpsRational(static_cast<double>(DD::Image::root_real_fps()));
       } catch (const std::exception& e) { _startError = e.what(); }
     }
-    _acq.reset();
-    _acq.reset(new mn::HostFrameAcquirer(this, [this]() { return stopRequested(); }));
     _timers = mn::HostTimers();
-    _acq->setTimers(&_timers);
     _solveSeconds = _witnessSeconds = _encodeSeconds = 0;
     _repFrames[0] = _repFrames[1] = 0;
     _summaryDone = false;
     _lastFraction = 0.0;
     if (_startError.empty()) {
       try {
+        _revision = nodeEditVersionHash().value();
         _runDetectCuts = live<bool>("detect_cuts");
         _runWholeFrames = live<bool>("whole_frames");
         _runPairs = live<std::string>("pairs");
@@ -563,7 +561,6 @@ private:
 
   void cleanup() {
     _ended = true;  // terminal for this execution (cancel or diagnosed failure); cleared only by the next beginExecuting()
-    _acq.reset();
     _views.clear();
     _frameBuffer = std::vector<float>();
   }
@@ -597,7 +594,10 @@ private:
   }
 
   void solveView(int view) {
-    if (!_acq) throw mn::HostAcquireError("analysis was not started");
+    // Execute owns graph locks. Construct, use and destroy it inside
+    // this execution callback, including on cancellation and exceptions.
+    mn::HostFrameAcquirer acq(this, [this]() { return stopRequested(); });
+    acq.setTimers(&_timers);
     ViewJob& vj = _views[view];
     vj.view = view;
     vj.viewName = OutputContext::viewname(view);
@@ -605,11 +605,11 @@ private:
       const auto trigger = outputContext().frame();
       if (!std::isfinite(trigger) || trigger < INT_MIN || trigger > INT_MAX)
         throw mn::HostAcquireError("invalid analysis context");
-      vj.targetRange = _acq->rangeOf(0, static_cast<int>(trigger), view);
+      vj.targetRange = acq.rangeOf(0, static_cast<int>(trigger), view);
       const auto frame = vj.targetRange.first;
-      vj.sourceRange = _acq->rangeOf(1, frame, view);
-      const mn::HostFrameAcquirer::Probe tp = _acq->probe(0, frame, view);
-      const mn::HostFrameAcquirer::Probe sp = _acq->probe(1, frame, view);
+      vj.sourceRange = acq.rangeOf(1, frame, view);
+      const mn::HostFrameAcquirer::Probe tp = acq.probe(0, frame, view);
+      const mn::HostFrameAcquirer::Probe sp = acq.probe(1, frame, view);
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
       // Admission before any allocation, counted once each: plane storage still retained by other views of this Analyze (Q planes, mask
@@ -626,9 +626,9 @@ private:
         retained = ma::checkedAdd(retained, ma::checkedAdd(static_cast<std::uint64_t>(kv.second.targetQ.size()),
                                                            ma::checkedAdd(static_cast<std::uint64_t>(kv.second.sourceQ.size()), static_cast<std::uint64_t>(kv.second.targetMask.size()))));
       }
-      vj.maskWired = _acq->maskConnected();
+      vj.maskWired = acq.maskConnected();
       if (vj.maskWired) {
-        const mn::HostFrameAcquirer::MaskFrame mp = _acq->probeMask(frame, view);
+        const mn::HostFrameAcquirer::MaskFrame mp = acq.probeMask(frame, view);
         if (!mp.haveHash) throw mn::HostAcquireError("the Match mask has no meaningful hash; nothing was analysed");
         maskBytes = ma::checkedMul(static_cast<std::uint64_t>(vj.targetRange.count()), ma::kFastTimingMaskBytes);
         maskRasters = ma::checkedMul(ma::checkedMul(ma::checkedMul(static_cast<std::uint64_t>(mp.width), static_cast<std::uint64_t>(mp.height)), 4), 2);
@@ -671,7 +671,7 @@ private:
         req.q.q8 = vj.sourceQ.data() + static_cast<std::size_t>(idx) * kQBytes;
         req.q.color = _color.color;
         req.q.frameBuffer = &_frameBuffer;
-        const mn::AcquiredFrame af = _acq->acquire(req);
+        const mn::AcquiredFrame af = acq.acquire(req);
         vj.source.add(af);
         vj.sourceMeta.push_back(af.meta);
         viewProgress(0.4 * static_cast<double>(idx + 1) / total);
@@ -690,18 +690,17 @@ private:
       req.q.q8 = vj.targetQ.data() + static_cast<std::size_t>(idx) * kQBytes;
       req.q.color = _color.color;
       req.q.frameBuffer = &_frameBuffer;
-      const mn::AcquiredFrame af = _acq->acquire(req);
+      const mn::AcquiredFrame af = acq.acquire(req);
       vj.target.add(af);
       vj.targetMeta.push_back(af.meta);
       if (vj.maskWired) {
         // Same native Target frame/view; the alpha plane and its graph hash are captured for the timing stage and the publication recheck.
         const mn::HostFrameAcquirer::MaskFrame mf =
-            _acq->acquireMask(af.meta, frame, view, _frameBuffer, vj.maskFloats, vj.targetMask.data() + static_cast<std::size_t>(idx) * ma::kFastTimingMaskBytes);
+            acq.acquireMask(af.meta, frame, view, _frameBuffer, vj.maskFloats, vj.targetMask.data() + static_cast<std::size_t>(idx) * ma::kFastTimingMaskBytes);
         vj.maskHash.push_back(mf.hash);
       }
       viewProgress(0.4 * static_cast<double>(scount + idx + 1) / total);
     }
-
 
     // ---- whole range captured for this view: solve --------------------------------------------------------------
     progressMessage("Preparing the solve");
@@ -859,7 +858,6 @@ private:
   std::atomic<unsigned> _percent{0};
   std::size_t _viewCount = 1, _viewIndex = 0;
   mutable std::atomic<bool> _analyzing{false};
-  std::unique_ptr<mn::HostFrameAcquirer> _acq;
   mn::HostTimers _timers;
   double _solveSeconds = 0, _witnessSeconds = 0, _encodeSeconds = 0;
   unsigned _repFrames[2] = {0, 0};
