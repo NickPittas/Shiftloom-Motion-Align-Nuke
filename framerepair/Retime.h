@@ -1,6 +1,6 @@
 #pragma once
 #include "framerepair/Rife.h"
-#include <cmath>
+#include <chrono>
 #include <mutex>
 #include <stdexcept>
 namespace shiftloom::fr {
@@ -15,10 +15,12 @@ inline Image retime(Image a, Image b, double phase,
       if (p[3] != 1)
         for (int c = 0; c < 3; c++)
           p[c] = p[3] > 0 ? p[c] / p[3] : 0;
-  static std::mutex gpu;
-  std::unique_lock<std::mutex> lock(gpu);
-  if (cancel())
-    throw std::runtime_error("Retime cancelled");
+  static std::timed_mutex gpu;
+  std::unique_lock<std::timed_mutex> lock(gpu, std::defer_lock);
+  do {
+    if (cancel())
+      throw Error(ErrorKind::Cancelled, "Retime cancelled");
+  } while (!lock.try_lock_for(std::chrono::milliseconds(25)));
   auto session = RifeSession::open({{}, worker}, Backend::Cuda, cancel);
   auto out = session->interpolate(a, b, phase, cancel);
   session->shutdownChecked(cancel);

@@ -141,7 +141,7 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err PluginDataEntryFunction2(
 SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
                                          PF_OutData *out, PF_ParamDef *[],
                                          PF_LayerDef *, void *extra) {
-  return renderGuard(out, [&]() -> PF_Err {
+  try {
     switch (cmd) {
     case PF_Cmd_GLOBAL_SETUP:
       out->my_version = ae::kEffectVersion;
@@ -158,5 +158,16 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
       break;
     }
     return PF_Err_NONE;
-  });
+  } catch (const fr::Error &e) {
+    if (e.kind() == fr::ErrorKind::Cancelled)
+      return PF_Interrupt_CANCEL;
+    setMessage(out, std::string("Shiftloom RIFE Retimer: ") + e.what());
+  } catch (const std::bad_alloc &) {
+    return PF_Err_OUT_OF_MEMORY;
+  } catch (const std::exception &e) {
+    setMessage(out, std::string("Shiftloom RIFE Retimer: ") + e.what());
+  } catch (...) {
+    return PF_Err_INTERNAL_STRUCT_DAMAGED;
+  }
+  return PF_Err_INTERNAL_STRUCT_DAMAGED;
 }

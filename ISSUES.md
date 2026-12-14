@@ -1,13 +1,14 @@
 # Plug-in issues
 
 - [x] Dathomir Nuke 17.1 RIFE Retimer. Standalone half speed and Source 25.5 rendered. Motion Align exported 100 keys including manual 30 to 1 and fractional 50 to 44.66666667. Frame Repair exported donors 49 and 51 at frame 50. Saved script renders compared in build/storage-live/rt-measure.txt. Standalone Read → RIFE → Write rendered all 100 frames in 92 seconds. Compared against shot 46 in build/storage-live/rt23exr/comparison.txt. All 60 direct frames matched exactly. The 40 regenerated frames had mean absolute RGB error 1.55e-7, maximum 0.001685.
-- [ ] Kamino AE 2026 RIFE Retimer and Motion Align and Frame Repair exports. Built and installed all three effects and the Shiftloom ScriptUI panel. Native verification pending.
+- [ ] Kamino AE 2026 RIFE Retimer and Motion Align and Frame Repair exports. Built and installed all three effects and the Shiftloom ScriptUI panel. Observed standalone 49.5, repair 49/51 and undo, Motion Align export at native 24 fps with 1.000, 10.000 and 42.200 at comp frames 0, 10 and 50. Viewer pixels after remote disconnect and full curve count remain unverified. See build/storage-live/ae23/23-analysis-playback.txt.
+- [ ] AE preview stop produced five cancellation errors. Installed cancellation handling that returns PF_Interrupt_CANCEL and polls while queued. Recheck in AE after Kamino testing access returns.
 - [ ] Retime performance. Each new fractional render currently opens a worker. Dathomir shot 46 takes about 2.4 seconds per fractional frame.
 - [x] Dathomir normal Nuke profile installed. RIFE CUDA Analyze and Generate passed on shot 46.
 - [ ] AE Follow panel hidden-property error. Rebuilt with scriptable controls kept visible and conditional panel enablement. Verify in AE.
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
-- [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
-- [ ] Host-controlled framing remains open for AE Motion Align. Preserve existing matches.
+- [x] AE Motion Align Face RIFE passed the former shot 46 row 71 failure and created the retimer. Total uncertain match count was not measured.
+- [ ] AE Motion Align now uses Source framing for new sampled records and retains legacy framing on reopen. Confirm Viewer geometry on a connected desktop.
 - [ ] Windows folder persistence and shared After Effects preferences.
 - [ ] Safe clearing of disposable files remains open. The Face worker scratch directory was empty after the Linux run. Preserve results, media and active work.
 - [ ] Windows builds and native verification for Nuke and After Effects.
