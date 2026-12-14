@@ -167,7 +167,9 @@ public:
     if ((n == 0 || n == 1) && !_analyzing.load()) {
       std::string why;
       mn::RenderJob job;
-      std::shared_ptr<const mn::RecordState> st = recordNow(why);
+      // recipe is EARLY_STORE. Read the immutable render context here,
+      // never query the live UI knob while building a split input.
+      const auto st = mn::loadRecord(_recipe, why);
       if (st && lookup(*st, outputContext(), job)) {
         const unsigned k = (m > 0 && job.recipe->method == ma::FastMethod::DoubleWarp) ? 1u : 0u;
         scratch.setFrame(static_cast<double>(n == 0 ? job.recipe->targetFrame : job.recipe->donorFrame[k]));
@@ -210,7 +212,7 @@ public:
     }
     set_out_channels(info_.channels());
     if (!for_real && _analyzing.load()) return;
-    _state = recordNow(_stateWhy);
+    _state = mn::loadRecord(_recipe, _stateWhy);
     if (_state && !_analyzing.load()) {
       const auto view = _state->views.find(outputContext().view());
       if (view != _state->views.end()) {
@@ -250,7 +252,10 @@ public:
     mn::RenderJob job;
     if (!locate(*_state, outputContext(), job)) return;
     try {
-      if (_directRows) job.donor[0]->request(x, y, r, t, channels, count);
+      if (_directRows) {
+        if (!job.donor[0]) throw mn::HostAcquireError("Source disconnected during request.");
+        job.donor[0]->request(x, y, r, t, channels, count);
+      }
       else mn::requestRenderInputs(job, count);
     } catch (const std::exception& e) {
       reportRenderError(e.what());
@@ -263,6 +268,20 @@ public:
       reportRenderError(_stateWhy.empty() ? "analysis required" : _stateWhy.c_str());
       return;
     }
+    if (_directRows) {
+      // The exact donor context and geometry were checked in _validate.
+      // Avoid parsing, string allocations and graph lookups per scanline.
+      try {
+        Op* source = input(1);
+        Iop* donor = source ? source->iop() : nullptr;
+        if (!donor) throw mn::HostAcquireError("Source disconnected during render.");
+        donor->get(y, x, r, channels, out);
+      } catch (const std::exception& e) {
+        out.erase(channels);
+        reportRenderError(e.what());
+      }
+      return;
+    }
     mn::RenderJob job;
     std::string why;
     if (!locate(*_state, outputContext(), job, &why)) {
@@ -271,8 +290,7 @@ public:
       return;
     }
     try {
-      if (_directRows) job.donor[0]->get(y, x, r, channels, out);
-      else mn::renderNativeRow(job, y, x, r, channels, out, [this]() { return aborted(); });
+      mn::renderNativeRow(job, y, x, r, channels, out, [this]() { return aborted(); });
     } catch (const ma::Cancelled&) {
       return;  // aborted render: nothing is cached as a result
     } catch (const std::exception& e) {
