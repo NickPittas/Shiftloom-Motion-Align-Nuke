@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [ ] **Production blocker — Nuke Motion Align lacks RIFE CUDA interpolation.** Fast and Follow need GPU RIFE for frames between Source samples. Preserve exact whole-frame matches. Report unavailable CUDA or inference errors without silently substituting another renderer. Verify actual GPU interpolation on shot 46 in both modes and check saved playback after reopening.
+
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
 - [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
 - [ ] Host-controlled framing remains open for AE Motion Align. Preserve existing matches.
