@@ -60,6 +60,12 @@ namespace {
 
 constexpr std::size_t kQBytes = static_cast<std::size_t>(ma::kProxyWidth) * ma::kProxyHeight;
 
+std::uint64_t analysisAllowance() {
+  const std::uint64_t cap = Memory::max_usage(), used = Memory::current_usage();
+  return std::min<std::uint64_t>({Memory::total_ram_64() / 8, 1024ULL * 1024 * 1024,
+                                  cap > used ? (cap - used) / 2 : 0});
+}
+
 struct ViewJob {
   int view = 1;
   std::string viewName;
@@ -146,6 +152,14 @@ public:
   const char* Class() const override { return CLASS; }
   const char* node_help() const override { return HELP; }
 
+  void append(Hash& h) override {
+    Iop::append(h);
+    if (!_recipe.empty()) {
+      h.append(outputContext().frame());
+      enableVaryingOutputHash();
+    }
+  }
+
   // Delivery addresses a solved Target row and its corresponding Source donors.
   const OutputContext& inputContext(int n, int m, OutputContext& scratch) const override {
     scratch = outputContext();
@@ -193,7 +207,7 @@ public:
       info_.channels(out);
     }
     set_out_channels(info_.channels());
-    if (!for_real && (_rangeMode == 1 || _analyzing.load())) return;
+    if (!for_real && _analyzing.load()) return;
     _state = recordNow(_stateWhy);
     if (_state && !_analyzing.load()) {
       const auto view = _state->views.find(outputContext().view());
@@ -265,7 +279,7 @@ public:
     Tab_knob(f, "Motion Align");
     String_knob(f, &_status, "status", "Status");
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY);
-    PyScript_knob(f, "nukescripts.render_panel([nuke.thisNode()], False)\n", "analyze", "Analyze");
+    PyScript_knob(f, "node = nuke.thisNode()\ntarget = node.input(0)\nif target is not None and node.input(1) is not None:\n    nuke.execute(node, target.firstFrame(), target.lastFrame(), 1)\nelse:\n    node['status'].setValue('Connect Target and Source before analysing.')\n", "analyze", "Analyze");
     Button(f, "abort", "Abort");
     Bool_knob(f, &_detectCuts, "detect_cuts", "Detect cuts");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
@@ -293,7 +307,7 @@ public:
   int knob_changed(Knob* k) override {
     if (k == &Knob::showPanel && !_analyzing.load() && refreshStatusFromRecord()) return 1;  // Status rebuilt from the saved record
     if (k && std::string(k->name()) == "abort") {
-      _cancel.store(true);
+      owner()._cancelEpoch.fetch_add(1);
       // Job-local cancellation. Op::abort() would abort unrelated trees.
       return 1;
     }
@@ -309,6 +323,7 @@ public:
   void beginExecuting() override {
     Executable::beginExecuting();
     _cancel.store(false);
+    _startEpoch = owner()._cancelEpoch.load();
     _ended = false;  // a new execution: the cancel/failure terminal state of a previous one no longer applies
     _views.clear();
     _readyText.clear();
@@ -325,16 +340,20 @@ public:
       } catch (const std::exception& e) { _startError = e.what(); }
     }
     _acq.reset();
-    _acq.reset(new mn::HostFrameAcquirer(this, [this]() { return _cancel.load(); }));
+    _acq.reset(new mn::HostFrameAcquirer(this, [this]() { return stopRequested(); }));
     _timers = mn::HostTimers();
     _acq->setTimers(&_timers);
     _solveSeconds = _witnessSeconds = _encodeSeconds = 0;
     _repFrames[0] = _repFrames[1] = 0;
     _summaryDone = false;
     _lastFraction = 0.0;
-    _runDetectCuts = _detectCuts;  // the mode bound for this whole Analyze (later edits apply to the next one)
-    _runWholeFrames = _wholeFrames;
-    _runPairs = _pairs;
+    if (_startError.empty()) {
+      try {
+        _runDetectCuts = live<bool>("detect_cuts");
+        _runWholeFrames = live<bool>("whole_frames");
+        _runPairs = live<std::string>("pairs");
+      } catch (const std::exception& e) { _startError = e.what(); }
+    }
     _analyzing.store(true);
   }
 
@@ -350,7 +369,8 @@ public:
           std::string why;
           if (!mn::readRootColorBinding(this, now, why) || now.identity != _color.identity ||
               !DD::Image::root_real_fps || editVersionHash().value() != _revision ||
-              _pairs != _runPairs || _wholeFrames != _runWholeFrames || _detectCuts != _runDetectCuts)
+              live<std::string>("pairs") != _runPairs || live<bool>("whole_frames") != _runWholeFrames ||
+              live<bool>("detect_cuts") != _runDetectCuts)
             throw mn::HostAcquireError("Inputs or settings changed. Analyse again.");
           const auto fps = mn::hostFpsRational(static_cast<double>(DD::Image::root_real_fps()));
           if (fps.num != _fps.num || fps.den != _fps.den) throw mn::HostAcquireError("Frame rate changed. Analyse again.");
@@ -513,7 +533,20 @@ private:
     _frameBuffer = std::vector<float>();
   }
 
-  bool cancelled() const { return _cancel.load() || aborted(); }
+  MotionAlignNuke& owner() const {
+    // The NDK routes knob_changed to the first Op, even when Execute
+    // uses another Op for this node. Keep Abort scoped to that node.
+    return *static_cast<MotionAlignNuke*>(firstOp());
+  }
+
+  template<class T> T live(const char* name) const {
+    const Knob* k = owner().knob(name);
+    if (!k) throw mn::HostAcquireError(std::string("Missing setting: ") + name);
+    return k->get<T>(&outputContext());
+  }
+
+  bool stopRequested() const { return _cancel.load() || owner()._cancelEpoch.load() != _startEpoch; }
+  bool cancelled() const { return stopRequested() || aborted(); }
 
   // Monotonic: the bar never moves backwards (also across views).
   void emitFraction(double f) {
@@ -564,10 +597,7 @@ private:
         maskRasters = ma::checkedMul(ma::checkedMul(ma::checkedMul(static_cast<std::uint64_t>(mp.width), static_cast<std::uint64_t>(mp.height)), 4), 2);
       }
       const std::uint64_t need = ma::checkedAdd(ma::checkedAdd(ma::checkedAdd(retained, qBytes), ma::checkedAdd(maskBytes, maskRasters)), frameBytes);
-      const std::uint64_t physical = Memory::total_ram_64();
-      const std::uint64_t cap = Memory::max_usage(), used = Memory::current_usage();
-      const auto allowance = std::min<std::uint64_t>({physical / 8, 1024ULL * 1024 * 1024, cap > used ? (cap - used) / 2 : 0});
-      if (need > allowance)
+      if (need > analysisAllowance())
         throw mn::HostAcquireError("not enough memory for this analysis (" + std::to_string(need) + " bytes of analysis planes and frame buffer)");
       try {
         vj.targetQ.resize(static_cast<std::size_t>(ma::checkedMul(static_cast<std::uint64_t>(vj.targetRange.count()), kQBytes)));
@@ -640,6 +670,15 @@ private:
     ti.analysisIdentity = _color.identity;
     si.analysisIdentity = _color.identity;
     ma::FastSolveOptions opt;
+    // FastSolve checks its scratch peak separately from the input planes.
+    std::uint64_t planes = 0;
+    for (const auto& entry : _views) {
+      const auto& job = entry.second;
+      for (auto bytes : {job.targetQ.capacity(), job.sourceQ.capacity(), job.targetMask.capacity()})
+        planes = ma::checkedAdd(planes, bytes);
+    }
+    const auto budget = analysisAllowance();
+    opt.maxResidentBytes = planes < budget ? budget - planes : 0;
     opt.detectCuts = _runDetectCuts;
     opt.bestEffortTiming = true;  // Nuke always opts in: the timing stage runs for a single shot, for Keep whole Source frames, or (with cuts) when a guided mask frame exists
     opt.wholeSourceFrames = _runWholeFrames;  // before fastTimingStageActive / fastSolveWorkUnits below, so the progress total matches
@@ -780,6 +819,8 @@ private:
   bool _runDetectCuts = false;  // snapshot taken at beginExecuting
   bool _wholeFrames = false;     // saved knob "whole_frames": every Target frame becomes one whole Source frame
   bool _runWholeFrames = false;  // snapshot taken at beginExecuting
+  std::atomic<std::uint64_t> _cancelEpoch{0};
+  std::uint64_t _startEpoch = 0;
   std::atomic<bool> _cancel{false};
   mutable std::atomic<bool> _analyzing{false};
   std::unique_ptr<mn::HostFrameAcquirer> _acq;
