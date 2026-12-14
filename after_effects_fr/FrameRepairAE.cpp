@@ -821,11 +821,42 @@ A_Err renderCancelPoll(void* refcon, A_Boolean* cancelPB) {
   return A_Err_NONE;
 }
 
+struct ProjectPrecision {
+  AEGP_ProjectH project;
+  AEGP_WorldType world;
+};
+
+ProjectPrecision projectPrecision(Suites& s) {
+  const auto& suite = s.proj;
+  if (!suite) refuse("the project suite is unavailable");
+  A_long count = 0;
+  ck(suite->AEGP_GetNumProjects(&count), "AEGP_GetNumProjects");
+  if (count != 1) refuse("Frame Repair requires one open project");
+  AEGP_ProjectH project = nullptr;
+  ck(suite->AEGP_GetProjectByIndex(0, &project), "AEGP_GetProjectByIndex");
+  if (!project) refuse("the current project is unavailable");
+  AEGP_ProjBitDepth depth = AEGP_ProjBitDepth_NUM_VALID_DEPTHS;
+  ck(suite->AEGP_GetProjectBitDepth(project, &depth), "AEGP_GetProjectBitDepth");
+  switch (depth) {
+    case AEGP_ProjBitDepth_8: return {project, AEGP_WorldType_8};
+    case AEGP_ProjBitDepth_16: return {project, AEGP_WorldType_16};
+    case AEGP_ProjBitDepth_32: return {project, AEGP_WorldType_32};
+    default: refuse("unsupported project bit depth");
+  }
+}
+
+void checkProject(Suites& s, const ProjectPrecision& saved) {
+  const auto live = projectPrecision(s);
+  if (live.project != saved.project || live.world != saved.world)
+    refuse("Frame Repair: project or bit depth changed during processing.");
+}
+
 class UpstreamSource final : public fr::Source {
  public:
   // `cancel` is the transaction's progress flag. Null disables the poll.
-  UpstreamSource(Suites& s, AEGP_EffectRefH effect, const Timing& tm, const std::atomic<bool>* cancel, const AEGP_TimeStamp& stamp)
-      : s_(s), effect_(effect), tm_(tm), cancel_(cancel) {
+  UpstreamSource(Suites& s, AEGP_EffectRefH effect, const Timing& tm, const std::atomic<bool>* cancel, const AEGP_TimeStamp& stamp,
+                 AEGP_WorldType precision)
+      : s_(s), effect_(effect), tm_(tm), cancel_(cancel), precision_(precision) {
     static_assert(sizeof(stamp)<=sizeof(revision_));
     std::memcpy(&revision_, &stamp, sizeof(stamp));
   }
@@ -834,8 +865,8 @@ class UpstreamSource final : public fr::Source {
 
   std::size_t count() override { return static_cast<std::size_t>(tm_.count); }
 
-  // Full upstream of this effect at the requested native time, full scale, 32-bpc request (the host may return 8/16/32-bpc;
-  // frameFromReceipt reads whichever it returns). Every handle is disposed on every path, receipt before options.
+  // Full upstream of this effect at the requested native time, full scale and project depth.
+  // Reject substituted precision before conversion. Every handle is disposed on every path, receipt before options.
   fr::Frame read(std::size_t ordinal, const fr::Admit& admit) override {
     AEGP_LayerRenderOptionsH opts = nullptr;
     ck(s_.lro->AEGP_NewFromUpstreamOfEffect(g_pluginId, effect_, &opts), "AEGP_NewFromUpstreamOfEffect");
@@ -849,7 +880,7 @@ class UpstreamSource final : public fr::Source {
     ck(s_.lro->AEGP_SetTime(opts, toATime(captureTime(tm_, native))), "AEGP_SetTime");
     ck(s_.lro->AEGP_SetTimeStep(opts, toATime(tm_.frameDur)), "AEGP_SetTimeStep");
     ck(s_.lro->AEGP_SetDownsampleFactor(opts, 1, 1), "AEGP_SetDownsampleFactor");
-    ck(s_.lro->AEGP_SetWorldType(opts, AEGP_WorldType_32), "AEGP_SetWorldType(32)");
+    ck(s_.lro->AEGP_SetWorldType(opts, precision_), "AEGP_SetWorldType");
 
     // Explicit supervised action only (Analyse/Generate). The synchronous call is the documented route for a user-requested
     // operation. The host polls renderCancelPoll during the render. A cancel is raised as fr::Error(Cancelled), so no publish
@@ -888,6 +919,7 @@ class UpstreamSource final : public fr::Source {
     if (!s_.aegpWorld) refuse("Frame Repair: the AEGP World Suite is unavailable in this After Effects build.");
     AEGP_WorldType type = AEGP_WorldType_NONE;
     ck(s_.aegpWorld->AEGP_GetType(world, &type), "AEGP_GetType");
+    if (type != precision_) refuse("Frame Repair: Source receipt depth differs from project depth.");
     A_long W = 0, H = 0;
     ck(s_.aegpWorld->AEGP_GetSize(world, &W, &H), "AEGP_GetSize");
     A_u_long rowbytes = 0;
@@ -944,6 +976,7 @@ class UpstreamSource final : public fr::Source {
   AEGP_EffectRefH effect_;
   const Timing& tm_;
   const std::atomic<bool>* cancel_;
+  const AEGP_WorldType precision_;
 };
 
 // ======================================================================================================================
@@ -1220,10 +1253,12 @@ void analyseTransaction(PF_InData* in, PF_OutData* out) {
   const std::vector<A_Time> before = readMarkerStarts(s, inst.layer);
 
   if (!s.render) refuse("Frame Repair: render timestamps unavailable.");
+  const auto precision = projectPrecision(s);
   AEGP_TimeStamp capturedAt{};
   ck(s.render->AEGP_GetCurrentTimestamp(&capturedAt), "AEGP_GetCurrentTimestamp(Analyse)");
   const auto engine=currentEngine(in);
   auto revalidate=[&](bool first) {
+    checkProject(s, precision);
     if (first) {
       AEGP_TimeStamp now{};
       ck(s.render->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(Analyse)");
@@ -1232,7 +1267,7 @@ void analyseTransaction(PF_InData* in, PF_OutData* out) {
     if (currentEngine(in)!=engine) refuse("Frame Repair: engine changed during Analyse.");
   };
   ProgressJob job(s);
-  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt);
+  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt, precision.world);
   fr::AnalyseOptions opts;
   opts.engine = engine;
   opts.analysisWidth = 480;
@@ -1610,6 +1645,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   });
 
   if (!s.render) refuse("the render timestamp suite is unavailable");
+  const auto precision = projectPrecision(s);
   AEGP_TimeStamp capturedAt{};
   ck(s.render->AEGP_GetCurrentTimestamp(&capturedAt), "AEGP_GetCurrentTimestamp(Generate)");
   const Timing tm = readTiming(s, inst.layer);
@@ -1636,7 +1672,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   go.rife.workerScript = rifeWorkerPath();
 
   ProgressJob job(s, true);
-  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt);
+  UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt, precision.world);
   st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
   // Reserve the entire publication before detection, including unresolved rows.
   // The binary manifest, its hex representation and the replacement AE handle
@@ -1720,6 +1756,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   cb.maskConnected = [] { return false; };
   cb.cancelled = [&] {
     if (job.pollCancel()) return true;
+    checkProject(s, precision);
     AEGP_TimeStamp now{};
     ck(s.render->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(publication)");
     if (std::memcmp(&capturedAt, &now, sizeof now) != 0)
@@ -1729,6 +1766,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   // Marker edits need not affect rendered pixels. Check them independently
   // after the last dialog pump on each side of the durable rename.
   const auto confirmLive = [&] {
+    checkProject(s, precision);
     if (currentEngineSettings(in) != snap.settings || !sameTiming(readTiming(s, inst.layer), tm) ||
         !sameStarts(readMarkerStarts(s, inst.layer), starts))
       throw st::StoreError(st::Code::InputsChanged, "Frame Repair inputs or markers changed. Generate again.");
