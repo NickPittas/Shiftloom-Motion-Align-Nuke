@@ -639,32 +639,24 @@ private:
 const char* backendLabel(Backend backend) { return backend == Backend::Cuda ? "cuda" : "cpu"; }
 
 fs::path defaultDataDir() {
-  const fs::path override_ = envPath("SHIFTLOOM_DATA_DIR");
-  if (!override_.empty()) return override_;
-  auto home = [] {
+  // The host may have inherited the editor's environment. Never discover
+  // interpreters, model files or measured profiles via the editor.
+  fs::path dir = envPath("SHIFTLOOM_PLUGIN_RUNTIME");
+  if (dir.empty()) {
 #ifdef _WIN32
-    fs::path h = envPath("USERPROFILE");
-    if (h.empty()) h = envPath("HOME");
+    dir = envPath("LOCALAPPDATA");
 #else
-    fs::path h = envPath("HOME");
-    if (h.empty()) h = envPath("USERPROFILE");
+    dir = envPath("XDG_DATA_HOME");
+    if (dir.empty()) {
+      dir = envPath("HOME");
+      if (!dir.empty()) dir /= ".local/share";
+    }
 #endif
-    return h.empty() ? fs::path(".") : h;
-  };
-#ifdef _WIN32
-  fs::path base = envPath("APPDATA");
-  if (base.empty()) base = home() / "AppData" / "Roaming";
-  return base / "Shiftloom";
-#else
-  fs::path base = envPath("XDG_DATA_HOME");
-  if (base.empty()) base = home() / ".local/share";
-  const fs::path dir = base / "Shiftloom", legacy = base / "shiftloom";
-  std::error_code ec;
-  // PluginResults alone can create the capitalized directory before RIFE is provisioned.
-  if (!fs::is_regular_file(dir / "python/rife/manifest.json", ec) &&
-      fs::is_regular_file(legacy / "python/rife/manifest.json", ec)) return legacy;
-  return !fs::exists(dir, ec) && fs::is_directory(legacy, ec) ? legacy : dir;
-#endif
+    if (!dir.empty()) dir /= "ShiftloomPlugins/runtime";
+  }
+  if (!dir.is_absolute())
+    throw engine("Set SHIFTLOOM_PLUGIN_RUNTIME to the absolute plug-in runtime directory");
+  return dir;
 }
 
 RifeProfile loadRifeProfile(const fs::path& dataDir, Backend backend) {

@@ -9,7 +9,7 @@
 
 namespace shiftloom::ma::perf {
 
-// UTF-8 paths. An empty dataDir means the client's own default (SHIFTLOOM_DATA_DIR, else the app's data folder);
+// UTF-8 paths. An empty dataDir means the client's own default (SHIFTLOOM_PLUGIN_RUNTIME, else the per-user plug-in runtime);
 // workerScript is the packaged tools/rife_worker.py.
 RifeFactory makeRifeFactory(const std::string& dataDir, const std::string& workerScript);
 

@@ -1,5 +1,5 @@
-// Strict RIFE client (R3.1 §3.7): the app's pinned tools/rife_worker.py under
-// the app's schema-2 profile. Shared by Frame Repair (T11) and the Motion Align
+// Strict RIFE client (R3.1 §3.7): the packaged framerepair/rife_worker.py under
+// a matching schema-2 profile. Shared by Frame Repair (T11) and the Motion Align
 // fractional sampling (T13). No fallback of any kind.
 //
 // Every open re-reads <data dir>/rife-profiles/<cpu|cuda>.json and re-verifies
@@ -22,13 +22,13 @@ namespace shiftloom::fr {
 enum class Backend : std::uint8_t { Cpu, Cuda };
 const char* backendLabel(Backend backend);  // "cpu", "cuda"
 
-// SHIFTLOOM_DATA_DIR, else the app's per-user data folder.
+// SHIFTLOOM_PLUGIN_RUNTIME, else the per-user ShiftloomPlugins/runtime folder.
 std::filesystem::path defaultDataDir();
 
 struct RifeConfig {
   // Empty: defaultDataDir(). Holds python/rife and rife-profiles.
   std::filesystem::path dataDir;
-  // The app's tools/rife_worker.py, supplied by the host/package. Required.
+  // The plug-in's rife_worker.py, supplied by the host/package. Required.
   std::filesystem::path workerScript;
 };
 

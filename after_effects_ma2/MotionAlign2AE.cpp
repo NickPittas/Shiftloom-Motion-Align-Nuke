@@ -58,6 +58,7 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include "engine/perf/RifeBinding.h"
 #include "engine/perf/Sampling.h"
 #include "engine/perf/Timing.h"
+#include "framerepair/Rife.h"
 #include "store/ResultStore.h"
 
 namespace ma = shiftloom::ma;
@@ -390,12 +391,6 @@ PF_Err arbCallback(PF_InData* in, PF_OutData* out, void* extra) {
 // ======================================================================================================================
 std::string g_resultsChoice;  // the per-user results root, shown read-only (the popup's single choice)
 
-std::string dataDirectory() {
-  const char* env = std::getenv("SHIFTLOOM_DATA_DIR");
-  if (env && *env) return env;
-  const char* local = std::getenv("LOCALAPPDATA");
-  return std::string(local ? local : "") + "\\Shiftloom";
-}
 // Worker tools resolve beside the installed ShiftloomMotionAlign2AE.aex: packaging stages tools/ next to it
 // (rife_worker.py, motion_align_face.py, motion-align-face-lock.txt; cmake/AfterEffectsMotionAlign2.cmake).
 // No environment, cwd, host-executable or build-tree fallback. When the module cannot be located, the result is
@@ -1728,7 +1723,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // instead of composing cwd-relative or drive-root paths: the dependent routes refuse with their own named
   // missing-worker errors (Face.cpp worker/lock checks, framerepair/Rife.cpp worker-script check).
   const std::string tools = toolsDirectory();
-  if (!tools.empty()) request.face = perf::appFaceProvision(dataDirectory(), tools, tempDirectory());
+  if (opt.followPerformance && !tools.empty())
+    request.face = perf::appFaceProvision(shiftloom::fr::defaultDataDir().u8string(), tools, tempDirectory());
 
   // Reserve the last quarter for independent input verification and the switch.
   constexpr std::uint64_t total = 10000;
@@ -1757,7 +1753,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   hooks.identity = &identity;
   hooks.slots = &slots;
   if (request.sampleFast)
-    hooks.rife = perf::makeRifeFactory(dataDirectory(), tools.empty() ? std::string() : tools + "\\rife_worker.py");
+    hooks.rife = perf::makeRifeFactory({}, tools.empty() ? std::string() : tools + "\\rife_worker.py");
   // Cancellation and progress hooks stay pure host-free atomics: solver threads may call them and they never
   // touch the host. Host dialog pumping runs only through callerCheckpoint, invoked synchronously on the
   // thread that entered analyse(); the dispatcher retains any thrown checkpoint exception and surfaces

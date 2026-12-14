@@ -17,3 +17,13 @@ The current development builds of Motion Align 2 and Frame Repair still need ver
 ## Releases
 
 Published packages belong in **Releases**. Check the host, platform and version there before installing. Older OpenFX packages are affected by the warning above.
+
+## Optional plug-in runtimes
+
+The development package runs independently of the Shiftloom editor. It never starts the editor or connects to an editor service. The native Nuke build currently exposes the Fast matcher only. The following setup is for the Windows After Effects development effects.
+
+From the staged AfterEffects directory, use a separate 64-bit CPython 3.12.9 installation. Run `python -I runtime/setup.py face` for Follow Performance or `python -I runtime/setup.py rife` to stage the RIFE model and dependencies. These explicit setup commands download files. Neither runs when loading a plug-in or rendering. Keep the interpreter installed for the private virtual environments.
+
+The default location is `%LOCALAPPDATA%/ShiftloomPlugins/runtime` on Windows and `$XDG_DATA_HOME/ShiftloomPlugins/runtime` on Linux (defaulting to `~/.local/share/ShiftloomPlugins/runtime`). An absolute `SHIFTLOOM_PLUGIN_RUNTIME` overrides it for both setup and host processes. Use a new directory for a fresh installation. Setup refuses to overwrite an existing runtime.
+
+RIFE also needs a measured, approved `rife-profiles/cpu.json` or `rife-profiles/cuda.json` in that directory for the packaged worker and runtime. Setup does not create or copy qualification records. Without a matching record the selected backend remains unavailable. The development builds still require clean-machine provisioning and in-host verification.

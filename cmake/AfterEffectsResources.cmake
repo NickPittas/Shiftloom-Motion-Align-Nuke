@@ -15,7 +15,7 @@
 
 include_guard(GLOBAL)
 
-set(SHIFTLOOM_AE_TOOLS_DIR "" CACHE PATH
+set(SHIFTLOOM_AE_TOOLS_DIR "${CMAKE_CURRENT_LIST_DIR}/../runtime" CACHE PATH
   "Directory with motion_align_face.py and motion-align-face-lock.txt for Motion Align 2. Empty = no staging (compile-only).")
 
 # shiftloom_ae_set_output_dirs(<target> <aex_dir>)
@@ -46,6 +46,21 @@ function(shiftloom_ae_stage_tools target aex_dir)
     message(FATAL_ERROR
       "${target}: SHIFTLOOM_AE_TOOLS_DIR is not a directory: ${SHIFTLOOM_AE_TOOLS_DIR}")
   endif()
+  # Only the installer reads setup assets. Never install dependencies on host load.
+  if(NOT TARGET shiftloom_runtime_setup)
+    set(_setup_outputs)
+    foreach(_file setup.py rife_setup.py rife-runtime-lock.txt motion_align_face.py motion-align-face-lock.txt)
+      set(_input "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../runtime/${_file}")
+      set(_output "${aex_dir}/runtime/${_file}")
+      add_custom_command(OUTPUT "${_output}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${aex_dir}/runtime"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_input}" "${_output}"
+        DEPENDS "${_input}" VERBATIM)
+      list(APPEND _setup_outputs "${_output}")
+    endforeach()
+    add_custom_target(shiftloom_runtime_setup DEPENDS ${_setup_outputs})
+  endif()
+  add_dependencies(${target} shiftloom_runtime_setup)
   set(_outputs)
   foreach(_script IN LISTS _scripts)
     get_filename_component(_src_name "${_script}" NAME)
