@@ -187,6 +187,8 @@ class Dock(W.QScrollArea):
         else:
             row(main, "Engine", engine, None, self.control("protectCuts", "Protect cuts"))
             row(main, self.command("Analyze", "analyse"), self.command("Generate", "generate", "main"))
+        if node.knob("generate") or node.knob("follow_performance"):
+            main.addWidget(self.action("Create RIFE Retimer", self.create_retimer))
         self.status = label(wrap=True)
         main.addWidget(self.status)
         self.message = label(wrap=True)
@@ -227,6 +229,56 @@ class Dock(W.QScrollArea):
             self.command("Clear memory cache", "clearMotionCache") if self.motion else None)
         layout.addStretch()
         self.setWidget(body)
+
+    def create_retimer(self):
+        self.sync()
+        owner = self.node
+        source = owner.input(1 if self.motion else 0)
+        if source is None:
+            raise ValueError("Connect Source first.")
+        if self.motion:
+            if not self.rows:
+                raise ValueError("Analyze first.")
+            lo, hi = self.output_range()
+            if hi < lo or hi - lo > 1000000:
+                raise ValueError("Check the output range.")
+            first, last = self.strip.lo, self.strip.hi
+            width = hi - lo
+            times = [(f, self.strip.mapping[first + ((f-lo)*(last-first)+width//2)//width if width else first])
+                     for f in range(lo, hi+1)]
+        else:
+            runs = groups(frames(owner["frames"].getText()))
+            if not runs:
+                raise ValueError("Analyze or enter frames first.")
+            if any(a <= source.firstFrame() or b >= source.lastFrame() for a, b in runs):
+                raise ValueError("Each repair needs a good frame on both sides.")
+        with (nuke.toNode(owner.fullName().rsplit(".", 1)[0]) if "." in owner.fullName() else nuke.root()):
+            nuke.Undo.begin("Create RIFE Retimer")
+            try:
+                node = nuke.nodes.ShiftloomRetime(inputs=[source], xpos=owner.xpos()+150, ypos=owner.ypos())
+                node["mode"].setValue(1 if self.motion else 2)
+                if self.motion:
+                    node["first"].setValue(lo)
+                    node["last"].setValue(hi)
+                    node["useRange"].setValue(True)
+                    curve = node["sourceFrame"]
+                    curve.setAnimated()
+                    for frame, at in times:
+                        curve.setValueAt(at, frame)
+                else:
+                    for key, offset in (("before", -1), ("after", 1)):
+                        curve = node[key]
+                        curve.setAnimated()
+                        for a, b in runs:
+                            curve.setValueAt((a if offset < 0 else b) + offset, a)
+                        anim = curve.animation(0)
+                        anim.changeInterpolation(anim.keys(), nuke.CONSTANT)
+                node.showControlPanel()
+            except Exception:
+                nuke.Undo.cancel()
+                raise
+            else:
+                nuke.Undo.end()
 
     def change(self, remove):
         a, b = self.a.value(), self.b.value()
@@ -301,11 +353,12 @@ class Dock(W.QScrollArea):
                 _, start, end, view = line.split(" ", 3)
                 source = int(start), int(end)
                 continue
-            index, t, a, b, method, flag = line.split()
+            index, t, a, b, method, flag, fraction = line.split()
             if int(index) != active_view:
                 continue
             self.source = source
             donors = (int(a),) if a == b else (int(a), int(b))
+            self.strip.mapping[int(t)] = int(a) + (int(b) - int(a)) * float(fraction)
             rows.setdefault(int(t), (donors, method, flag == "0"))
         if not rows:
             raise ValueError("No saved mapping for this view.")
@@ -353,8 +406,6 @@ class Dock(W.QScrollArea):
             self.record = record
             self.message.hide()
             self.rows = self.read_rows(record, active_view)
-            if self.motion:
-                self.strip.mapping = {f: sum(d) / len(d) for f, (d, _, _) in self.rows.items()}
         requested = set() if self.motion else frames(n["frames"].getText())
         self.strip.colors = {
             f: (GOLD if m == "Manual" else BLUE if m in ("Warp", "RIFE", "FFmpeg") or len(d) > 1 else SEA)

@@ -549,6 +549,9 @@ void restoreFollow(ViewRecord &v, Rational fps) {
                 "Invalid interpolation slot geometry.");
         r.method = FastMethod::DoubleWarp; // request both donors for live identity checks
         r.donorIndex[0] = slot.lo;
+        double fraction;
+        std::memcpy(&fraction, &slot.fractionBits, sizeof fraction);
+        r.blendWeight = 1.0 - fraction;
         r.donorIndex[1] = slot.hi;
         const auto file = destination / ("slot-" + std::to_string(row.index) + ".rgba");
         v.samples.emplace(r.targetFrame, ViewRecord::SampleFile{file.u8string(), slot.payloadSha256});

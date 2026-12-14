@@ -86,6 +86,7 @@ struct Staging final : fr::Sink {
   void discard() noexcept override { snapshot.outputs.clear(); }
 };
 } // namespace
+std::filesystem::path retimeWorker() { return modulePath() / "tools" / "rife_worker.py"; }
 
 std::string generateRepairs(RepairSource &source, const fr::Requests &requests, fr::Engine engine, bool protect,
                             const std::string &folder, const std::string &color, fr::Job &job, std::string &message) {

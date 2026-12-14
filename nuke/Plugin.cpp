@@ -1,3 +1,4 @@
+#include <iomanip>
 // ShiftloomMotionAlign: Nuke 17.1 operator registration, knobs, the Executable Analyze lifecycle and the native render
 // path (fast-host-r3 T3; plan R6 sec. 7 binding SDK contract; NDK addendum r2 sec. 2).
 //
@@ -433,7 +434,8 @@ public:
                 view.sampled ? (view.ffmpeg ? "FFmpeg" : "RIFE") : "Warp";
             rows << entry.first << ' ' << r.targetFrame << ' ' << r.donorFrame[0] << ' '
                  << (r.method == ma::FastMethod::DoubleWarp ? r.donorFrame[1] : r.donorFrame[0])
-                 << ' ' << method << ' ' << r.flagged << '\n';
+                 << ' ' << method << ' ' << r.flagged << ' ' << std::setprecision(17)
+                 << (r.method == ma::FastMethod::DoubleWarp ? 1.0 - r.blendWeight : 0.0) << '\n';
           }
         }
       }

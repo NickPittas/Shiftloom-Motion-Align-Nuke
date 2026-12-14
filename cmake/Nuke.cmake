@@ -49,8 +49,19 @@ if(SHIFTLOOM_BUILD_FR_CORE)
 endif()
 
 if(TARGET shiftloom_fr_core AND TARGET shiftloom_store)
-  target_sources(ShiftloomMotionAlignNuke17_1 PRIVATE nuke/RepairResults.cpp)
+  target_sources(ShiftloomMotionAlignNuke17_1 PRIVATE nuke/RepairResults.cpp nuke/Retime.cpp)
   target_compile_definitions(ShiftloomMotionAlignNuke17_1 PRIVATE SHIFTLOOM_NUKE_REPAIR_RESULTS)
+  if(UNIX AND NOT APPLE)
+    set_property(TARGET ShiftloomMotionAlignNuke17_1 APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/nuke/menu.py")
+    foreach(_node ShiftloomMotionAlign ShiftloomFrameRepairNDK ShiftloomRetime)
+      add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:ShiftloomMotionAlignNuke17_1>"
+          "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/${_node}.so" VERBATIM)
+    endforeach()
+    add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/nuke/menu.py"
+        "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/menu.py" VERBATIM)
+  endif()
   target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_store)
   add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools"
