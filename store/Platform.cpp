@@ -154,7 +154,7 @@ std::string defaultResultsRoot() {
 #endif
   if (base.empty() || !base.is_absolute())
     throw StoreError(Code::Io, "result store: no per-user data folder (LOCALAPPDATA / XDG_DATA_HOME / HOME)");
-  return (base / "Shiftloom" / "PluginResults").u8string();
+  return (base / "ShiftloomPlugins" / "results").u8string();
 }
 
 }  // namespace shiftloom::store

@@ -27,3 +27,5 @@ From the staged AfterEffects directory, use a separate 64-bit CPython 3.12.9 ins
 The default location is `%LOCALAPPDATA%/ShiftloomPlugins/runtime` on Windows and `$XDG_DATA_HOME/ShiftloomPlugins/runtime` on Linux (defaulting to `~/.local/share/ShiftloomPlugins/runtime`). An absolute `SHIFTLOOM_PLUGIN_RUNTIME` overrides it for both setup and host processes. Use a new directory for a fresh installation. Setup refuses to overwrite an existing runtime.
 
 RIFE also needs a measured, approved `rife-profiles/cpu.json` or `rife-profiles/cuda.json` in that directory for the packaged worker and runtime. Setup does not create or copy qualification records. Without a matching record the selected backend remains unavailable. The development builds still require clean-machine provisioning and in-host verification.
+
+New saved effects use the per-user `ShiftloomPlugins/results` directory under the same OS data location. Changing the runtime directory has no effect on saved results. Existing projects continue to read the exact directory stored with each generation. No files are moved or deleted.

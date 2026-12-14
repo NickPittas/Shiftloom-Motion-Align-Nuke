@@ -195,7 +195,7 @@ struct RenderResult {
 RenderResult verifyForRender(const Manifest& active, std::int64_t frame, const std::string& view, bool maskConnected,
                              const InputReader& reader);
 
-// Per-user results root: %LOCALAPPDATA%\Shiftloom\PluginResults or $XDG_DATA_HOME/Shiftloom/PluginResults
+// Per-user results root: %LOCALAPPDATA%\ShiftloomPlugins\results or $XDG_DATA_HOME/ShiftloomPlugins/results
 // (~/.local/share when unset).
 std::string defaultResultsRoot();
 
