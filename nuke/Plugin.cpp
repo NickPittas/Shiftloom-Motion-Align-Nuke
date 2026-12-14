@@ -852,14 +852,16 @@ private:
       if (fresh.maskConnected() != vj.maskWired) throw mn::HostAcquireError("The Match mask connection changed during analysis.");
       if (vj.maskWired) {
         if (vj.maskFrames.size() != vj.target.frames.size()) throw mn::HostAcquireError("The Match mask capture is incomplete.");
-        const auto bytes = ma::checkedAdd(ma::kFastTimingMaskBytes, ma::checkedMul(vj.maskFloats, 2 * sizeof(float)));
-        if (bytes > analysisAllowance()) throw mn::HostAcquireError("Insufficient memory to recheck the Match mask.");
-        std::vector<float> raster;
-        raster.reserve(vj.maskFloats);
-        std::vector<std::uint8_t> plane(ma::kFastTimingMaskBytes);
+        std::vector<float> row;
         for (std::size_t i = 0; i < vj.target.frames.size(); ++i) {
           const auto& saved = vj.maskFrames[i];
-          const auto mf = fresh.acquireMask(vj.targetMeta[i], vj.target.frames[i], vj.view, raster, vj.maskFloats, plane.data());
+          if (saved.width <= 0 || ma::checkedMul(saved.width, sizeof(float)) > analysisAllowance())
+            throw mn::HostAcquireError("Insufficient memory to recheck the Match mask.");
+          if (row.capacity() < static_cast<std::size_t>(saved.width)) {
+            std::vector<float>().swap(row);
+            row.reserve(saved.width);
+          }
+          const auto mf = fresh.acquireMask(vj.targetMeta[i], vj.target.frames[i], vj.view, row, vj.maskFloats, nullptr);
           if (!mf.haveHash || mf.hash != saved.hash || mf.hasAlpha != saved.hasAlpha ||
               mf.width != saved.width || mf.height != saved.height || mf.alphaDigest != saved.alphaDigest)
             throw mn::HostAcquireError("The Match mask changed at Target frame " + std::to_string(vj.target.frames[i]) + " during analysis.");

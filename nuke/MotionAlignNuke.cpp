@@ -260,7 +260,7 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::probeMask(std::int64_t frame, in
 
 HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm, std::int64_t frame, int view, std::vector<float>& buf, std::uint64_t maxFloats, std::uint8_t* plane) {
   using namespace DD::Image;
-  if (!plane) throw HostAcquireError("Match mask: no destination plane");
+
   ResetGuard guard{exec_};  // runs last, after the Interest below is gone
   Op* op = nullptr;
   Iop* iop = generateMaskIop(exec_, owner_, cancelled_, frame, view, op);
@@ -284,53 +284,55 @@ HostFrameAcquirer::MaskFrame HostFrameAcquirer::acquireMask(const FrameMeta& tm,
   } catch (const std::exception& e) {
     throw HostAcquireError(at + ": the Match mask does not fit the Target (" + e.what() + "); put the mask in the Target format");
   }
-  std::memset(plane, 0, kProxyWidth * kProxyHeight);
+  if (plane) std::memset(plane, 0, kProxyWidth * kProxyHeight);
   if (!mf.hasAlpha) return mf;  // no alpha: unguided, nothing to read
   const std::int64_t w = mm.format[2], h = mm.format[3];
   if (w > std::numeric_limits<int>::max() / 4 || h > std::numeric_limits<int>::max() / 4) throw HostAcquireError(at + ": the Match mask extent exceeds the supported range");
   const std::uint64_t floats = checkedMul(static_cast<std::uint64_t>(w), static_cast<std::uint64_t>(h));
   try {
-    if (floats > maxFloats || floats > buf.capacity()) throw HostAcquireError(at + ": mask exceeds the reserved dimensions");
-    buf.assign(static_cast<std::size_t>(floats), 0.0f);
+    const auto needed = plane ? floats : static_cast<std::uint64_t>(w);
+    if (floats > maxFloats || needed > buf.capacity()) throw HostAcquireError(at + ": mask exceeds the reserved dimensions");
+    buf.assign(static_cast<std::size_t>(needed), 0.0f);
   } catch (const std::bad_alloc&) {
     throw HostAcquireError(at + ": not enough memory for the Match mask (" + std::to_string(checkedMul(floats, 4)) + " bytes)");
   }
   const Iop::Info& info = iop->info();
   const std::int64_t rl = std::max<std::int64_t>(info.x(), 0), rb = std::max<std::int64_t>(info.y(), 0);
   const std::int64_t rr = std::min<std::int64_t>(info.r(), w), rt = std::min<std::int64_t>(info.t(), h);
-  if (rl < rr && rb < rt) {
-    const ChannelSet want(Chan_Alpha);
-    const int ix = static_cast<int>(rl), iy = static_cast<int>(rb), ir = static_cast<int>(rr), it = static_cast<int>(rt);
-    iop->request(ix, iy, ir, it, want, 1);
-    struct OptInterest {
-      DD::Image::Interest* p = nullptr;
-      ~OptInterest() { delete p; }
-    } interest;
-    interest.p = new Interest(*iop, ix, iy, ir, it, want, true);
-    interest.p->unlock();
-    for (std::int64_t y = rb; y < rt; ++y) {
-      if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
+  const bool covered = rl < rr && rb < rt;
+  const ChannelSet want(Chan_Alpha);
+  const int ix = static_cast<int>(rl), ir = static_cast<int>(rr);
+  std::unique_ptr<Interest> interest;
+  if (covered) {
+    iop->request(ix, static_cast<int>(rb), ir, static_cast<int>(rt), want, 1);
+    interest.reset(new Interest(*iop, ix, static_cast<int>(rb), ir, static_cast<int>(rt), want, true));
+    interest->unlock();
+  }
+  Sha256 alpha;
+  for (std::int64_t y = 0; y < h; ++y) {
+    if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
+    float* dst = buf.data() + (plane ? y * w : 0);
+    // The witness needs just one row. Include the same zero padding as capture.
+    if (!plane) std::fill_n(dst, w, 0.0f);
+    if (covered && y >= rb && y < rt) {
       if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error while reading");
       Row row(ix, ir);
       row.get(*iop, static_cast<int>(y), ix, ir, want);
       if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
       if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error while reading");
       const float* src = row[Chan_Alpha];
-      float* dst = buf.data() + static_cast<std::size_t>(y * w);
       for (std::int64_t x = rl; x < rr; ++x) {
         if (!std::isfinite(src[x])) throw HostAcquireError(at + ": the Match mask alpha is not finite");
         dst[x] = src[x];
       }
     }
+    alpha.update(dst, static_cast<std::size_t>(w) * sizeof(float));
   }
+  interest.reset();
   if (op->inErrorState() || op->hasError() || op->aborted()) throw HostAcquireError(at + ": the Match mask has an upstream error after reading");
-  bool nonFinite = false;
-  Sha256 alpha;
-  for (std::int64_t y = 0; y < h; ++y) {
-    if (owner_->aborted() || (cancelled_ && cancelled_())) throw Cancelled{};
-    alpha.update(buf.data() + y * w, static_cast<std::size_t>(w) * sizeof(float));
-  }
   mf.alphaDigest = alpha.finish();
+  if (!plane) return mf;
+  bool nonFinite = false;
   buildMaskPlane8(buf.data(), static_cast<int>(w), static_cast<int>(h), true, plane, nonFinite);
   if (nonFinite) throw HostAcquireError(at + ": the Match mask alpha is not finite");
   return mf;
@@ -468,7 +470,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
       throw HostAcquireError("host acquisition: not enough memory for one native frame (" + std::to_string(checkedMul(floats, 4)) + " bytes)");
     }
   }
-  std::vector<std::uint8_t> scratch(static_cast<std::size_t>(checkedMul(static_cast<std::uint64_t>(w), kBytesPerNativePixel)));
+  std::vector<std::uint8_t> scratch(fb ? 0 : static_cast<std::size_t>(checkedMul(static_cast<std::uint64_t>(w), kBytesPerNativePixel)));
 
   const int ix = static_cast<int>(rl), iy = static_cast<int>(rb), ir = static_cast<int>(rr), it = static_cast<int>(rt);
   const Clock::time_point tReq0 = Clock::now();
