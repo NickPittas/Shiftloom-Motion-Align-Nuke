@@ -423,8 +423,10 @@ std::string toolsDirectory() {
   return utf8FromWide(tools.wstring());
 }
 std::string tempDirectory() {
-  const char* env = std::getenv("TEMP");
-  return env ? std::string(env) : std::string();
+  std::error_code ec;
+  const auto dir = std::filesystem::temp_directory_path(ec);
+  if (ec || !dir.is_absolute()) refuse("Cannot locate a temporary directory for face analysis.");
+  return dir.u8string();
 }
 
 PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
@@ -1710,6 +1712,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   request.settings.wholeFrames = opt.sampling == ma2::kSamplingWhole ||
                                  (opt.sampling == ma2::kSamplingAuto && opt.keepWhole);
   request.settings.matchMask = false;
+  if (opt.followPerformance && opt.priority != ma2::kPriorityFace && opt.priority != ma2::kPriorityLips)
+    refuse("Choose Face or Lips before analysing performance.");
   request.settings.performance.priority = opt.priority == ma2::kPriorityLips ? perf::Priority::Lips : perf::Priority::Face;
   for (const auto& p : opt.pairs) request.settings.performance.anchors.push_back(perf::Anchor{p.first, p.second});
   if (opt.followPerformance && opt.holdEnabled) request.settings.performance.holdAfter = opt.holdFrame;
