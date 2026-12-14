@@ -138,6 +138,13 @@ class MotionAlignNuke : public Iop, Executable {
 public:
   explicit MotionAlignNuke(Node* node) : Iop(node), Executable(this) {}
 
+  // The execution clone snapshots the first Op's generation at job start.
+  // Undo may reattach the node, but cannot revive an earlier attempt.
+  void detach() override {
+    _lifetime->fetch_add(1);
+    Iop::detach();
+  }
+
   // Three visible node inputs; the third (Match mask) is optional (inputs from optional_input() up to minimum_inputs() are drawn optional).
   int minimum_inputs() const override { return 3; }
   int maximum_inputs() const override { return 3; }
