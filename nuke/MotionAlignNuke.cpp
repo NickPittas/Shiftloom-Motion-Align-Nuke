@@ -110,7 +110,7 @@ Rational exactPositiveRational(double value, const char* what) {
 // Flattened op input index -> role: 0 = Target, 1/2 = Source donor A/B (plan sec. 7.3). Anything else is rejected.
 void checkRoleAndIndex(const DD::Image::Op* owner, bool isTarget, int opInput, HostFrameAcquirer::Layout layout) {
   if (layout == HostFrameAcquirer::Layout::RepairSource) {
-    if (isTarget || opInput != 0 || owner->inputs() != 1)
+    if (isTarget || opInput != 0 || (owner->inputs() != 1 && owner->inputs() != 3))
       throw HostAcquireError("Frame Repair requires one Source input.");
     return;
   }
@@ -1207,10 +1207,7 @@ void readInputFrame(DD::Image::Iop& iop, const char* role, const FrameMeta& m, b
 // Include frames still in use after eviction, across views and nodes.
 // Reserve before allocating pixels. Never wait for another render to finish.
 std::atomic<std::uint64_t> renderBytes{0};
-struct PixelReservation {
-  std::uint64_t bytes = 0;
-  ~PixelReservation() { renderBytes.fetch_sub(bytes); }
-};
+
 
 struct FrameEntry {
   PixelReservation pixels;  // destroyed after the pictures
@@ -1546,4 +1543,32 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
   }
 }
 
+
+PixelReservation::~PixelReservation() { renderBytes.fetch_sub(bytes); }
+void PixelReservation::reserve(std::uint64_t n) {
+  if (bytes) throw HostAcquireError("Duplicate pixel reservation.");
+  reservePixels(*this, n);
+}
+
+FrameMeta repairInput(DD::Image::Iop& op, std::int64_t frame, Rational fps, int w, int h,
+                      std::vector<float>& rgba, const std::function<bool()>& cancel) {
+  if (op.outputContext().frame() != static_cast<double>(frame))
+    throw HostAcquireError("Wrong repair input time.");
+  FrameMeta m;
+  bool alpha = false;
+  describeInput(&op, "source", m, alpha);
+  if (op.format().x() || op.format().y() || m.format[2] != w || m.format[3] != h ||
+      m.bbox[0] < 0 || m.bbox[1] < 0 || m.bbox[2] > w || m.bbox[3] > h ||
+      op.outputContext().scale_x() != 1 || op.outputContext().scale_y() != 1 ||
+      frame < op.first_frame() || frame > op.last_frame())
+    throw HostAcquireError("Repair requires the original full scale Source format and range.");
+  const auto t = makeTiming({op.first_frame(), op.last_frame()}, frame, fps);
+  m.rangeFirst = t.rangeFirst;
+  m.rangeLast = t.rangeLast;
+  m.time = t.time;
+  m.timeOrigin = t.timeOrigin;
+  m.fps = t.fps;
+  readInputFrame(op, "source", m, alpha, rgba, cancel);
+  return m;
+}
 }  // namespace shiftloom::ma::nuke

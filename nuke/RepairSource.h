@@ -13,6 +13,7 @@ public:
   fr::Frame read(std::size_t ordinal, const fr::Admit &admit) override;
   Digest digest(std::size_t ordinal, const fr::Frame &) override;
   void verify();
+  const AcquiredFrame &evidence(size_t index) const { return evidence_.at(index); }
   fr::RepairMemory &budget() { return *budget_; }
 
 private:

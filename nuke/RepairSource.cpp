@@ -7,7 +7,7 @@
 namespace shiftloom::ma::nuke {
 namespace {
 fr::RepairMemory allowance(std::size_t frames) {
-  fr::RepairMemory budget(frames, analysisAllowance());
+  fr::RepairMemory budget(frames, analysisAllowance(), analysisAllowance);
   budget.retain((16ull << 20) + 4096ull * frames);
   return budget;
 }
@@ -24,7 +24,8 @@ RepairSource::RepairSource(DD::Image::Op *owner, int view, int first, Rational f
       view_(view), fps_(fps), revision_(revision), probe_(reader_.probe(0, first, view)) {
   const auto frames = probe_.range.count();
   if (first != probe_.range.first || frames < 1 || frames > 4096)
-    throw HostAcquireError("Analyse requires the first Source frame and a range of 1 to 4096 frames.");
+    throw HostAcquireError("Analyse requires the first Source frame and a "
+                           "range of 1 to 4096 frames.");
   budget_ = std::make_unique<fr::RepairMemory>(allowance(frames));
   evidence_.resize(frames);
 }
@@ -34,14 +35,14 @@ void RepairSource::check(const FrameMeta &m) {
     throw Cancelled{};
   const auto w = m.format[2], h = m.format[3];
   if (w != probe_.width || h != probe_.height || w <= 0 || h <= 0 || m.par.num != probe_.par.num ||
-      m.par.den != probe_.par.den || (!channels_.empty() && m.channels != channels_) || m.view.size() > 1024)
+      m.par.den != probe_.par.den || (!channels_.empty() && m.channels != channels_) || m.view.empty() ||
+      m.view.size() > 64 || m.bbox[0] < 0 || m.bbox[1] < 0 || m.bbox[2] > w || m.bbox[3] > h)
     throw HostAcquireError("Source format, pixel aspect or channels changed during Analyse.");
   if (w > 16777216 || h > 16777216)
     throw HostAcquireError("Unsupported Source dimensions.");
   channels_ = m.channels;
   const auto extra = overhead(w, h);
   budget_->admit(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 480, false, false, 0, extra);
-  allowance(count()).admit(static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), 480, false, false, 0, extra);
 }
 
 HostFrameRequest RepairSource::request(std::size_t ordinal) {

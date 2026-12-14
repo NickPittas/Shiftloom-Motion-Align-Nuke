@@ -58,8 +58,9 @@ struct Reader {
     if (n > (end - at) / minItemBytes) damaged();
     return n;
   }
-  std::string str() {
+  std::string str(std::size_t limit = SIZE_MAX) {
     const std::size_t n = count(1);
+    if (n > limit) damaged();
     return std::string(take(n), n);
   }
   Digest digest() {
@@ -287,7 +288,8 @@ std::string serializeManifest(const Manifest& m) {
   return text;
 }
 
-Manifest parseManifest(const std::string& text) {
+static Manifest decodeManifest(const std::string& text, bool repair) {
+  if (repair && text.size() > (8u << 20)) damaged();
   if (text.compare(0, kPrefixSize, kPrefix) != 0 || (text.size() - kPrefixSize) % 2 != 0) damaged();
   std::string bytes;
   bytes.reserve((text.size() - kPrefixSize) / 2);
@@ -307,32 +309,37 @@ Manifest parseManifest(const std::string& text) {
   if (bytes.compare(body, 32, checksum(bytes, body)) != 0) damaged();
   r.end = body;
 
+  auto bounded = [&](size_t minimum, size_t limit) {
+    auto n = r.count(minimum);
+    if (repair && n > limit) damaged();
+    return n;
+  };
   Manifest m;
   const std::uint8_t kind = r.u8();
   if (kind != 1 && kind != 2) damaged();
   m.kind = static_cast<Kind>(kind);
-  m.instanceUid = r.str();
-  m.generationUuid = r.str();
-  m.root = r.str();
+  m.instanceUid = r.str(repair ? 36 : SIZE_MAX);
+  m.generationUuid = r.str(repair ? 36 : SIZE_MAX);
+  m.root = r.str(repair ? 4096 : SIZE_MAX);
   // Containment: the only paths ever opened are root/<uuid>/<uuid>/<plain name>.
   if (!detail::validUuid(m.instanceUid) || !detail::validUuid(m.generationUuid) || !detail::fromUtf8(m.root).is_absolute())
     damaged();
   for (int i = 0; i < 4; ++i)
     if (r.i64() != 1) damaged();
-  for (std::size_t n = r.count(8); n > 0; --n) {
-    std::string name = r.str();
-    std::string value = r.str();
+  for (std::size_t n = bounded(8, 16); n > 0; --n) {
+    std::string name = r.str(repair ? 64 : SIZE_MAX);
+    std::string value = r.str(repair ? 4096 : SIZE_MAX);
     m.snapshot.settings.emplace_back(std::move(name), std::move(value));
   }
   Edits& e = m.snapshot.edits;
-  for (std::size_t n = r.count(16); n > 0; --n) {
+  for (std::size_t n = bounded(16, 0); n > 0; --n) {
     Rational t;
     t.num = r.i64();
     t.den = r.i64();
     e.markerStarts.push_back(t);
   }
-  e.frames = r.str();
-  for (std::size_t n = r.count(16); n > 0; --n) {
+  e.frames = r.str(repair ? 65536 : SIZE_MAX);
+  for (std::size_t n = bounded(16, 0); n > 0; --n) {
     const std::int64_t target = r.i64();
     const std::int64_t source = r.i64();
     e.pairs.emplace_back(target, source);
@@ -340,43 +347,43 @@ Manifest parseManifest(const std::string& text) {
   e.holdEnabled = r.u8() != 0;
   e.holdFrame = r.i64();
   m.snapshot.maskConnected = r.u8() != 0;
-  for (std::size_t n = r.count(45); n > 0; --n) {
+  for (std::size_t n = bounded(45, 4096); n > 0; --n) {
     InputRecord in;
     const std::uint8_t role = r.u8();
     if (role < 1 || role > 3) damaged();
     in.key.role = static_cast<Role>(role);
     in.key.frame = r.i64();
-    in.key.view = r.str();
+    in.key.view = r.str(repair ? 64 : SIZE_MAX);
     in.digest = r.digest();
     m.inputs.push_back(std::move(in));
   }
-  for (std::size_t n = r.count(44); n > 0; --n) {
+  for (std::size_t n = bounded(44, 4096); n > 0; --n) {
     FileRecord f;
-    f.name = r.str();
+    f.name = r.str(repair ? 64 : SIZE_MAX);
     f.size = r.u64();
     f.sha256 = r.digest();
     if (!detail::validPayloadName(f.name)) damaged();
     m.files.push_back(std::move(f));
   }
   std::set<std::pair<std::int64_t, std::string>> seen;
-  for (std::size_t n = r.count(25); n > 0; --n) {
+  for (std::size_t n = bounded(25, 4096); n > 0; --n) {
     OutputRecord o;
     o.frame = r.i64();
-    o.view = r.str();
+    o.view = r.str(repair ? 64 : SIZE_MAX);
     const std::uint8_t state = r.u8();
     if (state != 1 && state != 2) damaged();
     o.state = static_cast<OutputState>(state);
-    for (std::size_t k = r.count(4); k > 0; --k) {
+    for (std::size_t k = bounded(4, 3); k > 0; --k) {
       const std::uint32_t i = r.u32();
       if (i >= m.inputs.size()) damaged();
       o.required.push_back(m.inputs[i].key);
     }
-    for (std::size_t k = r.count(4); k > 0; --k) {
+    for (std::size_t k = bounded(4, 1); k > 0; --k) {
       const std::uint32_t i = r.u32();
       if (i >= m.files.size()) damaged();
       o.files.push_back(m.files[i].name);
     }
-    const std::size_t size = r.count(1);
+    const std::size_t size = bounded(1, 0);
     const auto* p = reinterpret_cast<const std::uint8_t*>(r.take(size));
     o.recipe.assign(p, p + size);
     // Restore enforces the same structural floor as publication: incomplete evidence never succeeds.
@@ -389,5 +396,8 @@ Manifest parseManifest(const std::string& text) {
   if (r.at != r.end) damaged();
   return m;
 }
+
+Manifest parseManifest(const std::string& text) { return decodeManifest(text, false); }
+Manifest parseRepairManifest(const std::string& text) { return decodeManifest(text, true); }
 
 }  // namespace shiftloom::store

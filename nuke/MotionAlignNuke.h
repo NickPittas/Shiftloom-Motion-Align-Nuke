@@ -279,4 +279,13 @@ void captureRole(HostFrameAcquirer& acq, bool isTarget, int opInput, const HostR
 // Exact comparison of two captures of the same role: sequence digest, per-frame digest, meta and MA1L hash.
 bool sameCapture(const HostRoleCapture& a, const HostRoleCapture& b, std::string* why);
 
+struct PixelReservation {
+  std::uint64_t bytes = 0;
+  PixelReservation() = default;
+  PixelReservation(const PixelReservation&) = delete;
+  ~PixelReservation();
+  void reserve(std::uint64_t n);
+};
+FrameMeta repairInput(DD::Image::Iop&, std::int64_t, Rational, int, int,
+                      std::vector<float>&, const std::function<bool()>&);
 }  // namespace shiftloom::ma::nuke

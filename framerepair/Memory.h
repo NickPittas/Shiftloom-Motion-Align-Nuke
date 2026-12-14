@@ -16,13 +16,15 @@ struct MemoryReading {
 // Per-action reservation, exclusive of the worker's independent admission.
 class RepairMemory {
  public:
-  explicit RepairMemory(std::uint64_t count, std::uint64_t ceiling = 2ull << 30);
+  explicit RepairMemory(std::uint64_t count, std::uint64_t ceiling = 2ull << 30, std::uint64_t (*live)() = nullptr);
   void admit(std::uint32_t width, std::uint32_t height, std::uint32_t proxy,
              bool solving, bool ffmpeg, std::uint64_t returned, std::uint64_t extra) const;
   void publish(std::uint32_t width, std::uint32_t height, std::uint64_t receipt) const;
   void retain(std::uint64_t bytes);
  private:
-  std::uint64_t remaining_;
+  std::uint64_t remaining_, initial_;
+  std::uint64_t (*live_)();
+  std::uint64_t available() const;
 };
 
 MemoryReading availableRam();  // MemAvailable / ullAvailPhys

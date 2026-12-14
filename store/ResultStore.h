@@ -138,6 +138,8 @@ struct Manifest {
 std::string serializeManifest(const Manifest& manifest);
 // Throws StoreError NewerVersion or DamagedManifest. An empty parameter means "no result": do not call this.
 Manifest parseManifest(const std::string& text);
+// Native single-view repair limits, enforced before decoding containers.
+Manifest parseRepairManifest(const std::string& text);
 
 enum class Code {
   InvalidArgument,

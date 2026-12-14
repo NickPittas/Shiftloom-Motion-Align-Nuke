@@ -21,15 +21,20 @@
 #endif
 
 namespace shiftloom::fr {
-RepairMemory::RepairMemory(std::uint64_t count, std::uint64_t ceiling) {
+RepairMemory::RepairMemory(std::uint64_t count, std::uint64_t ceiling, std::uint64_t (*live)()) : live_(live) {
   const auto ram = availableRam();
   if (!ram.measured || !count || count > 500001)
     throw Error(ErrorKind::Input, "cannot establish Frame Repair memory allowance");
-  remaining_ = std::min<std::uint64_t>({2ull << 30, ram.bytes / 4, ceiling});
+  initial_ = remaining_ = std::min<std::uint64_t>({2ull << 30, ram.bytes / 4, ceiling});
   retain((64ull << 20) + 4096ull * count);
 }
+std::uint64_t RepairMemory::available() const {
+  if (!live_) return remaining_;
+  const auto cap = std::min(initial_, live_()), used = initial_ - remaining_;
+  return cap > used ? cap - used : 0;
+}
 void RepairMemory::retain(std::uint64_t bytes) {
-  if (bytes >= remaining_) throw Error(ErrorKind::Sink,"insufficient memory for repair records");
+  if (bytes >= available()) throw Error(ErrorKind::Sink,"insufficient memory for repair records");
   remaining_ -= bytes;
 }
 void RepairMemory::admit(std::uint32_t w, std::uint32_t h, std::uint32_t proxy,
@@ -41,12 +46,14 @@ void RepairMemory::admit(std::uint32_t w, std::uint32_t h, std::uint32_t proxy,
   const auto tiles = ((x+15)/16)*((y+15)/16);
   const auto peak = solving ? 208*p + (ffmpeg ? (15+35*returned)*p : 68*p+30)
                             : 96*p + 160*x*y + 192*tiles;
-  if (peak > remaining_ || extra > remaining_ - peak)
+  const auto free = available();
+  if (peak > free || extra > free - peak)
     throw Error(ErrorKind::Sink,"the selected repair needs more working memory than available");
 }
 void RepairMemory::publish(std::uint32_t w, std::uint32_t h, std::uint64_t receipt) const {
   const auto p = std::uint64_t(w)*h;
-  if (!p || p > 16777216 || 96*p > remaining_ || std::max(receipt,16*p) > remaining_-96*p)
+  const auto free = available();
+  if (!p || p > 16777216 || 96*p > free || std::max(receipt,16*p) > free-96*p)
     throw Error(ErrorKind::Sink,"insufficient memory for repair verification");
 }
 
