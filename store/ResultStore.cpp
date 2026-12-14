@@ -263,14 +263,8 @@ PublishJob::PublishJob(Kind kind, const std::string& resultsRoot) {
   detail::createDirectoriesDurable(instance);
   std::error_code ec;
   if (!fs::create_directory(staging, ec) || ec) throw StoreError(Code::Io, "result store: cannot create the staging folder");
-  const fs::path scratch = fs::temp_directory_path(ec) / ("shiftloom-job-" + manifest_.generationUuid);
-  if (ec || !fs::create_directory(scratch, ec) || ec) {
-    fs::remove(staging, ec);
-    throw StoreError(Code::Io, "result store: cannot create the scratch folder");
-  }
   instanceDir_ = instance.u8string();
   staging_ = staging.u8string();
-  scratch_ = scratch.u8string();
 }
 
 PublishJob::~PublishJob() {
@@ -281,7 +275,6 @@ PublishJob::~PublishJob() {
     const auto instance = detail::fromUtf8(instanceDir_);
     if (fs::is_directory(fs::symlink_status(instance, ec))) fs::remove(instance, ec);
   }
-  fs::remove_all(detail::fromUtf8(scratch_), ec);
 }
 
 Digest PublishJob::recordInput(const InputKey& key, const InputReader& reader) {

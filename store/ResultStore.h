@@ -212,17 +212,14 @@ struct PublishCallbacks {
   std::function<void()> beforeRename;  // optional final host identity check after the last pre-rename progress update
 };
 
-// One publication attempt with a fresh instance UID and generation UUID (S-4). Owns its staging directory and a
-// scratch directory and removes only those. Destroying the job without a successful publish() keeps the previous
-// result untouched.
+// One publication attempt with a fresh instance UID and generation UUID (S-4). On unsuccessful publication,
+// destruction removes the job's staging directory and its instance directory if empty, preserving the previous result.
 class PublishJob {
 public:
   PublishJob(Kind kind, const std::string& resultsRoot);  // absolute root
   ~PublishJob();
   PublishJob(const PublishJob&) = delete;
   PublishJob& operator=(const PublishJob&) = delete;
-
-  const std::string& scratchDirectory() const noexcept { return scratch_; }
 
   // Records the digest of an evaluated input. Record every Source/Target/mask image the job evaluates. Recording a
   // key twice with different pixels throws InputsChanged.
@@ -241,7 +238,7 @@ public:
 
 private:
   Manifest manifest_;
-  std::string instanceDir_, staging_, scratch_;
+  std::string instanceDir_, staging_;
   bool published_ = false;
   bool used_ = false;
 };
