@@ -1311,30 +1311,26 @@ class AeIdentity : public perf::InputIdentity {
   const RoleTime& source_;
 };
 
-// In-memory slot storage for fractional samples. The reserve preflight uses the physical memory the system reports.
-class MemorySlots : public perf::SlotStore {
+// Analysis writes samples straight to this job's private staging directory.
+// Render receives only the verified payloads referenced by its own row.
+class SampleSlots : public perf::SlotStore {
  public:
+  explicit SampleSlots(store::PublishJob* job = nullptr) : job_(job) {}
   bool reserve(std::uint64_t bytes, std::string& error) override {
-    MEMORYSTATUSEX mem;
-    mem.dwLength = sizeof mem;
-    if (!GlobalMemoryStatusEx(&mem)) {
-      error = "unavailable";
-      return false;
-    }
-    if (bytes > mem.ullAvailPhys / 2) {
-      error = "insufficient";
-      return false;
-    }
-    return true;
+    if (job_ && job_->availablePayloadBytes() >= bytes) return true;
+    error = "unavailable or short of disk space";
+    return false;
   }
   bool put(std::uint32_t slot, const std::uint8_t* bytes, std::size_t size, std::string& error) override {
-    try {
-      slots_[slot].assign(bytes, bytes + size);
-      return true;
-    } catch (const std::bad_alloc&) {
-      error = "out of memory";
+    if (!job_) {
+      error = "read-only render";
       return false;
     }
+    job_->addPayload("slot-" + std::to_string(slot) + ".rgba", bytes, size);
+    return true;
+  }
+  void load(std::uint32_t slot, std::vector<std::uint8_t>&& data) {
+    if (!slots_.emplace(slot, std::move(data)).second) refuse("duplicate saved sample");
   }
   bool get(std::uint32_t slot, std::vector<std::uint8_t>& bytes, std::string& error) override {
     const auto it = slots_.find(slot);
@@ -1345,6 +1341,8 @@ class MemorySlots : public perf::SlotStore {
     bytes = it->second;
     return true;
   }
+ private:
+  store::PublishJob* job_;
   std::map<std::uint32_t, std::vector<std::uint8_t>> slots_;
 };
 
@@ -1723,7 +1721,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   std::atomic<std::uint64_t> done{0};
   AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, progress, cancelFlag, done, total);
   AeIdentity identity(tg, sg);
-  MemorySlots slots;
+  store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
+  SampleSlots slots(&job);
   // The dialog is pumped only on the thread that entered analyse() (the UI thread): through the engine's
   // callerCheckpoint at stage boundaries and through the publication callbacks below. PF_Interrupt_CANCEL
   // caches the cancel flag and returns normally, so the pure hooks.cancelled observes it; any other dialog
@@ -1762,16 +1761,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   if (cancelFlag.load()) throw Aborted();
 
   // Publication. The store records, re-reads and re-verifies every input, settings and edit before the switch.
-  store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
   const std::string text = perf::serializeAnalysis(analysis);
   job.addPayload("analysis.txt", text.data(), text.size());
-  // Every synthesized slot becomes one payload named with the engine's original slot index (SampledRow::index). The
-  // render resolves a row's payloads by that name, so a sparse per-row file list never shifts a slot.
-  for (const auto& kv : slots.slots_) {
-    const std::string name = "slot-" + std::to_string(kv.first) + ".rgba";
-    job.addPayload(name, kv.second.data(), kv.second.size());
-  }
-
   store::Snapshot snapshot;
   snapshot.settings = settingsOf(opt);
   snapshot.edits = editsOf(opt);
@@ -1899,18 +1890,13 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   };
   refreshRoles();
 
-  // Record every input the engine evaluated, each under its analysis-time digest (S-2/M-3). job.recordInput
-  // re-reads the input now and compares it with the recorded digest: a read that no longer matches refuses the
-  // publication with the named S-3 text instead of publishing stale evidence. The row-local required keys stay
-  // the render's verification contract; job.publish re-reads every recorded input once more at its final check.
-  for (const auto& kv : identity.recorded) {
-    const ma::Digest fresh = job.recordInput(kv.first, inputReader);
-    if (fresh != kv.second)
-      throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
-  }
+  // AeIdentity uses store::digestInput on the actual analysis pixels.
+  // Keep the independent final re-read in publish(), without a third pass.
+  for (const auto& kv : identity.recorded) job.recordInputDigest(kv.first, kv.second);
 
   store::PublishCallbacks callbacks;
   callbacks.reader = inputReader;
+  callbacks.beforeRename = refreshRoles;
   // Fresh balanced reads for the final settings and edits comparison (the drawOptions precedent: balanced
   // read-only checkout of the contiguous parameters, checked in on every exit), not the parameter array values
   // captured when Analyse was pressed.
@@ -2301,15 +2287,13 @@ PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
   const std::string analysisText(verified.files[0].begin(), verified.files[0].end());
   if (!perf::parseAnalysis(analysisText, analysis, parseError)) refuse("the saved analysis is damaged: " + parseError);
 
-  MemorySlots slots;
+  SampleSlots slots;
   if (verified.files.size() != plan->row.files.size()) refuse("the saved result has a corrupt record");
   for (std::size_t i = 1; i < verified.files.size(); ++i) {
     // The payload name carries the engine's original slot index, so the sparse per-row list loads each saved sample
     // under exactly the slot the reconstruction asks for. Anything else is a corrupt reference.
     const std::uint32_t slot = slotIndexFromName(plan->row.files[i]);
-    std::string err;
-    if (!slots.put(slot, verified.files[i].data(), verified.files[i].size(), err))
-      refuse("a saved sample could not be loaded (" + err + ")");
+    slots.load(slot, std::move(verified.files[i]));
   }
 
   // Reconstruction: the shared engine, with the verified frames only.

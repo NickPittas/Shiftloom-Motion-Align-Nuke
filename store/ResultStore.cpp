@@ -282,13 +282,24 @@ PublishJob::~PublishJob() {
 Digest PublishJob::recordInput(const InputKey& key, const InputReader& reader) {
   if (used_) invalid("the job has already published");
   const Digest d = digestInput(key, reader);
+  recordInputDigest(key, d);
+  return d;
+}
+
+void PublishJob::recordInputDigest(const InputKey& key, const Digest& d) {
+  if (used_) invalid("the job has already published");
   if (const InputRecord* old = findInput(manifest_.inputs, key)) {
     if (old->digest != d)
       throw StoreError(Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
   } else {
     manifest_.inputs.push_back({key, d});
   }
-  return d;
+}
+
+std::uintmax_t PublishJob::availablePayloadBytes() const {
+  std::error_code ec;
+  const auto space = fs::space(detail::fromUtf8(staging_), ec);
+  return ec || space.available == std::uintmax_t(-1) ? 0 : space.available;
 }
 
 void PublishJob::addPayload(const std::string& name, const void* data, std::size_t size) {
@@ -331,6 +342,7 @@ Manifest PublishJob::publish(const Snapshot& snapshot, const PublishCallbacks& c
   // Cancellation is rechecked immediately before the durable rename: cancelling here removes only this
   // job's own staging folder and keeps the previous manifest active.
   checkCancel();
+  if (cb.beforeRename) cb.beforeRename();
   used_ = true;
   // From the rename on, the generation is immutable and is never removed, whatever fails afterwards.
   detail::renameDurable(staging, detail::fromUtf8(instanceDir_) / next.generationUuid, published_);

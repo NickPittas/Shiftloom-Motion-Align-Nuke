@@ -207,6 +207,7 @@ struct PublishCallbacks {
   std::function<bool()> cancelled;      // optional
   // Writes the manifest text to the project parameter. Return false (or throw) on failure.
   std::function<bool(const std::string& manifestText)> switchManifest;
+  std::function<void()> beforeRename;  // optional final host identity check after the last pre-rename progress update
 };
 
 // One publication attempt with a fresh instance UID and generation UUID (S-4). Owns its staging directory and a
@@ -224,6 +225,11 @@ public:
   // Records the digest of an evaluated input. Record every Source/Target/mask image the job evaluates. Recording a
   // key twice with different pixels throws InputsChanged.
   Digest recordInput(const InputKey& key, const InputReader& reader);
+
+  // Accept evidence already computed by digestInput during acquisition.
+  // publish() still independently verifies every recorded input.
+  void recordInputDigest(const InputKey& key, const Digest& digest);
+  std::uintmax_t availablePayloadBytes() const;
 
   // Writes and flushes one payload file. `name` is a plain file name [A-Za-z0-9._-], not starting with '.'.
   void addPayload(const std::string& name, const void* data, std::size_t size);
