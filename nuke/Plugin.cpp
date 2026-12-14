@@ -603,13 +603,19 @@ private:
     vj.viewName = OutputContext::viewname(view);
     {
       const auto trigger = outputContext().frame();
-      if (!std::isfinite(trigger) || trigger < INT_MIN || trigger > INT_MAX)
-        throw mn::HostAcquireError("invalid analysis context");
-      vj.targetRange = acq.rangeOf(0, static_cast<int>(trigger), view);
-      const auto frame = vj.targetRange.first;
-      vj.sourceRange = acq.rangeOf(1, frame, view);
-      const mn::HostFrameAcquirer::Probe tp = acq.probe(0, frame, view);
-      const mn::HostFrameAcquirer::Probe sp = acq.probe(1, frame, view);
+      if (!std::isfinite(trigger) || trigger < INT_MIN || trigger > INT_MAX || trigger != std::floor(trigger))
+        throw mn::HostAcquireError("Analyse requires an integral Target frame.");
+      const auto frame = static_cast<int>(trigger);
+      const auto tp = acq.probe(0, frame, view);
+      vj.targetRange = tp.range;
+      if (frame != vj.targetRange.first || !vj.targetRange.count())
+        throw mn::HostAcquireError("Start Analyse at the first Target frame using the node button.");
+      const auto source = acq.rangeOf(1, frame, view);
+      if (!source.count()) throw mn::HostAcquireError("The Source range is empty.");
+      const auto sp = acq.probe(1, source.first, view);
+      if (source.first != sp.range.first || source.last != sp.range.last)
+        throw mn::HostAcquireError("The Source frame range changed during analysis.");
+      vj.sourceRange = source;
       vj.targetFormat[0] = tp.width; vj.targetFormat[1] = tp.height;
       vj.sourceFormat[0] = sp.width; vj.sourceFormat[1] = sp.height;
       // Admission before any allocation, counted once each: plane storage still retained by other views of this Analyze (Q planes, mask
