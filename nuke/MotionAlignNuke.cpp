@@ -866,7 +866,7 @@ std::shared_ptr<const RecordState> loadRecord(const std::string& text, std::stri
     why = "analysis required: no saved Motion Align record";
     return nullptr;
   }
-  const std::string cacheKey = std::to_string(text.size()) + ":" + std::to_string(std::hash<std::string>()(text));
+  const std::string& cacheKey = text;  // Require exact content, even on a hash collision.
   {
     std::lock_guard<std::mutex> lk(g_recordMu);
     for (auto it = g_records.begin(); it != g_records.end(); ++it)
@@ -1372,6 +1372,22 @@ void releaseRenderCaches() {
   g_frames.clear();
 }
 
+// The engine defines Direct on identical native extents as a bit copy.
+// Use Nuke's row cache only when neither input requires a pixel witness,
+// and no crop, translation, missing channel or format conversion is involved.
+bool canReadDirectRows(const RenderJob& job) {
+  if (job.recipe->method != FastMethod::Direct) return false;
+  FrameMeta target, source;
+  bool alpha;
+  describeInput(job.target, "target", target, alpha);
+  describeInput(job.donor[0], "source", source, alpha);
+  makeGeometry(target, source);
+  for (const auto* m : {&target, &source}) {
+    if (m->bbox[0] != 0 || m->bbox[1] != 0 || m->bbox[2] != m->format[2] || m->bbox[3] != m->format[3]) return false;
+  }
+  return target.format[2] == source.format[2] && target.format[3] == source.format[3];
+}
+
 void requestRenderInputs(const RenderJob& job, int count) {
   using namespace DD::Image;
   const unsigned mismatch = verifyLiveBindings(job);  // graph-hash comparison only (no pixel reads)
@@ -1406,6 +1422,8 @@ unsigned verifyLiveBindings(const RenderJob& job) {
   auto check = [&](DD::Image::Iop* i, const std::vector<std::uint64_t>& saved, const std::vector<Digest>& digests, std::int64_t first, std::int64_t frame, const char* what, unsigned bit) {
     if (!i) throw HostAcquireError(std::string("render: the ") + what + " input is not connected");
     i->validate(true);
+    if (i->outputContext().frame() != static_cast<double>(frame) || i->outputContext().view() != job.outView)
+      throw HostAcquireError(std::string("Unexpected ") + what + " frame or view. Check the upstream timing.");
     const std::int64_t idx = frame - first;
     if (idx < 0 || idx >= static_cast<std::int64_t>(saved.size())) throw HostAcquireError(std::string("the ") + what + " frame " + std::to_string(frame) + " is outside the analysed range; run Analyze again");
     if (!i->haveHash()) throw HostAcquireError(std::string("the ") + what + " input has no usable hash; the analysis cannot be validated");

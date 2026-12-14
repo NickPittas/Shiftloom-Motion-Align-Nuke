@@ -255,6 +255,7 @@ void renderNativeRow(const RenderJob& job, int y, int x, int r, DD::Image::Chann
 // Request footprint for _request: validates every used input at its actual context, then requests the full donor/target areas the
 // renderer will read. Throws HostAcquireError when a required input is missing or in error (no substitute pixels).
 void requestRenderInputs(const RenderJob& job, int count);
+bool canReadDirectRows(const RenderJob& job);
 // Compares the recipe's captured graph hashes with the live inputs (Target, donor A, donor B when used). Throws
 // HostAcquireError for a missing input/hash/binding or a changed hash of a record without pixel digests (v2). For a v3 record a
 // changed hash whose saved digest exists is not an error: its bit is returned (1 Target, 2 donor A, 4 donor B) and the render
