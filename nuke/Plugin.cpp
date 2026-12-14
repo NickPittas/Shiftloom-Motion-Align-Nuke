@@ -49,6 +49,7 @@ static const char* const HELP =
 #include "engine/NativeInput.h"
 #include "nuke/MotionAlignNuke.h"
 #include "nuke/NativeJob.h"
+#include "nuke/Storage.h"
 #ifdef SHIFTLOOM_NUKE_FOLLOW
 #include "nuke/FollowNuke.h"
 #endif
@@ -387,6 +388,7 @@ public:
     Int_knob(f, &_rangeEnd, "rangeEnd", "End");
     SetFlags(f, Knob::NO_ANIMATION | Knob::EARLY_STORE);
     Tooltip(f, "Last delivered frame, inclusive. For 100 frames starting at 1001 use 1100.");
+    mn::storageButton(f);
     String_knob(f, &_pairs, "pairs", "Manual matches");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Enter Target:Source frame numbers separated by spaces, for example 1001:1012 1015:1020. Analyse applies each match only to that Target frame. Clear the matches and analyse again to restore automatic timing.");
@@ -453,6 +455,7 @@ public:
         if (_runFollow) {
           if (!_runWholeFrames) throw mn::HostAcquireError("Enable Keep whole Source frames to use Follow Performance.");
           _clip = {};
+          _clip.scratch = mn::storageFolder(owner(), false);
           for (int i=0;i<2;++i) _clip.clips[i]=mn::snapshotClip(owner(),i);
           _settings = {};
           _settings.followPerformance = true;

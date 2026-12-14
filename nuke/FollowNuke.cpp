@@ -349,7 +349,7 @@ void solveFollow(FollowCapture &c, HostFrameAcquirer &acq, FollowInputs inputs, 
     require(h >= c.clips[0].display.first && h <= c.clips[0].display.last, "Hold frame is outside the Target range.");
   }
   req.face = perf::appFaceProvision(fr::defaultDataDir().u8string(), (fs::u8path(module) / "tools").u8string(),
-                                    fs::temp_directory_path().u8string());
+                                    c.scratch.empty() ? fs::temp_directory_path().u8string() : c.scratch);
   Reader reader(c, acq, inputs, view, fps);
   perf::Hooks hooks;
   hooks.reader = &reader;

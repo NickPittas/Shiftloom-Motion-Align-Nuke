@@ -20,7 +20,7 @@ struct FollowCapture {
   Clip clips[2];
   HostFrameAcquirer::Probe geometry[2];
   std::uint64_t pixels = 0, rows = 0;
-  std::string record;
+  std::string record, scratch;
   void inspect(HostFrameAcquirer &acq);
   std::uint64_t budget() const;
 };

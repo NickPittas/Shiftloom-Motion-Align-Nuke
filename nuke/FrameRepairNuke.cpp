@@ -1,5 +1,6 @@
 #include "engine/NativeInput.h"
 #include "nuke/NativeJob.h"
+#include "nuke/Storage.h"
 #include "nuke/RepairSource.h"
 #include <DDImage/Enumeration_KnobI.h>
 #include <DDImage/Executable.h>
@@ -70,7 +71,7 @@ class FrameRepair final : public RepairBase, public Executable, private fr::Job 
   int command_ = 0;
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
   bool protect_ = true;
-  std::string folder_, manifest_;
+  std::string folder_, manifest_, jobFolder_;
   std::string fps_ = "[value root.fps]", management_ = "[value root.colorManagement]",
               working_ = "[value root.workingSpaceLUT]";
   ma::Rational linkedFps() const {
@@ -195,7 +196,7 @@ class FrameRepair final : public RepairBase, public Executable, private fr::Job 
     const auto old = fr::parseFrames(capture_.frames, first, source.count(), kMaxFrames);
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
     if (generating_) {
-      candidate_ = mn::generateRepairs(source, old, capture_.engine, capture_.cuts, capture_.folder, capture_.color,
+      candidate_ = mn::generateRepairs(source, old, capture_.engine, capture_.cuts, jobFolder_, capture_.color,
                                        *this, message_);
       ready_ = !candidate_.empty();
       return;
@@ -422,6 +423,7 @@ public:
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Absolute path for the next generation. Leave empty for your user "
                "results directory. Existing repairs stay in their original folder.");
+    mn::storageButton(f);
     String_knob(f, &manifest_, "repairRecord");
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::EARLY_STORE);
     auto link = [&](std::string &v, const char *name) {
@@ -495,6 +497,9 @@ public:
         if (action != 1 && !generating_)
           throw mn::HostAcquireError("Use the Frame Repair action buttons.");
         capture_ = snapshot();
+#ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
+        if (generating_) jobFolder_ = mn::storageFolder(*owner, true, capture_.folder);
+#endif
       }
     } catch (const std::exception &e) {
       message_ = e.what();
