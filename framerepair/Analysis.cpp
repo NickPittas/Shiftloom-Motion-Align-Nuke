@@ -37,7 +37,7 @@ struct Call {
   const GenerateOptions *options;
   Sink *sink;
   Summary *summary;
-  RepairMemory memory;
+  RepairMemory& memory;
   std::uint32_t proxy;
   std::uint32_t widthSeen = 0, heightSeen = 0;
   Frame frame;
@@ -50,9 +50,9 @@ struct Call {
   bool solving = false;
 
   Call(Source &s, Job &j, Analysis &a, const GenerateOptions *o, Sink *k,
-       Summary *m, std::uint32_t width)
+       Summary *m, std::uint32_t width, RepairMemory& budget)
       : source(s), job(j), analysis(a), options(o), sink(k), summary(m),
-        memory(a.count), proxy(width) {
+        memory(budget), proxy(width) {
     if (options) {
       identities.resize(a.count);
       disposition.resize(a.count);
@@ -81,9 +81,9 @@ struct Call {
     memory.admit(w,h,proxy,solving,options && options->engine==Engine::Ffmpeg,returned,extra);
   }
 
-  Frame acquire(std::size_t ordinal) {
+  Frame acquire(std::size_t ordinal, std::uint64_t retainedSpan=0) {
     return source.read(
-        ordinal, [this](uint32_t w, uint32_t h, uint64_t storage) {
+        ordinal, [this,retainedSpan](uint32_t w, uint32_t h, uint64_t storage) {
           if (widthSeen && (w != widthSeen || h != heightSeen))
             throw Error(ErrorKind::Sink,
                         "Source dimensions changed during Frame Repair");
@@ -91,7 +91,7 @@ struct Call {
           heightSeen = h;
           const auto accounted = 16ull * w * h;
           const auto extra = storage > accounted ? storage - accounted : 0;
-          accept(w, h, 0, extra);
+          accept(w, h, retainedSpan, extra);
         });
   }
 
@@ -175,7 +175,9 @@ struct Call {
       require(a < i && i < b && b < c.analysis.count &&
                   c.disposition.at(i) == 1,
               "invalid repair mapping");
-      const auto target = c.acquire(i);
+      // FFmpeg retains the span until its final delivery. Include it alongside
+      // the actual padded target receipt, even when earlier deliveries succeeded.
+      const auto target = c.acquire(i, c.session ? 1 : b-a-1);
       require(pixels && pixels->pixels && pixels->width == target.image.width &&
                   pixels->height == target.image.height &&
                   pixels->count ==
@@ -213,13 +215,13 @@ struct Call {
 } // namespace
 
 void detail::execute(Source &source, Job &job, const AnalyseOptions &opts,
-                     Analysis &out, const Requests *requests,
+                     Analysis &out, RepairMemory& memory, const Requests *requests,
                      const GenerateOptions *options, Sink *sink,
                      Summary *summary) {
   out.count = source.count();
   require(out.count && out.count <= 500001, "invalid frame count");
   const auto time = source.time();
-  Call call(source, job, out, options, sink, summary, opts.analysisWidth);
+  Call call(source, job, out, options, sink, summary, opts.analysisWidth, memory);
   std::vector<uint64_t> ordinals;
   if (requests) {
     ordinals.assign(requests->ordinals.begin(), requests->ordinals.end());
@@ -335,7 +337,8 @@ void detail::execute(Source &source, Job &job, const AnalyseOptions &opts,
 
 Analysis analyse(Source &source, Job &job, const AnalyseOptions &options) {
   Analysis result;
-  detail::execute(source, job, options, result);
+  RepairMemory memory(source.count());
+  detail::execute(source, job, options, result, memory);
   return result;
 }
 } // namespace shiftloom::fr

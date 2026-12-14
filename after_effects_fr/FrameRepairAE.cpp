@@ -1285,6 +1285,8 @@ void analyseTransaction(PF_InData* in, PF_OutData* out) {
       affected=" at "+std::to_string(lo)+"-"+std::to_string(hi-1);
   }
   add.erase(std::remove_if(add.begin(),add.end(),[&](auto k){return skip.count(k)!=0;}),add.end());
+  if (add.size()>500001-before.size())
+    refuse("Analyse would exceed 500001 marker starts. No markers were added.");
   const auto observed=result.duplicates.size();
   const auto message="Last Analyse: "+std::to_string(observed)+" observed, "+std::to_string(add.size())+
     " added, "+std::to_string(observed-std::min(observed,result.automatic.size()))+" detected only, "+
@@ -1513,11 +1515,14 @@ class ResultSink final : public fr::Sink {
     std::string name;
   };
 
-  explicit ResultSink(st::PublishJob& job) : job_(job) {}
+  ResultSink(st::PublishJob& job, fr::RepairMemory& memory, std::size_t requests) : job_(job), memory_(memory) {
+    staged_.reserve(requests);
+  }
 
   // Payload: u32 width, u32 height, f32 blend (little-endian), then width*height RGBA float32 rows top to bottom.
   void stage(const fr::SolvedFrame& f, fr::Job& /*job*/) override {
     const std::uint32_t W = f.image.width, H = f.image.height;
+    memory_.publish(W,H,0);
     const auto bytesNeeded = 12ull + std::uint64_t(W)*H*16;
     std::uintmax_t available=0;
     if (!job_.availablePayloadBytes(available)) throw fr::Error(fr::ErrorKind::Sink,"Cannot determine available staging space.");
@@ -1536,6 +1541,7 @@ class ResultSink final : public fr::Sink {
 
  private:
   st::PublishJob& job_;
+  fr::RepairMemory& memory_;
   std::vector<Staged> staged_;
 };
 
@@ -1632,11 +1638,24 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   ProgressJob job(s, true);
   UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt);
   st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
-  ResultSink sink(pub);
+  // Reserve the entire publication before detection, including unresolved rows.
+  // The binary manifest, its hex representation and the replacement AE handle
+  // can coexist. Each recipe is <320 bytes, generated filenames <32 bytes.
+  // Inputs, edits and outputs are bounded independently since several markers
+  // can address the same frame and outside markers have no output.
+  static_assert(sizeof(st::InputRecord)<=128 && sizeof(st::FileRecord)<=128 &&
+                sizeof(st::OutputRecord)<=160 && sizeof(st::InputKey)<=64 &&
+                sizeof(ResultSink::Staged)<=80);
+  fr::RepairMemory memory(tm.count);
+  const auto outputs=requests.ordinals.size();
+  const auto serialized=65536ull + 64ull*tm.count + 16ull*starts.size() + 512ull*outputs;
+  // Include vector growth, the store's independent manifest copy and live edits.
+  memory.retain(8*serialized + 512ull*tm.count + 512ull*starts.size() + 4096ull*outputs);
+  ResultSink sink(pub,memory,outputs);
   // T20 finding 1: every frame the core evaluates is recorded at read time, so the publication certifies the
   // exact pixels that were used.
   RecordingSource rec(source, pub, tm);
-  const fr::Summary sum = fr::generate(rec, requests, go, sink, job);
+  const fr::Summary sum = fr::generate(rec, requests, go, sink, job, memory);
   if (!sum.publish)
     refuse(sum.status.empty() ? std::string("Frame Repair: nothing was generated; the previous result stays active.") + outsideNote(outside)
                               : sum.status + outsideNote(outside));
@@ -1645,6 +1664,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   // Record and input keys carry native frame numbers throughout.
   const std::vector<std::uint8_t> recipe = metaRecipe(tm);
   st::Snapshot snap;
+  snap.outputs.reserve(outputs);
   snap.settings = frSettings(go.engine);
   snap.edits.markerStarts = markerRationals(starts);
   snap.maskConnected = false;
@@ -1678,7 +1698,6 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   const st::InputReader reader = [&](const st::InputKey& k, st::FrameConsumer& c) {
     if (k.role != st::Role::Source) refuse("Frame Repair: an unexpected input role was requested");
     if (k.frame < tm.k0 || k.frame >= tm.k0 + tm.count) refuse("Frame Repair: an input frame is outside the layer range");
-    fr::RepairMemory memory(tm.count);
     const auto f = source.read(static_cast<std::size_t>(k.frame - tm.k0), [&](uint32_t w,uint32_t h,uint64_t storage) {
       memory.publish(w,h,storage);
     });

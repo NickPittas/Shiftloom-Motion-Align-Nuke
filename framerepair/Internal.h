@@ -7,7 +7,7 @@
 
 namespace shiftloom::fr::detail {
 
-void execute(Source&, Job&, const AnalyseOptions&, Analysis&, const Requests* = nullptr,
+void execute(Source&, Job&, const AnalyseOptions&, Analysis&, RepairMemory&, const Requests* = nullptr,
              const GenerateOptions* = nullptr, Sink* = nullptr, Summary* = nullptr);
 
 }  // namespace shiftloom::fr::detail

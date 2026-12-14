@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "framerepair/Frame.h"
+#include "framerepair/Memory.h"
 #include "framerepair/Rife.h"
 
 namespace shiftloom::fr {
@@ -125,7 +126,7 @@ struct Summary {
 
 // Repairs `requests` (one frozen copy). Throws Error on failure or cancel after
 // calling sink.discard(); nothing is retried and no other engine is tried.
-Summary generate(Source& source, const Requests& requests, const GenerateOptions& options, Sink& sink, Job& job);
+Summary generate(Source& source, const Requests& requests, const GenerateOptions& options, Sink& sink, Job& job, RepairMemory& memory);
 
 // ---------------------------------------------------------------- composite
 

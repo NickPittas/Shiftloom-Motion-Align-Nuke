@@ -31,7 +31,7 @@ void finish(Summary& summary, std::int64_t firstNumber) {
   if (!list.empty()) summary.status += ". Not repairable: " + list;
 }
 
-Summary run(Source& source, const Requests& requests, const GenerateOptions& options, Sink& sink, Job& job) {
+Summary run(Source& source, const Requests& requests, const GenerateOptions& options, Sink& sink, Job& job, RepairMemory& memory) {
   Summary summary;
   summary.engine = options.engine;
   summary.outOfRange = requests.outOfRange;
@@ -42,7 +42,7 @@ Summary run(Source& source, const Requests& requests, const GenerateOptions& opt
     if (options.firstNumber != source.time().first)
       throw Error(ErrorKind::Input, "the source range changed before generation");
     Analysis analysis;
-    detail::execute(source, job, {options.engine, options.analysisWidth}, analysis, &requests, &options, &sink, &summary);
+    detail::execute(source, job, {options.engine, options.analysisWidth}, analysis, memory, &requests, &options, &sink, &summary);
     summary.cuts = std::move(analysis.cuts);
   }
   std::sort(summary.blocked.begin(), summary.blocked.end(),
@@ -62,10 +62,10 @@ const char* engineLabel(Engine engine) {
   return "?";
 }
 
-Summary generate(Source& source, const Requests& requests, const GenerateOptions& options, Sink& sink, Job& job) {
+Summary generate(Source& source, const Requests& requests, const GenerateOptions& options, Sink& sink, Job& job, RepairMemory& memory) {
   try {
     const Requests snapshot = requests;
-    Summary summary = run(source, snapshot, options, sink, job);
+    Summary summary = run(source, snapshot, options, sink, job, memory);
     if (!summary.publish) sink.discard();
     return summary;
   } catch (...) {
