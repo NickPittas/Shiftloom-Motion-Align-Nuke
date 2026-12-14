@@ -279,7 +279,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   }
   cp.tick();
   cp.rethrow();
-  const auto backend = request.settings.performance.sampling == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu;
+  const auto backend = sampleBackend(request.settings.performance.sampling);
   out.samples = stageSamples(inputs, resolved, backend, hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots,
                              cancel, [&](float f) { progress(Stage::Solving, 0.70f + 0.29f * f); });
   cp.tick();
@@ -307,7 +307,7 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   const float read = fractional ? 0.40f : 0.60f, solve = fractional ? 0.60f : 0.95f;
   cp.tick();
   cp.rethrow();  // surface a retained checkpoint failure before more work.
-  if(fractional && !request.verifyDirectSource) refuse("Follow RIFE requires verified direct movie footage");
+  if(fractional && !request.verifyDirectSource) refuse("Follow interpolation requires verified direct movie footage");
   if (fractional) {
     request.verifyDirectSource();
     checkCancel(cancel);
@@ -325,7 +325,7 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   cp.tick();
   cp.rethrow();
   if (fractional) {
-    out.samples = stageSamples(inputs, resolved, options.sampling == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu,
+    out.samples = stageSamples(inputs, resolved, sampleBackend(options.sampling),
                                hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots, cancel,
                                [&](float f) { progress(Stage::Solving, solve + (0.99f - solve) * f); });
     cp.tick();

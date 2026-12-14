@@ -4,6 +4,7 @@
 #include <filesystem>
 
 #include "framerepair/Rife.h"
+#include "framerepair/Ffmpeg.h"
 
 namespace shiftloom::ma::perf {
 namespace {
@@ -13,6 +14,34 @@ fr::Image toImage(const Picture& p) {
   std::memcpy(out.data.data(), p.rgba.data(), p.rgba.size() * sizeof(float));
   return out;
 }
+
+class DraftSampler final : public RifeSampler {
+ public:
+  explicit DraftSampler(CancelFn cancel) : cancel_(std::move(cancel)) {}
+  RifeIdentity identity() override {
+    RifeIdentity id;
+    id.protocol = "rawvideo-yuv444p";
+    id.adapter = "minterpolate-v1";
+    id.backend = "ffmpeg";
+    return id;
+  }
+  bool interpolate(const Picture& a, const Picture& b, double fraction, Picture& out, std::string& error) override {
+    try {
+      auto image = fr::ffmpeg::interpolateAt(toImage(a), toImage(b), fraction, [&] { return isCancelled(cancel_); });
+      out.width = image.width;
+      out.height = image.height;
+      out.rgba.resize(image.data.size() * 4);
+      std::memcpy(out.rgba.data(), image.data.data(), out.rgba.size() * sizeof(float));
+      return true;
+    } catch (const std::exception& e) {
+      error = e.what();
+      return false;
+    }
+  }
+  bool finish(std::string&) override { return true; }
+ private:
+  CancelFn cancel_;
+};
 
 class SharedSampler : public RifeSampler {
  public:
@@ -83,6 +112,7 @@ RifeFactory makeRifeFactory(const std::string& dataDir, const std::string& worke
   config.workerScript = std::filesystem::u8path(workerScript);
   return [config](RifeBackend backend, const CancelFn& cancelled, std::string& error) -> std::unique_ptr<RifeSampler> {
     try {
+      if (backend == RifeBackend::Ffmpeg) return std::make_unique<DraftSampler>(cancelled);
       auto session = fr::RifeSession::open(config, backend == RifeBackend::Cuda ? fr::Backend::Cuda : fr::Backend::Cpu,
                                            [cancelled] { return isCancelled(cancelled); });
       return std::make_unique<SharedSampler>(std::move(session), backend, cancelled);

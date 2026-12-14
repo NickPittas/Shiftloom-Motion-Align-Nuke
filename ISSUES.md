@@ -1,15 +1,17 @@
 # Plug-in issues
 
-
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
 - [ ] AE Motion Align Face RIFE fails at row 71 on shot 46. Source association at 61/62 unresolved.
 - [ ] Host-controlled framing remains open for AE Motion Align. Preserve existing matches.
-- [ ] Failed-save handling during active jobs, Windows folder persistence and shared After Effects preferences.
+- [ ] Windows folder persistence and shared After Effects preferences.
 - [ ] Safe clearing of disposable files remains open. The Face worker scratch directory was empty after the Linux run. Preserve results, media and active work.
 - [ ] Windows builds and native verification for Nuke and After Effects.
 - [ ] Clean installation in both environments after fixes.
 
 ## Verified on Linux
+
+- [x] Nuke Motion Align Engine dropdown defaults to RIFE CUDA. FFmpeg draft and legacy Fast warp / blend remain explicit choices. Verified FFmpeg analysis, all 32 saved frames, both interpolated frames, and Viewer playback on a held Source endpoint. RIFE CUDA Follow without pins generated 41 interpolated frames, 59 direct, zero unresolved. Evidence in build/storage-live/dropdownMenu.png, dropdown11-pixels.txt and save12/cuda12-pixels.txt.
+- [x] Linux Nuke failed ordinary save during Motion Align Analyze and Frame Repair Generate. Both RIFE CUDA jobs continued in the same project after permission errors. Disk scripts stayed unchanged until successful save. Reopening the repair twice produced identical float RGB. A separate earlier generation differed by up to 0.00032105. See build/storage-live/save12Failed.png, repair12Failed.png and save12/repair-render.txt.
 
 - [x] Shot 46 full Follow Face with RIFE CUDA on Nuke 17.1v1. Restored Shiftloom’s square-crop detection retry. Unresolved matches fell from 31 to 0 with Hold disabled. All 100 saved frames rendered, all 40 interpolated outputs matched GPU samples exactly, and frame 30 matched Source 1. See build/storage-live/face10-evidence.txt and face10-pixels.txt.
 

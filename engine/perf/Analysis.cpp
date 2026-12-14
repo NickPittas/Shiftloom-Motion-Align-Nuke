@@ -198,20 +198,13 @@ void validate(const Analysis& a) {
     const std::int64_t r = *a.settings.performance.holdAfter - a.targetStart;
     if (r < 0 || static_cast<std::size_t>(r) + 1 != activeEnd) refuse("the hold rows do not start after the active end");
   } else if (activeEnd != n) refuse("hold rows exist without a hold_after frame");
-  if (a.settings.performance.sampling > Sampling::RifeCuda) refuse("the sampling method is unknown");
+  if (a.settings.performance.sampling > Sampling::Ffmpeg) refuse("the sampling method is unknown");
   const bool fractional = a.settings.performance.sampling != Sampling::Whole;
   if (a.sampled != fractional) refuse("the sample map does not match the settings");
   if (!a.sampled) return;
   if (a.samples.rows.size() != n || a.samples.veto.size() != m) refuse("the sample map is incomplete");
-  if (a.samples.backend != RifeBackend::Cpu && a.samples.backend != RifeBackend::Cuda)
-    refuse("the sample map names an unknown backend");
-  // Every fractional sample map must name the backend its sampling method runs on, slot-bearing maps included;
-  // the ready-worker backend of slot-bearing records is still verified below.
-  if (a.settings.performance.sampling == Sampling::RifeCuda) {
-    if (a.samples.backend != RifeBackend::Cuda) refuse("the sample map backend does not match RifeCuda sampling");
-  } else if (a.samples.backend != RifeBackend::Cpu) {
-    refuse("the sample map backend does not match RifeCpu sampling");
-  }
+  if (a.samples.backend != sampleBackend(a.settings.performance.sampling))
+    refuse("the sample map backend does not match the selected engine");
   std::size_t shot = 0;  // the shot holding the current row; the shots partition the rows in order
   bool holdStarted = false;
   for (std::size_t i = 0; i < n; ++i) {
@@ -268,6 +261,11 @@ void validate(const Analysis& a) {
   if (!a.samples.slots.empty()) {
     if (!a.samples.ready) refuse("the sample map names no worker");
     const RifeIdentity& r = *a.samples.ready;
+    if (a.samples.backend == RifeBackend::Ffmpeg) {
+      if (r.backend != "ffmpeg" || r.protocol != "rawvideo-yuv444p" || r.adapter != "minterpolate-v1")
+        refuse("invalid FFmpeg sample identity");
+      return;
+    }
     if (r.protocol != kRifeProtocol || r.adapter != kRifeAdapter)
       refuse("the sample map names an unverified worker protocol");
     if (r.device.empty() || r.deviceName.empty() || r.python.empty() || r.torch.empty() ||

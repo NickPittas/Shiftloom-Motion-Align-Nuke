@@ -12,7 +12,12 @@
 
 namespace shiftloom::ma::perf {
 
-enum class RifeBackend : std::uint8_t { Cpu = 1, Cuda = 2 };
+enum class RifeBackend : std::uint8_t { Cpu = 1, Cuda = 2, Ffmpeg = 3 };
+
+inline RifeBackend sampleBackend(Sampling mode) {
+  if (mode == Sampling::Ffmpeg) return RifeBackend::Ffmpeg;
+  return mode == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu;
+}
 
 // The strict worker protocol and adapter. The shared client verifies them against its own pinned constants at open
 // (framerepair/Rife.cpp kProtocol/kAdapter) and does not expose them, so a successful strict open proves them and

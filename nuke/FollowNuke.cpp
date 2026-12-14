@@ -50,9 +50,16 @@ std::string returnedContext(const Op &op) {
   return message.str();
 }
 
-void fullScale(Iop &op, std::int64_t frame, int view) {
+void fullScale(Iop &op, std::int64_t frame, int view, bool playbackEdge = false) {
   const auto &ctx = op.outputContext();
-  if (ctx.frame() != frame || ctx.view() != view || ctx.scale_x() != 1 || ctx.scale_y() != 1 ||
+  // Nuke can reuse a held Read outside its selected range for the edge frame.
+  // movieAt still checks both decoder frame numbers, and verifyLiveBindings
+  // requires the saved pixel digest whenever the returned context differs.
+  const auto* read = playbackEdge ? dynamic_cast<Read *>(&op) : nullptr;
+  const bool held = read && std::isfinite(ctx.frame()) && ctx.frame() == std::floor(ctx.frame()) &&
+      ((ctx.frame() > frame && frame == read->expected_last_frame()) ||
+       (ctx.frame() < frame && frame == read->expected_first_frame()));
+  if ((!held && ctx.frame() != frame) || ctx.view() != view || ctx.scale_x() != 1 || ctx.scale_y() != 1 ||
       ctx.translate_x() || ctx.translate_y()) {
     std::ostringstream message;
     message << "Follow needs the exact input frame and view at full resolution (requested frame " << frame << " view "
@@ -104,7 +111,7 @@ Clip movieAt(Iop &image, int role, std::int64_t frame, int view, const Clip *exp
   auto *rd = dynamic_cast<Read *>(op);
   require(rd && (!expected || rd->editVersionHash().value() == expected->nodeEdit), "Follow movie Read changed.");
   rd->validate(true);
-  fullScale(*rd, frame, view);
+  fullScale(*rd, frame, view, !expected && role == 1);
   const auto check = [&](const char *field, std::int64_t actual, std::int64_t required) {
     if (actual == required)
       return;
@@ -117,7 +124,7 @@ Clip movieAt(Iop &image, int role, std::int64_t frame, int view, const Clip *exp
   // Request data preparation once, then require the same live timing evidence.
   if (!rd->getReader()) {
     rd->open();
-    fullScale(*rd, frame, view);
+    fullScale(*rd, frame, view, !expected && role == 1);
   }
   auto *reader = rd->getReader();
   check("Reader available", reader != nullptr, true);
@@ -173,7 +180,7 @@ void verifyFollowMovies(const RenderJob &job) {
     image->validate(true);
     const auto frame = requestedFrame();
     try {
-      fullScale(*image, frame, job.outView);
+      fullScale(*image, frame, job.outView, role == 1);
       const auto first = role ? v.sourceFirst : v.targetFirst;
       const auto last = role ? v.sourceLast : v.targetLast;
       if (image->first_frame() > first || image->last_frame() < last)
@@ -243,11 +250,11 @@ namespace {
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
 // The existing Nuke record owns input verification and the single knob switch.
 // Keep immutable sampled images beside other results, never in the worker temp folder.
-struct CudaFiles final : SampleFiles {
+struct SampleOutput final : SampleFiles {
   fs::path staging, output;
   bool created = false, published = false;
   std::vector<fs::path> written;
-  explicit CudaFiles(const std::string &base) {
+  explicit SampleOutput(const std::string &base) {
     auto root = fs::u8path(base.empty() ? store::defaultResultsRoot() : base) / "motion-align";
     const auto id = store::detail::newUuid();
     output = root / id;
@@ -260,7 +267,7 @@ struct CudaFiles final : SampleFiles {
       return false;
     }
     created = fs::create_directory(staging);
-    require(created, "Cannot stage RIFE samples.");
+    require(created, "Cannot stage interpolation samples.");
     return true;
   }
   bool put(std::uint32_t slot, const std::uint8_t *data, std::size_t n, std::string &) override {
@@ -270,7 +277,7 @@ struct CudaFiles final : SampleFiles {
     return true;
   }
   bool get(std::uint32_t, std::vector<std::uint8_t> &, std::string &error) override {
-    error = "RIFE staging is write-only.";
+    error = "interpolation staging is write-only.";
     return false;
   }
   void publish() override {
@@ -278,7 +285,7 @@ struct CudaFiles final : SampleFiles {
     store::detail::flushDirectory(staging);
     store::detail::renameDurable(staging, output, published);
   }
-  ~CudaFiles() override {
+  ~SampleOutput() override {
     if (published || !created) return;
     std::error_code ec;
     for (const auto &path : written) fs::remove(path, ec);
@@ -343,7 +350,7 @@ struct Reader final : perf::FrameReader, perf::InputIdentity {
       });
       out.alpha = picture.meta.channels == "RGBA" ? perf::Alpha::Premultiplied : perf::Alpha::None;
       if (reread) {
-        require(picture.digest == cap.frameIdentity.at(index), "RIFE Source changed during sampling.");
+        require(picture.digest == cap.frameIdentity.at(index), "interpolation Source changed during sampling.");
       } else {
         cap.add(picture);
         metas.push_back(std::move(picture.meta));
@@ -416,14 +423,14 @@ void solveFollow(FollowCapture &c, HostFrameAcquirer &acq, FollowInputs inputs, 
   perf::Hooks hooks;
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
   std::string destination;
-  if (settings.performance.sampling == perf::Sampling::RifeCuda) {
+  if (settings.performance.sampling != perf::Sampling::Whole) {
     req.expectedOpenCvDir = module;
     req.sampleFast = !settings.followPerformance;
     req.verifyDirectSource = [&] {
-      require(!c.clips[1].reformatted, "Follow RIFE requires a direct Source Read.");
+      require(!c.clips[1].reformatted, "Follow interpolation requires a direct Source Read.");
       acq.probe(1, c.clips[1].display.first, view);
     };
-    auto files = std::make_unique<CudaFiles>(c.results);
+    auto files = std::make_unique<SampleOutput>(c.results);
     destination = files->output.u8string();
     c.samples = std::move(files);
     hooks.slots = c.samples.get();
@@ -452,14 +459,15 @@ void solveFollow(FollowCapture &c, HostFrameAcquirer &acq, FollowInputs inputs, 
   require(!reader.pending, "Follow did not finish recording an input.");
   c.budget();
   std::ostringstream header;
-  header << (result.sampled ? "evaluated-cuda-v1" : "evaluated-clip-v2");
+  header << (!result.sampled ? "evaluated-clip-v2" :
+             result.samples.backend == perf::RifeBackend::Ffmpeg ? "evaluated-ffmpeg-v1" : "evaluated-cuda-v1");
   for (const auto &clip : c.clips) {
     header << " " << clip.display.first << " " << clip.display.last << " " << clip.rate.num << " " << clip.rate.den
            << " " << perf::sha256Hex(clip.file.data(), clip.file.size()) << " " << clip.bytes << " " << clip.modified;
   }
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
   if (result.sampled) {
-    require(destination.find_first_of("\r\n") == std::string::npos, "Invalid RIFE results directory.");
+    require(destination.find_first_of("\r\n") == std::string::npos, "Invalid interpolation results directory.");
     c.record = header.str() + "\n" + destination + "\n" + perf::serializeAnalysis(result);
     return;
   }
@@ -473,8 +481,9 @@ void restoreFollow(ViewRecord &v, Rational fps) {
   std::istringstream input(v.followRecord.substr(0, pos));
   std::string tag;
   input >> tag;
-  v.rifeCuda = tag == "evaluated-cuda-v1";
-  v.sourceFraming = v.rifeCuda || tag == "evaluated-clip-v2";
+  v.ffmpeg = tag == "evaluated-ffmpeg-v1";
+  v.sampled = v.ffmpeg || tag == "evaluated-cuda-v1";
+  v.sourceFraming = v.sampled || tag == "evaluated-clip-v2";
   require(v.sourceFraming || tag == "evaluated-clip-v1", "Unsupported Follow clip.");
   perf::Rate rates[2];
   for (int role = 0; role < 2; ++role) {
@@ -493,15 +502,15 @@ void restoreFollow(ViewRecord &v, Rational fps) {
   perf::Analysis a;
   std::string error;
   fs::path destination;
-  if (v.rifeCuda) {
+  if (v.sampled) {
     const auto end = v.followRecord.find('\n', pos + 1);
-    require(end != std::string::npos && end - pos <= 8192, "Invalid RIFE results directory.");
+    require(end != std::string::npos && end - pos <= 8192, "Invalid interpolation results directory.");
     const auto path = v.followRecord.substr(pos + 1, end - pos - 1);
     destination = fs::u8path(path);
-    require(destination.is_absolute() && path.find('\0') == std::string::npos, "Invalid RIFE results directory.");
-    require(destination.parent_path().filename() == "motion-align", "Invalid RIFE sample location.");
+    require(destination.is_absolute() && path.find('\0') == std::string::npos, "Invalid interpolation results directory.");
+    require(destination.parent_path().filename() == "motion-align", "Invalid interpolation sample location.");
     if (!perf::parseSampledAnalysis(v.followRecord.substr(end + 1), a, error)) throw HostAcquireError(error);
-    require(a.sampled && a.samples.backend == perf::RifeBackend::Cuda, "Invalid RIFE CUDA record.");
+    require(a.sampled && a.samples.backend == (v.ffmpeg ? perf::RifeBackend::Ffmpeg : perf::RifeBackend::Cuda), "Invalid interpolation record.");
   } else if (!perf::parseWholeAnalysis(v.followRecord.substr(pos + 1), a, error))
     throw HostAcquireError(error);
   require(a.targetStart == v.targetFirst && a.targetFps == perf::Rate{fps.num, fps.den} && a.sourceRate == rates[1] &&
@@ -516,11 +525,11 @@ void restoreFollow(ViewRecord &v, Rational fps) {
     v.result.sourceShots.push_back({shot.sourceBegin, shot.sourceEnd});
   }
   v.performance = a.settings.followPerformance;
-  if (v.rifeCuda) {
+  if (v.sampled) {
     require(a.targetStart == v.targetFirst && a.recipes.size() == static_cast<std::size_t>(v.targetLast - v.targetFirst + 1),
-            "Incomplete RIFE target range.");
+            "Incomplete interpolation target range.");
     require(a.donorFrames.size() == static_cast<std::size_t>(v.sourceLast - v.sourceFirst + 1),
-            "Incomplete RIFE donor range.");
+            "Incomplete interpolation donor range.");
     std::size_t shot = 0;
     for (std::size_t i = 0; i < a.recipes.size(); ++i) {
       while (i >= a.shots.at(shot).targetEnd) ++shot;
@@ -537,14 +546,14 @@ void restoreFollow(ViewRecord &v, Rational fps) {
       if (row.op == perf::SampleOpKind::Between) {
         const auto &slot = a.samples.slots.at(row.index);
         require(slot.width == a.sourceWidth && slot.height == a.sourceHeight && !slot.originX && !slot.originY,
-                "Invalid RIFE slot geometry.");
+                "Invalid interpolation slot geometry.");
         r.method = FastMethod::DoubleWarp; // request both donors for live identity checks
         r.donorIndex[0] = slot.lo;
         r.donorIndex[1] = slot.hi;
         const auto file = destination / ("slot-" + std::to_string(row.index) + ".rgba");
         v.samples.emplace(r.targetFrame, ViewRecord::SampleFile{file.u8string(), slot.payloadSha256});
       } else {
-        require(row.op == perf::SampleOpKind::Direct, "Invalid RIFE row.");
+        require(row.op == perf::SampleOpKind::Direct, "Invalid interpolation row.");
         r.donorIndex[0] = r.donorIndex[1] = row.index;
       }
       for (int k = 0; k < 2; ++k) r.donorFrame[k] = a.donorFrames.at(r.donorIndex[k]);

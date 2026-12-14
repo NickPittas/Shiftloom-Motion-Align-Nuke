@@ -87,15 +87,16 @@ struct Settle {
 // One ffmpeg run: writes `input`, keeps output frames 1..q-1 of `frameBytes`.
 std::vector<std::vector<std::uint8_t>> interpolate(const std::vector<std::uint8_t>& input, std::uint32_t w,
                                                    std::uint32_t h, std::size_t q, std::size_t frameBytes,
-                                                   const CancelFn& cancel) {
-  const std::vector<std::string> args = {
+                                                   const CancelFn& cancel, const std::string& fps) {
+  std::vector<std::string> args = {
       "ffmpeg", "-hide_banner", "-loglevel", "error",
       "-f", "rawvideo", "-pix_fmt", "yuv444p",
       "-video_size", std::to_string(w) + "x" + std::to_string(h),
       "-framerate", "1",
       "-i", "pipe:0",
-      "-vf", "minterpolate=fps=" + std::to_string(q) + ":mi_mode=mci:me_mode=bidir:scd=none",
+      "-vf", "minterpolate=fps=" + fps + ":mi_mode=mci:me_mode=bidir:scd=none",
       "-f", "rawvideo", "-pix_fmt", "yuv444p", "-"};
+  if (fps.find('/') != std::string::npos) args.insert(args.end() - 1, {"-frames:v", "2"});
   if (cancel()) throw cancelledError();
   std::unique_ptr<ChildProcess> child = start(args, true);
 
@@ -231,7 +232,8 @@ std::size_t checkedInterpolationSize(std::uint32_t width, std::uint32_t height, 
   return returned;
 }
 
-std::vector<Image> interpolateAnchors(const Image& a, const Image& b, std::size_t span, const CancelFn& cancel) {
+static std::vector<Image> sampleAnchors(const Image& a, const Image& b, std::size_t span,
+                                        const CancelFn& cancel, const std::string& fps) {
   if (a.empty() || b.empty()) throw engine("an anchor picture is empty");
   if (a.width != b.width || a.height != b.height) throw engine("the anchors differ in geometry");
   const std::size_t returned = checkedInterpolationSize(a.width, a.height, span);
@@ -244,7 +246,7 @@ std::vector<Image> interpolateAnchors(const Image& a, const Image& b, std::size_
   input.reserve(3 * frameBytes);  // A, B, B
   input.insert(input.end(), second.begin(), second.end());
   input.insert(input.end(), second.begin(), second.end());
-  const auto raw = interpolate(input, a.width, a.height, span, frameBytes, cancel);
+  const auto raw = interpolate(input, a.width, a.height, span, frameBytes, cancel, fps);
   std::vector<Image> out;
   out.reserve(returned);
   for (const auto& frame : raw) {
@@ -252,6 +254,18 @@ std::vector<Image> interpolateAnchors(const Image& a, const Image& b, std::size_
     out.push_back(yuv444ToRgb(frame, a.width, a.height));
   }
   return out;
+}
+
+std::vector<Image> interpolateAnchors(const Image& a, const Image& b, std::size_t span, const CancelFn& cancel) {
+  return sampleAnchors(a, b, span, cancel, std::to_string(span));
+}
+
+Image interpolateAt(const Image& a, const Image& b, double fraction, const CancelFn& cancel) {
+  if (!(fraction > 0 && fraction < 1)) throw engine("invalid FFmpeg sample time");
+  // Anchors are one second apart. Output frame 1 at rate 1/f lands at f.
+  const auto ticks = std::clamp(std::llround(fraction * 1000000), 1LL, 999999LL);
+  auto frames = sampleAnchors(a, b, 2, cancel, "1000000/" + std::to_string(ticks));
+  return std::move(frames.front());
 }
 
 }  // namespace shiftloom::fr::ffmpeg

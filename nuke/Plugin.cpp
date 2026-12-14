@@ -347,7 +347,7 @@ public:
                      "    start = target.firstFrame()\n"
 #ifdef SHIFTLOOM_NUKE_FOLLOW
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-                     "    if node['follow_performance'].value() or (node['rife_cuda'].value() and not node['whole_frames'].value()):\n"
+                     "    if node['follow_performance'].value() or (node['engine'].value() != 'Warp / blend' and not node['whole_frames'].value()):\n"
 #else
                      "    if node['follow_performance'].value():\n"
 #endif
@@ -369,13 +369,15 @@ public:
     Tooltip(f, "Overrides interpolation when enabled: every Target frame is one unaltered whole Source frame (no warp, no blend); uncertain frames are still listed in Status. Used by the next Analyze; an existing result is not changed.");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-    Bool_knob(f, &_rife, "rife_cuda", "RIFE CUDA");
+    static const char* const engines[] = {"RIFE CUDA", "FFmpeg", "Warp / blend", nullptr};
+    Enumeration_knob(f, &_engine, engines, "engine", "Engine");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Generate fractional Source frames on the GPU during Analyze. Use movie Reads. Keep whole Source frames disables interpolation.");
+    Tooltip(f, "RIFE CUDA for GPU interpolation, FFmpeg for draft previews, or legacy Fast warp / blend. Keep whole Source frames overrides interpolation.");
+    Obsolete_knob(f, "rife_cuda", "knob engine [expr {$value ? 0 : 2}]");
 #endif
     Bool_knob(f, &_follow, "follow_performance", "Follow Performance");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Use RIFE CUDA or Keep whole Source frames to match facial performance. Use a direct Source movie Read for RIFE CUDA. Target can use one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
+    Tooltip(f, "Use RIFE CUDA, FFmpeg or Keep whole Source frames to match facial performance. Use a direct Source movie Read for interpolation. Target can use one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
     static const char* const priorities[] = {"Face", "Lips", nullptr};
     Enumeration_knob(f, &_priority, priorities, "priority", "Priority");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
@@ -470,20 +472,23 @@ public:
         _runPairs = live<std::string>("pairs");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
         const bool follow = live<bool>("follow_performance");
-        bool cuda = false;
+        bool sampled = false;
+        int engine = 0;
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-        cuda = !_runWholeFrames && live<bool>("rife_cuda");
+        engine = live<int>("engine");
+        if (engine < 0 || engine > 2) throw mn::HostAcquireError("Invalid Motion Align engine.");
+        sampled = !_runWholeFrames && engine != 2;
 #endif
-        _movieCapture = follow || cuda;
+        _movieCapture = follow || sampled;
         if (_movieCapture) {
-          if (!_runWholeFrames && !cuda) throw mn::HostAcquireError("Choose RIFE CUDA or Keep whole Source frames for Follow.");
+          if (!_runWholeFrames && !sampled) throw mn::HostAcquireError("Choose RIFE CUDA, FFmpeg or Keep whole Source frames for Follow.");
           _clip = {};
           if (follow) _clip.scratch = mn::storageFolder(owner(), false);
-          if (cuda) _clip.results = mn::storageFolder(owner(), true);
+          if (sampled) _clip.results = mn::storageFolder(owner(), true);
           for (int i=0;i<2;++i) _clip.clips[i]=mn::snapshotClip(owner(),i);
           _settings = {};
           _settings.followPerformance = follow;
-          if (cuda) _settings.performance.sampling = ma::perf::Sampling::RifeCuda;
+          if (sampled) _settings.performance.sampling = engine == 0 ? ma::perf::Sampling::RifeCuda : ma::perf::Sampling::Ffmpeg;
           _settings.wholeFrames = true;
           _settings.detectCuts = _runDetectCuts;
           int priority = live<int>("priority");
@@ -830,7 +835,7 @@ private:
 #ifdef SHIFTLOOM_NUKE_FOLLOW
     for (const char* name : {
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-                             "rife_cuda",
+                             "engine",
 #endif
                              "follow_performance","priority","hold_enabled","hold_frame"}) {
       const auto* control=node.knob(name);
@@ -1010,7 +1015,7 @@ private:
         _clip.geometry[0]=tp;
         _clip.geometry[1]=sp;
         vj.maskFloats=ma::checkedMul(tp.width,tp.height);
-        progressMessage(_settings.followPerformance ? "Following facial performance" : "Fast timing and RIFE CUDA");
+        progressMessage(_settings.followPerformance ? "Following facial performance" : "Fast timing and interpolation");
         const auto start=std::chrono::steady_clock::now();
         try {
           mn::solveFollow(_clip,acq,{vj.target,vj.source,vj.targetMeta,vj.sourceMeta,vj.maskFrames},
@@ -1298,7 +1303,8 @@ private:
 
   bool _movieCapture=false, _workerUnsettled=false;
 #ifdef SHIFTLOOM_NUKE_FOLLOW
-  bool _rife=true, _follow=false, _hold=false;
+  int _engine=0;
+  bool _follow=false, _hold=false;
   int _priority=0, _holdFrame=1;
   mn::FollowCapture _clip;
   ma::perf::Settings _settings;

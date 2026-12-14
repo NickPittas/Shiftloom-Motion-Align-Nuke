@@ -1246,8 +1246,8 @@ std::string describeRecord(const RecordState& st) {
                     " single warp, " + std::to_string(blend) + " blend";
     if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
     if (!v.followRecord.empty()) {
-      if (v.rifeCuda) {
-        t = std::string(v.performance ? "Follow" : "Fast") + " RIFE CUDA: " + std::to_string(blend) +
+      if (v.sampled) {
+        t = std::string(v.performance ? "Follow" : "Fast") + (v.ffmpeg ? " FFmpeg: " : " RIFE CUDA: ") + std::to_string(blend) +
             " interpolated, " + std::to_string(direct) + " direct, " + std::to_string(rc.size()) + " Target / " +
             std::to_string(v.sourceHash.size()) + " Source frames";
         if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
@@ -1532,7 +1532,7 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const 
     readInputFrame(*job.donor[k], "Source donor", e.donor[k].meta, alpha[k], e.donor[k].rgba, cancelled);
     if (mismatch & (2u << k)) verifyFlaggedPixels(job, false, job.donor[k], e.donor[k].meta, rc.donorFrame[k], e.donor[k].rgba, cancelled);
   }
-  if (job.view->rifeCuda && e.nd == 2) {
+  if (job.view->sampled && e.nd == 2) {
     // All live donor checks have completed. Reuse the first buffer for
     // the immutable, top-down RGBA sample, flipping it into Nuke row order.
     const auto &sample = job.view->samples.at(rc.targetFrame);
@@ -1542,18 +1542,18 @@ void prepareEntry(FrameEntry& e, const RenderJob& job, unsigned mismatch, const 
     const auto height = static_cast<std::size_t>(e.donor[0].meta.format[3]);
     if (pixels.size() != stride * height || !std::filesystem::is_regular_file(path) ||
         std::filesystem::file_size(path) != pixels.size() * sizeof(float))
-      throw HostAcquireError("Missing or incomplete RIFE sample. Run Analyze again.");
+      throw HostAcquireError("Missing or incomplete interpolation sample. Run Analyze again.");
     std::ifstream file(path, std::ios::binary);
     Sha256 sha;
     for (auto y = height; y > 0; --y) {
       if (cancelled && cancelled()) throw Cancelled{};
       auto *row = pixels.data() + (y - 1) * stride;
       if (!file.read(reinterpret_cast<char*>(row), stride * sizeof(float)))
-        throw HostAcquireError("Cannot read RIFE sample. Run Analyze again.");
+        throw HostAcquireError("Cannot read interpolation sample. Run Analyze again.");
       sha.update(row, stride * sizeof(float));
     }
     if (toHex(sha.finish()) != sample.digest)
-      throw HostAcquireError("RIFE sample checksum failed. Run Analyze again.");
+      throw HostAcquireError("Interpolation sample checksum failed. Run Analyze again.");
     e.kind = OptionKind::Direct;
     e.nd = 1;
   }

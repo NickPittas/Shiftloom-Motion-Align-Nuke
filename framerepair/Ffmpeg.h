@@ -10,6 +10,9 @@
 
 namespace shiftloom::fr::ffmpeg {
 
+// One Motion Align sample at a fractional Source frame.
+Image interpolateAt(const Image& a, const Image& b, double fraction, const CancelFn& cancel);
+
 // FFmpeg on PATH with the minterpolate filter; success is cached.
 void ready(const CancelFn& cancel);
 
