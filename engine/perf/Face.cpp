@@ -1,5 +1,6 @@
 #include "engine/perf/Face.h"
 
+#include <cerrno>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -25,17 +26,27 @@ constexpr float kAlphaFloor = 1e-6f;
 [[noreturn]] void invalid(const std::string& what) { broke("the face worker's reply is invalid: " + what); }
 
 std::string readFile(const std::string& path, const std::string& what, std::size_t limit) {
-  std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
-  if (!in) notProvisioned(what);
+  const auto file = std::filesystem::u8path(path);
+  const auto fail = [&](const char* action, int code) {
+    const auto detail = code ? " (errno " + std::to_string(code) + ")" : std::string();
+    broke("Face: " + std::string(action) + " " + what + detail + ": " + path);
+  };
+  errno = 0;
+  std::ifstream in(file, std::ios::binary);
+  const int openError = errno;
+  if (!in) fail("cannot open", openError);
   std::string out;
   char buffer[65536];
   while (in) {
+    errno = 0;
     in.read(buffer, sizeof buffer);
+    const int readError = errno;
+    if (in.bad() || (in.fail() && !in.eof())) fail("cannot read", readError);
     const auto bytes = static_cast<std::size_t>(in.gcount());
-    if (bytes > limit - out.size()) notProvisioned(what);
+    if (bytes > limit - out.size()) fail("oversized", 0);
     out.append(buffer, bytes);
   }
-  if (!in.eof() || in.bad()) notProvisioned(what);
+  if (!in.eof()) fail("incomplete read of", 0);
   return out;
 }
 
