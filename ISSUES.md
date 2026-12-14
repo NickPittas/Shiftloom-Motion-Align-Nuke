@@ -5,7 +5,7 @@
 - [ ] AE preview stop produced five cancellation errors. Installed cancellation handling that returns PF_Interrupt_CANCEL and polls while queued. Recheck in AE after Kamino testing access returns.
 - [x] Dathomir RIFE Retimer worker reuse. Shot 46 rendered in 27 seconds (previously 92), one observed worker PID across 40 fractional frames, all 60 direct frames exact, fractional mean absolute RGB error 1.53e-7 versus Motion Align. See build/storage-live/reuse24.
 - [ ] Kamino AE RIFE Retimer worker reuse and preview cancellation need native verification.
-- [ ] Bring the After Effects panel up to the Nuke panel’s visual standard and verify in AE.
+- [ ] AE dark panel installed with timing graph, manual matches, repair markers and frame key editing. Verify drawing and interaction in AE.
 - [x] Dathomir normal Nuke profile installed. RIFE CUDA Analyze and Generate passed on shot 46.
 - [ ] AE Follow panel hidden-property error. Rebuilt with scriptable controls kept visible and conditional panel enablement. Verify in AE.
 - [ ] Kamino AE 2026 shot 46. Source out-point trimmed from 92 to 91 composition frames. AE reported “no current context” after accessibility-based Target selection. Analyze and playback unverified. Cause unknown.
