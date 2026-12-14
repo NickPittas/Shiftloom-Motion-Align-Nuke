@@ -34,5 +34,6 @@ struct FollowInputs {
 void solveFollow(FollowCapture &capture, HostFrameAcquirer &acq, FollowInputs inputs, int view, Rational fps,
                  const perf::Settings &settings, const std::function<bool()> &cancel,
                  const std::function<void(double)> &progress);
+void verifyFollowMovies(const RenderJob &job);
 void restoreFollow(ViewRecord &record, Rational fps);
 } // namespace shiftloom::ma::nuke

@@ -219,6 +219,14 @@ struct ViewRecord {
   // decisions remain intact, including holds immediately after a pin.
   std::map<std::int64_t, FastRecipe> pins;
   std::string followRecord;
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+  struct MovieIdentity {
+    std::string pathHash;
+    std::uint64_t bytes = 0;
+    std::int64_t modified = 0;
+    Rational rate{};
+  } movies[2];
+#endif
   std::size_t unresolved = 0, heldCount = 0;
   bool pin(std::int64_t target, std::int64_t source);
 };

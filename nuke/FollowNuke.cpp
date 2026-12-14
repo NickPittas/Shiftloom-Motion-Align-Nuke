@@ -69,6 +69,66 @@ std::uint64_t FollowCapture::budget() const {
   return cap - native;
 }
 
+namespace {
+Clip movieAt(Iop &image, std::int64_t frame, int view, const Clip *expected) {
+  Op *op = &image;
+  if (reformat(&image)) {
+    require(image.inputs() == 1, "Follow requires a single spatial Reformat.");
+    op = image.input(0);
+  }
+  auto *rd = dynamic_cast<Read *>(op);
+  require(rd && (!expected || rd->editVersionHash().value() == expected->nodeEdit), "Follow movie Read changed.");
+  rd->validate(true);
+  fullScale(*rd, frame, view);
+  auto *reader = rd->getReader();
+  require(reader && reader->videosequence() && rd->videosequence() && !rd->raw() &&
+              rd->output_type() == Read::IMAGE && !rd->ignore_missing_clip() && rd->frame_for_reader() == frame &&
+              reader->frame() == frame && rd->view_for_reader() == view &&
+              rd->current_view(&rd->outputContext()) == view,
+          "Follow requires an unretimed movie Read without proxy, raw, holds or missing frames.");
+  const char *file = rd->filename();
+  require(file && *file && reader->filename() && !std::strcmp(file, reader->filename()),
+          "Follow cannot identify the original movie.");
+  const std::string filename(file);
+  const auto path = fs::u8path(filename);
+  require(path.is_absolute() && fs::is_regular_file(path), "Follow requires a local movie file.");
+  const auto bytes = fs::file_size(path);
+  const auto modified = fs::last_write_time(path).time_since_epoch().count();
+  const auto key = DD::Image::MetaData::FRAME_RATE;
+  const auto mediaFps = rd->fetchMetaData(key).getDouble(key);
+  require(std::isfinite(mediaFps) && mediaFps > 0, "Follow cannot establish the movie frame rate.");
+  const auto rate = hostFpsRational(mediaFps);
+  Clip live;
+  live.file = filename;
+  live.rate = rate;
+  live.bytes = bytes;
+  live.modified = modified;
+  return live;
+}
+} // namespace
+
+// Called once during real validation, before either the direct or digest path.
+// File and metadata I/O must never run for every scanline.
+void verifyFollowMovies(const RenderJob &job) {
+  const auto &v = *job.view;
+  for (int role = 0; role < 2; ++role) {
+    auto *image = role ? job.donor[0] : job.target;
+    require(image, "Follow movie disconnected.");
+    image->validate(true);
+    const auto frame = role ? job.recipe->donorFrame[0] : job.outFrame;
+    fullScale(*image, frame, job.outView);
+    require(image->first_frame() == (role ? v.sourceFirst : v.targetFirst) &&
+                image->last_frame() == (role ? v.sourceLast : v.targetLast),
+            "Follow movie range changed. Run Analyze again.");
+    const auto live = movieAt(*image, frame, job.outView, nullptr);
+    const auto &saved = v.movies[role];
+    require(live.bytes == saved.bytes && live.modified == saved.modified &&
+                live.rate.num == saved.rate.num && live.rate.den == saved.rate.den &&
+                perf::sha256Hex(live.file.data(), live.file.size()) == saved.pathHash,
+            "Follow movie identity or media rate changed. Run Analyze again.");
+  }
+}
+
 void FollowCapture::inspect(HostFrameAcquirer &acq) {
   acq.inspectWith([this](Iop &image, int role, std::int64_t frame, int view) {
     require(role == 0 || role == 1, "Invalid Follow role.");
@@ -85,33 +145,11 @@ void FollowCapture::inspect(HostFrameAcquirer &acq) {
                 image.r() > image.x() && image.t() > image.y() && image.haveHash(),
             "Follow input geometry, range or graph identity changed.");
     require(reformat(&image) == clip.reformatted, "Follow input topology changed.");
-    Op *op = &image;
-    if (clip.reformatted) {
-      require(image.inputs() == 1, "Follow requires a single spatial Reformat.");
-      op = image.input(0);
-    }
-    auto *rd = dynamic_cast<Read *>(op);
-    require(rd && rd->editVersionHash().value() == clip.nodeEdit, "Follow movie Read changed.");
-    rd->validate(true);
-    fullScale(*rd, frame, view);
-    auto *reader = rd->getReader();
-    require(reader && reader->videosequence() && rd->videosequence() && !rd->raw() &&
-                rd->output_type() == Read::IMAGE && !rd->ignore_missing_clip() && rd->frame_for_reader() == frame &&
-                reader->frame() == frame && rd->view_for_reader() == view &&
-                rd->current_view(&rd->outputContext()) == view,
-            "Follow requires an unretimed movie Read without proxy, raw, holds or missing frames.");
-    const char *file = rd->filename();
-    require(file && *file && reader->filename() && !std::strcmp(file, reader->filename()),
-            "Follow cannot identify the original movie.");
-    const std::string filename(file);
-    const auto path = fs::u8path(filename);
-    require(path.is_absolute() && fs::is_regular_file(path), "Follow requires a local movie file.");
-    const auto bytes = fs::file_size(path);
-    const auto modified = fs::last_write_time(path).time_since_epoch().count();
-    const auto key = DD::Image::MetaData::FRAME_RATE;
-    const auto mediaFps = rd->fetchMetaData(key).getDouble(key);
-    require(std::isfinite(mediaFps) && mediaFps > 0, "Follow cannot establish the movie frame rate.");
-    const auto rate = hostFpsRational(mediaFps);
+    const auto live = movieAt(image, frame, view, &clip);
+    const auto &filename = live.file;
+    const auto rate = live.rate;
+    const auto bytes = live.bytes;
+    const auto modified = live.modified;
     if (clip.file.empty()) {
       clip.file = filename;
       clip.rate = rate;
@@ -291,6 +329,7 @@ void restoreFollow(ViewRecord &v, Rational fps) {
                 rate.num > 0 && rate.den > 0 && bytes && pathHash.size() == 64 &&
                 pathHash.find_first_not_of("0123456789abcdef") == std::string::npos,
             "Invalid Follow media identity.");
+    v.movies[role] = {std::move(pathHash), bytes, modified, {rate.num, rate.den}};
   }
   require((input >> std::ws).eof(), "Unexpected Follow metadata.");
   perf::Analysis a;

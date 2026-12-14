@@ -232,6 +232,9 @@ public:
         if (!currentInputsMatch(*job.view)) _stateWhy = "the connected inputs changed since the last analysis; run Analyze again";
         else {
           try {
+#ifdef SHIFTLOOM_NUKE_FOLLOW
+            if (!job.view->followRecord.empty()) mn::verifyFollowMovies(job);
+#endif
             _directRows = mn::verifyLiveBindings(job) == 0 && mn::canReadDirectRows(job);
           } catch (const std::exception& e) {
             _stateWhy = e.what();

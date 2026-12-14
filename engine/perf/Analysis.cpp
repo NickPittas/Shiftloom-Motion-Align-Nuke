@@ -295,6 +295,13 @@ void checkWhole(const Analysis& a) {
   for (const auto& shot:a.shots)
     if (shot.targetBegin>=shot.targetEnd || shot.targetEnd>n || shot.sourceBegin>=shot.sourceEnd ||
         shot.sourceEnd>m) refuse("invalid Follow shot bounds");
+  if (opt.holdAfter) {
+    const auto offset = *opt.holdAfter - a.targetStart;
+    const auto& last = a.shots.back();
+    if (offset < 0 || static_cast<std::uint64_t>(offset) < last.targetBegin ||
+        static_cast<std::uint64_t>(offset) >= last.targetEnd)
+      refuse("Follow hold outside final Target shot");
+  }
   for (std::size_t i=0;i<n;++i) {
     const auto& d=a.decisions[i];
     const auto& r=a.recipes[i];
@@ -307,7 +314,7 @@ void checkWhole(const Analysis& a) {
                    d.phase!=a.decisions[i-1].phase || d.status!=a.decisions[i-1].status))
       refuse("inconsistent Follow hold");
     const auto& shot=a.shots[d.shot];
-    if ((!d.hold && (i<shot.targetBegin || i>=shot.targetEnd)) ||
+    if (i<shot.targetBegin || i>=shot.targetEnd ||
         d.donor<shot.sourceBegin || d.donor>=shot.sourceEnd) refuse("Follow decision outside shot");
     for (auto channel:{d.patchChannel,d.landmarkChannel}) {
       for (auto j:{channel.fwdWinner,channel.fwdRunner}) if (j && *j>=m) refuse("invalid Forward rank");
