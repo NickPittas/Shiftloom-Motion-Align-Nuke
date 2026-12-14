@@ -12,7 +12,7 @@ import sys
 import tempfile
 import urllib.request
 
-TOOLS = Path(__file__).parent
+WINDOWS_TOOLS = Path(__file__).parent
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
 MODEL_SHA = "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
 MODEL_BYTES = 3758596
@@ -37,7 +37,7 @@ def face(root):
         windows_face(root)
         return
 
-    tools = TOOLS.resolve()
+    tools = Path(__file__).resolve().parent
     runtime = root / "python/motion-align-face/1.4.0"
     model = root / "models/motion-align-face/float16-1/face_landmarker.task"
     lock = tools / "motion-align-face-lock.txt"
@@ -325,33 +325,32 @@ def windows_face_model(files, model):
 
 
 def windows_face_child(files, command, *, stdin=None):
-    # Keep private files if creation is interrupted before Python returns the child handle.
+    # An interrupted or failed child can leave descendants (such as ensurepip) running.
     files.child_unsettled = True
     process = None
     try:
         process = subprocess.Popen(command, stdin=stdin)
         status = process.wait()
-        files.child_unsettled = False
     except BaseException:
         if process is not None:
             try:
                 if process.poll() is None:
                     process.terminate()
                 process.wait()
-                files.child_unsettled = False
             except BaseException as error:
                 print(f"Could not settle Face setup child {process.pid}: {error}", file=sys.stderr)
         raise
     if status:
         raise subprocess.CalledProcessError(status, command)
+    files.child_unsettled = False
 
 
 def windows_face(root):
     files = WindowsFaceFiles()
     runtime = root / "python/motion-align-face/1.4.0"
     model = root / "models/motion-align-face/float16-1/face_landmarker.task"
-    lock = TOOLS / "motion-align-face-lock.txt"
-    worker = TOOLS / "motion_align_face.py"
+    lock = WINDOWS_TOOLS / "motion-align-face-lock.txt"
+    worker = WINDOWS_TOOLS / "motion_align_face.py"
     interpreter = Path(sys.executable)
     receipt = runtime / "ready.json"
     runtime_move_started = False
@@ -490,7 +489,8 @@ def main():
         else:
             face(root)
     else:
-        subprocess.run([sys.executable, "-I", TOOLS.resolve() / "rife_setup.py", root / "python/rife"], check=True)
+        tools = Path(__file__).resolve().parent
+        subprocess.run([sys.executable, "-I", tools / "rife_setup.py", root / "python/rife"], check=True)
         print(f"RIFE runtime staged. Inference still requires a qualified backend profile in {root / 'rife-profiles'}.")
 
 
