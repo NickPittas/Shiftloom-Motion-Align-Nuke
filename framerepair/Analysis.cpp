@@ -84,6 +84,8 @@ struct Call {
   Frame acquire(std::size_t ordinal, std::uint64_t retainedSpan=0) {
     return source.read(
         ordinal, [this,retainedSpan](uint32_t w, uint32_t h, uint64_t storage) {
+          if (!w || !h || uint64_t(w) * h > 16777216)
+            throw Error(ErrorKind::Engine, "invalid Source receipt dimensions");
           if (widthSeen && (w != widthSeen || h != heightSeen))
             throw Error(ErrorKind::Sink,
                         "Source dimensions changed during Frame Repair");
@@ -306,7 +308,7 @@ void detail::execute(Source &source, Job &job, const AnalyseOptions &opts,
   input.blocked = [](void *ctx, uint64_t first, uint64_t end,
                      const uint8_t *reason, uint64_t length) {
     return Call::guard(ctx, [&](Call &c) {
-      require(first < end && end <= c.analysis.count && length <= 4096,
+      require(first < end && end <= c.analysis.count && reason && length && length <= 4096,
               "invalid unresolved repair range");
       for (auto i = first; i < end; ++i)
         c.settle(i);
@@ -328,8 +330,12 @@ void detail::execute(Source &source, Job &job, const AnalyseOptions &opts,
       &input, error, sizeof(error));
   if (call.failure)
     std::rethrow_exception(call.failure);
-  if (failed)
-    throw Error(ErrorKind::Input, reinterpret_cast<const char *>(error));
+  if (failed) {
+    const auto kind = failed == SlCancelled ? ErrorKind::Cancelled
+                     : failed == SlSink ? ErrorKind::Sink
+                     : failed == SlInput ? ErrorKind::Input : ErrorKind::Engine;
+    throw Error(kind, reinterpret_cast<const char *>(error));
+  }
   require(call.completed == call.expected,
           "the repair engine omitted requested frames");
   call.check();

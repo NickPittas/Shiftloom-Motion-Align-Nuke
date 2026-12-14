@@ -1023,8 +1023,12 @@ std::filesystem::path directMovie(SPBasicSuite* basic, AEGP_LayerH layer,
   auto* z=std::find(start,end,A_UTF16Char{});
   if (z==start || z==end) refuse("Invalid Source movie path.");
   const std::filesystem::path path(std::wstring(start,z));
-  if(!path.is_absolute() || !std::filesystem::is_regular_file(path)) refuse("Source movie unavailable.");
-  return std::filesystem::canonical(path);
+  std::error_code ec;
+  if (!path.is_absolute() || !std::filesystem::is_regular_file(path,ec) || ec)
+    refuse("Source movie unavailable.");
+  const auto canonicalPath = std::filesystem::canonical(path,ec);
+  if (ec) refuse("Cannot resolve the Source movie path.");
+  return canonicalPath;
 }
 
 struct RoleTime {
@@ -1827,8 +1831,11 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   };
   std::optional<std::pair<std::uint64_t,ma::Digest>> movieIdentity;
   if (direct) request.verifyDirectSource=[&] {
-    const auto length=std::filesystem::file_size(sg.movie);
-    const auto stamp=std::filesystem::last_write_time(sg.movie);
+    std::error_code ec;
+    const auto length=std::filesystem::file_size(sg.movie,ec);
+    if (ec) refuse("Cannot read the Source movie size.");
+    const auto stamp=std::filesystem::last_write_time(sg.movie,ec);
+    if (ec) refuse("Cannot read the Source movie modification time.");
     std::ifstream file(sg.movie,std::ios::binary);
     if (!length || !file) refuse("Cannot open the Source movie for identity verification.");
     ma::Sha256 hash;
@@ -1836,14 +1843,15 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     std::uint64_t read=0;
     while (read<length) {
       pollCancel();
-      if(cancelFlag.load()) throw Aborted();
+      if(cancelFlag.load()) return; // Both callers check cancellation before proceeding.
       const auto bytes=static_cast<std::streamsize>(std::min<std::uint64_t>(block.size(),length-read));
       if(!file.read(block.data(),bytes)) refuse("Source movie changed during verification.");
       hash.update(block.data(),static_cast<size_t>(bytes));
       read+=bytes;
     }
     const auto actual=std::make_pair(read,hash.finish());
-    if (std::filesystem::file_size(sg.movie)!=length || std::filesystem::last_write_time(sg.movie)!=stamp ||
+    if (std::filesystem::file_size(sg.movie,ec)!=length || ec ||
+        std::filesystem::last_write_time(sg.movie,ec)!=stamp || ec ||
         (movieIdentity && *movieIdentity!=actual)) refuse("The Source movie changed during Analyse.");
     movieIdentity=actual;
   };

@@ -182,6 +182,8 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
     const std::int64_t g = in.coverage.frames[index];
     const Picture frame = readFrame(reader, Role::Source, g);
     admit(frame, "Source");
+    if (frame.formatWidth != source.formatWidth || frame.formatHeight != source.formatHeight)
+      refuse("Source: the format changes inside the analysed range");
     record(Role::Source, g, frame);
     const Measurement measurement = session.detect(FaceKey{seq++, Stream::Source, g}, frame);
     in.follow->push(measurement.key,index,&measurement,nullptr);

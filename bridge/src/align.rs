@@ -8,6 +8,20 @@ use shiftloom_engines::{
     input::Placement,
 };
 use std::{collections::BTreeMap, ffi::c_void};
+fn classify(category: &Category, e: shiftloom_engines::align::AlignError) -> String {
+    use shiftloom_engines::align::AlignError::*;
+    category.set(match &e {
+        Input(_) => Failure::Input,
+        Matcher(_) => Failure::Engine,
+        Cancelled => Failure::Cancelled,
+    });
+    e.to_string()
+}
+fn copy_buffer<T: Copy>(values: &[T], category: &Category) -> Res<Vec<T>> {
+    let mut out = reserved(values.len(), category)?;
+    out.extend_from_slice(values);
+    Ok(out)
+}
 type Ptr = *mut c_void;
 #[repr(C)]
 struct Score {
@@ -121,6 +135,7 @@ struct State {
     _permit: Permit,
     n: u64,
     m: u64,
+    frames: Vec<i64>,
     target: Vec<Sample>,
     source: Vec<Sample>,
     consumed: bool,
@@ -132,7 +147,7 @@ fn check(ok: bool) -> Res<()> {
         Err("invalid Follow Performance data".into())
     }
 }
-unsafe fn job<'a>(p: *const Job) -> Res<&'a Job> {
+unsafe fn job<'a>(p: *const Job, category: &Category) -> Res<&'a Job> {
     let j = &unsafe { borrowed(p, 1)? }[0];
     check(
         j.version == 1
@@ -141,9 +156,12 @@ unsafe fn job<'a>(p: *const Job) -> Res<&'a Job> {
             && !j.ctx.is_null()
             && (1..=4096).contains(&j.n)
             && (1..=4096).contains(&j.m)
+            && (1..=16777216).contains(&(u64::from(j.tw) * u64::from(j.th)))
+            && (1..=16777216).contains(&(u64::from(j.sw) * u64::from(j.sh)))
             && j.mask <= 1,
     )?;
     if (j.poll.unwrap())(j.ctx, -1.) != 0 {
+        category.set(Failure::Cancelled);
         return Err("Follow cancelled".into());
     }
     Ok(j)
@@ -155,15 +173,16 @@ pub unsafe extern "C" fn sl_follow_begin_v1(
     e: *mut u8,
     len: u64,
 ) -> u8 {
-    boundary(e, len, || unsafe {
-        let j = job(p)?;
+    boundary(e, len, |category| unsafe {
+        let j = job(p, category)?;
         check(!out.is_null() && out.is_aligned())?;
         *out = Box::into_raw(Box::new(State {
-            _permit: Permit::take()?,
+            _permit: Permit::take(category)?,
             n: j.n,
             m: j.m,
-            target: Vec::with_capacity(j.n as usize),
-            source: Vec::with_capacity(j.m as usize),
+            frames: copy_buffer(borrowed(j.frames, j.m as usize)?, category)?,
+            target: reserved(j.n as usize, category)?,
+            source: reserved(j.m as usize, category)?,
             consumed: false,
         }))
         .cast();
@@ -184,8 +203,8 @@ pub unsafe extern "C" fn sl_follow_push_v1(
     e: *mut u8,
     len: u64,
 ) -> u8 {
-    boundary(e, len, || unsafe {
-        let j = job(p)?;
+    boundary(e, len, |category| unsafe {
+        let j = job(p, category)?;
         let s = state(h, j)?;
         let m = &borrowed(m, 1)?[0];
         let target = s.target.len() < s.n as usize;
@@ -205,7 +224,7 @@ pub unsafe extern "C" fn sl_follow_push_v1(
                 .checked_add(index as i64)
                 .ok_or("Target range overflow")?
         } else {
-            borrowed(j.frames, j.m as usize)?[index]
+            s.frames[index]
         };
         check(graph == m.graph)?;
         let key = Key {
@@ -224,6 +243,7 @@ pub unsafe extern "C" fn sl_follow_push_v1(
             let pixels = u64::from(m.width) * u64::from(m.height);
             check(
                 m.available == 1
+                    && (m.width, m.height) == (if target { (j.tw, j.th) } else { (j.sw, j.sh) })
                     && (1..=16777216).contains(&pixels)
                     && m.rgb_size == 3 * pixels
                     && m.valid_size == pixels
@@ -265,12 +285,12 @@ pub unsafe extern "C" fn sl_follow_push_v1(
             let measurement = Measurement {
                 key,
                 size: (m.width, m.height),
-                rgb: borrowed(m.rgb, m.rgb_size as usize)?.to_vec(),
-                valid: borrowed(m.valid, m.valid_size as usize)?.to_vec(),
+                rgb: copy_buffer(borrowed(m.rgb, m.rgb_size as usize)?, category)?,
+                valid: copy_buffer(borrowed(m.valid, m.valid_size as usize)?, category)?,
                 faces,
             };
             features::extract(&measurement, (!mask.is_empty()).then_some(mask))
-                .map_err(|err| err.to_string())?
+                .map_err(|err| classify(category, err))?
         };
         if target {
             s.target.push(sample)
@@ -282,7 +302,7 @@ pub unsafe extern "C" fn sl_follow_push_v1(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_follow_destroy_v1(h: Ptr) {
-    if !h.is_null() {
+    if !h.is_null() && h.cast::<State>().is_aligned() {
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             drop(Box::from_raw(h.cast::<State>()))
         }));
@@ -392,13 +412,14 @@ fn row(d: &Decision, sample: Option<&ResolvedSample>) -> Row {
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sl_follow_solve_v1(p: *const Job, h: Ptr, e: *mut u8, len: u64) -> u8 {
-    boundary(e, len, || unsafe {
-        let j = job(p)?;
+    boundary(e, len, |category| unsafe {
+        let j = job(p, category)?;
         let s = state(h, j)?;
         s.consumed = true;
         let (n, m) = (j.n as usize, j.m as usize);
         check(
-            s.target.len() == n
+            s.frames == borrowed(j.frames, m)?
+                && s.target.len() == n
                 && s.source.len() == m
                 && j.shot_count <= j.n.min(j.m)
                 && j.pin_count <= j.n
@@ -436,8 +457,8 @@ pub unsafe extern "C" fn sl_follow_solve_v1(p: *const Job, h: Ptr, e: *mut u8, l
             }
         }
         let coverage = PerformanceCoverage {
-            frames: borrowed(j.frames, m)?.to_vec(),
-            native: borrowed(j.native, m)?.to_vec(),
+            frames: std::mem::take(&mut s.frames),
+            native: copy_buffer(borrowed(j.native, m)?, category)?,
             rate: (j.sn, j.sd),
             held: j.held,
             absent: j.absent,
@@ -491,14 +512,14 @@ pub unsafe extern "C" fn sl_follow_solve_v1(p: *const Job, h: Ptr, e: *mut u8, l
         let decisions = solve(&mut inputs, &options, &cancelled, &|v| {
             poll(j.ctx, v);
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| classify(category, e))?;
         check(decisions.len() == n)?;
         let samples = if j.sampling == 0 {
             None
         } else {
             Some(
                 resolve_samples(&inputs, &decisions, &options, &cancelled)
-                    .map_err(|e| e.to_string())?,
+                    .map_err(|e| classify(category, e))?,
             )
         };
         if let Some(ref samples) = samples {
@@ -510,6 +531,7 @@ pub unsafe extern "C" fn sl_follow_solve_v1(p: *const Job, h: Ptr, e: *mut u8, l
                 check(v.shot as usize == d.shot)?;
             }
             if cancelled() || emit(j.ctx, &row(d, sample)) != 0 {
+                category.set(Failure::Sink);
                 return Err("Follow result delivery stopped".into());
             }
         }

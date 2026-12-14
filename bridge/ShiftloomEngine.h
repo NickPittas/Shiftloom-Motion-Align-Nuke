@@ -3,6 +3,10 @@
 #include <cstdint>
 #include <type_traits>
 
+// Nonzero return codes from the exported functions. Callback codes are private
+// to their individual protocols. The caller's first exception takes precedence.
+enum SlFailure : uint8_t { SlInput = 1, SlCancelled, SlEngine, SlSink };
+
 // Owned by the caller. Frame data is top-down linear RGBA, valid until release.
 // All callbacks run synchronously on the entering thread and must not throw.
 extern "C" {

@@ -307,7 +307,10 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   cp.tick();
   cp.rethrow();  // surface a retained checkpoint failure before more work.
   if(fractional && !request.verifyDirectSource) refuse("Follow RIFE requires verified direct movie footage");
-  if(fractional)request.verifyDirectSource();
+  if (fractional) {
+    request.verifyDirectSource();
+    checkCancel(cancel);
+  }
   Inputs inputs = collectShots(request.target, request.source, request.settings.matchMask, request.settings.detectCuts, fractional,
                                request.followBudgetBytes,request.face, *hooks.reader, *hooks.identity, cancel,
                                [&](float f) { progress(Stage::Reading, read * f); });
@@ -327,6 +330,7 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
     cp.tick();
     cp.rethrow();
     request.verifyDirectSource();
+    checkCancel(cancel);
     out.sampled = true;
   }
   out.sourceRate = inputs.coverage.rate;
@@ -398,11 +402,17 @@ Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& fai
     out = std::move(next);  // last: a throwing host progress callback must not leave `out` changed.
     return Status::Ok;
   } catch (const Error& e) {
-    surface(isCancelled(hooks.cancelled) ? Status::Cancelled : e.status, e.what());
+    try {
+      surface(isCancelled(hooks.cancelled) ? Status::Cancelled : e.status, e.what());
+    } catch (...) {
+      surface(Status::Failed, "Motion Align cancellation callback failed");
+    }
   } catch (const std::bad_alloc&) {
     surface(Status::Failed, "Motion Align ran out of memory");
   } catch (const std::exception& e) {
     surface(Status::Failed, e.what());
+  } catch (...) {
+    surface(Status::Failed, "Unexpected Motion Align host callback failure");
   }
   return failure.status;
 }

@@ -1,4 +1,4 @@
-use super::{Permit, borrowed, boundary};
+use super::{Category, Failure, Permit, borrowed, boundary};
 use effectcraft_raster::Image;
 use shiftloom_engines::{
     Res,
@@ -79,6 +79,7 @@ const _: () = {
     assert!(size_of::<Frame>() == 56 && std::mem::offset_of!(Frame, alpha) == 48);
 };
 struct Reader<'a> {
+    category: &'a Category,
     job: &'a Job,
     stopped: AtomicBool,
     solving: Cell<bool>,
@@ -92,6 +93,7 @@ impl Drop for Release<'_> {
 impl Reader<'_> {
     fn stop(&self) -> bool {
         if !self.stopped.load(Ordering::Acquire) && (self.job.cancel.unwrap())(self.job.ctx) != 0 {
+            self.category.set(Failure::Cancelled);
             self.stopped.store(true, Ordering::Release);
         }
         self.stopped.load(Ordering::Acquire)
@@ -131,13 +133,13 @@ impl Reader<'_> {
             if (f.width, f.height) != (a.width, a.height) {
                 return Err("incorrect interpolated geometry".into());
             }
-            frames.push(f.image()?);
+            frames.push(f.image(self.category)?);
         }
         Ok(frames)
     }
 }
 impl Frame {
-    fn image(&self) -> Res<Image> {
+    fn image(&self, category: &Category) -> Res<Image> {
         if self.count == 0
             || self.count > 16_777_216
             || self.count != u64::from(self.width) * u64::from(self.height)
@@ -146,8 +148,10 @@ impl Frame {
         }
         let pixels = unsafe { borrowed(self.pixels, self.count as usize)? };
         let mut data = Vec::new();
-        data.try_reserve_exact(pixels.len())
-            .map_err(|_| "insufficient frame memory")?;
+        data.try_reserve_exact(pixels.len()).map_err(|_| {
+            category.set(Failure::Engine);
+            "insufficient frame memory"
+        })?;
         data.extend_from_slice(pixels);
         Ok(Image {
             width: self.width,
@@ -192,7 +196,7 @@ impl FrameReader for Reader<'_> {
                 _ => return Err("invalid alpha".into()),
             };
             Ok(PinFrame {
-                image: Arc::new(f.image()?),
+                image: Arc::new(f.image(self.category)?),
                 alpha,
                 placement: Placement {
                     format: (f.format_w, f.format_h),
@@ -222,8 +226,8 @@ impl Session for Rife<'_> {
         self.0.check((j.close.unwrap())(j.ctx))
     }
 }
-fn execute(j: &Job, generate: bool) -> Res<()> {
-    let _permit = Permit::take()?;
+fn execute(j: &Job, generate: bool, category: &Category) -> Res<()> {
+    let _permit = Permit::take(category)?;
     if j.version != 1
         || j.size as usize != size_of::<Job>()
         || j.ctx.is_null()
@@ -262,6 +266,7 @@ fn execute(j: &Job, generate: bool) -> Res<()> {
         return Err("invalid repair ordinals".into());
     }
     let reader = Reader {
+        category,
         job: j,
         stopped: AtomicBool::new(false),
         solving: Cell::new(false),
@@ -386,6 +391,7 @@ fn generate_frames(
     d: &fr::Decisions<'_>,
     engine: fr::EngineChoice,
 ) -> Res<()> {
+    let category = reader.category;
     let j = reader.job;
     let effective = d.effective(Some(engine));
     if let Some((lo, hi)) = d.orphaned_holds(&effective).first() {
@@ -473,7 +479,20 @@ fn generate_frames(
             ))
         },
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| {
+        if category.get() == Failure::Input {
+            category.set(match &e {
+                RepairError::Engine(_) => Failure::Engine,
+                RepairError::Cancelled => Failure::Cancelled,
+                RepairError::Sink(_) => Failure::Sink,
+                RepairError::Input(_) => Failure::Input,
+            });
+        }
+        e.to_string()
+    })?;
+    if reader.stop() {
+        return Err("repair interrupted".into());
+    }
     for u in outcome.unresolved {
         report(u.start, u.end, &u.reason)?;
     }
@@ -481,13 +500,13 @@ fn generate_frames(
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sl_fr_analyse_v1(job: *const Job, error: *mut u8, len: u64) -> u8 {
-    boundary(error, len, || {
-        execute(&unsafe { borrowed(job, 1)? }[0], false)
+    boundary(error, len, |category| {
+        execute(&unsafe { borrowed(job, 1)? }[0], false, category)
     })
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn sl_fr_generate_v1(job: *const Job, error: *mut u8, len: u64) -> u8 {
-    boundary(error, len, || {
-        execute(&unsafe { borrowed(job, 1)? }[0], true)
+    boundary(error, len, |category| {
+        execute(&unsafe { borrowed(job, 1)? }[0], true, category)
     })
 }
