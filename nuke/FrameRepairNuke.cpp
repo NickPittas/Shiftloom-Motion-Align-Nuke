@@ -344,6 +344,9 @@ public:
         throw mn::HostAcquireError("Disconnected repair input.");
       mn::PixelReservation pixels; // Release only after the restored plane has been copied and destroyed.
       auto picture = mn::repairedImage(pixels, *saved_, *row, ops, linkedFps(), [this] { return aborted(); });
+      // writableAt indexes existing storage. Nuke may supply an unallocated plane.
+      if (!plane.writable())
+        throw mn::HostAcquireError("Nuke could not allocate the repair output plane.");
       const auto &b = plane.bounds();
       for (int y = b.y(); y < b.t(); ++y) {
         if (aborted())
