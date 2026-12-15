@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# The release builder appends a checksummed gzip archive to this script.
+online=0
+reuse=0
+downloads=()
 set -euo pipefail
 umask 077
 die() { echo "Shiftloom: $*" >&2; exit 1; }
@@ -32,9 +34,12 @@ done
 [[ ! -e $base/cpython || -f $base/cpython/bin/python3.12 ]] || die 'Unrecognized Python folder.'
 [[ ! -e $base/runtime || -f $base/runtime/python/rife/manifest.json || -f $base/runtime/python/motion-align-face/1.4.0/ready.json ]] || die 'Unrecognized runtime folder.'
 [[ ! -e $profile/ShiftloomMotionAlign ]] || die 'Move the older ShiftloomMotionAlign directory outside the Nuke profile first.'
-payload() { tail -n +"$(awk '/^__SHIFTLOOM_PAYLOAD__$/ {print NR+1; exit}' "$0")" "$0"; }
-echo 'Checking offline package...'
-[[ $(payload | sha256sum | cut -d' ' -f1) = @SHA256@ ]] || die 'Damaged installer.'
+# ONLINE_CONFIG
+if (( ! online )); then
+    payload() { tail -n +"$(awk '/^__SHIFTLOOM_PAYLOAD__$/ {print NR+1; exit}' "$0")" "$0"; }
+    echo 'Checking offline package...'
+    [[ $(payload | sha256sum | cut -d' ' -f1) = @SHA256@ ]] || die 'Damaged installer.'
+fi
 stage=$(mktemp -d "$base/.install.XXXXXXXX")
 temp=
 backup=
@@ -54,8 +59,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 temp=$(mktemp -d "$profile/.shiftloom.XXXXXXXX")
-echo 'Unpacking Nuke nodes, Face and RIFE CUDA...'
-payload | tar -xzf - --no-same-owner -C "$stage"
+if (( online )); then
+    online_unpack
+else
+    echo 'Unpacking Nuke nodes, Face and RIFE CUDA...'
+    payload | tar -xzf - --no-same-owner -C "$stage"
+fi
 cp -a "$stage/$node" "$temp/"
 module=$temp/$node/ShiftloomMotionAlign.so
 deps=$(LD_LIBRARY_PATH="$host" ldd "$module" 2>&1) || die "$deps"
@@ -86,7 +95,7 @@ configure() {
         printf 'home = %s/cpython/bin\ninclude-system-site-packages = false\nversion = 3.12.9\n' "$1" > "$v/pyvenv.cfg"
     done
 }
-configure "$stage"
+if (( ! reuse )); then configure "$stage"; fi
 echo 'Loading the Face model...'
 MPLCONFIGDIR="$stage/mpl" "$stage/runtime/python/motion-align-face/1.4.0/venv/bin/python" -IB "$temp/$node/tools/motion_align_face.py" --model "$stage/runtime/models/motion-align-face/float16-1/face_landmarker.task" </dev/null
 echo 'Running RIFE CUDA inference...'
@@ -108,14 +117,19 @@ PY
 idle
 backup=$(mktemp -d "$base/backup-$(date +%Y%m%d-%H%M%S)-XXXX")
 echo "Backup: $backup"
-for p in "$profile/$node" "$base/runtime" "$base/cpython"; do
+previous=("$profile/$node")
+if (( ! reuse )); then previous+=("$base/runtime" "$base/cpython"); fi
+for p in "${previous[@]}"; do
     if [[ -e $p ]]; then mv -- "$p" "$backup/"; saved+=("$p"); fi
 done
-for d in cpython runtime; do mv -- "$stage/$d" "$base/"; placed+=("$base/$d"); done
-configure "$base"
+if (( ! reuse )); then
+    for d in cpython runtime; do mv -- "$stage/$d" "$base/"; placed+=("$base/$d"); done
+    configure "$base"
+fi
 mv -- "$temp/$node" "$profile/"; placed+=("$profile/$node")
 if [[ -f $init ]]; then cp -p "$init" "$backup/init.py"; fi
 mv -f -- "$temp/init.py" "$init"
+if (( online )); then rm -f -- "${downloads[@]}" || echo "Could not clear $cache" >&2; fi
 echo "Installed Motion Align, Frame Repair and RIFE Retimer in $profile/$node"
 exit 0
 __SHIFTLOOM_PAYLOAD__

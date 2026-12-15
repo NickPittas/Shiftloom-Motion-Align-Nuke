@@ -27,4 +27,15 @@ find "$stage/cpython/bin" -mindepth 1 ! -name python3.12 -delete
 rm -rf "$stage"/cpython/{include,lib/pkgconfig,lib/python3.12/config-*}
 sed -i -E 's@/home/[^"]*/cpython-3\.12\.9-linux-x86_64-gnu@/opt/shiftloom-python@g' "$stage"/cpython/lib/python3.12/_sysconfigdata_*.py
 if find "$stage" -type l -lname '/*' -print -quit | grep -q .; then echo 'Absolute runtime symlink' >&2; exit 1;fi
-tar --sort=name --owner=0 --group=0 --numeric-owner --exclude=__pycache__ --exclude='*.pyc' -C "$stage" -cf - Shiftloom-17.1 cpython runtime | gzip -1n > "$dest"
+if [[ ${4:-} == --online ]]; then
+    source "$(dirname "$0")/runtime-files.sh"
+    # Never leave extra parts from a previous build in the release.
+    mkdir "$dest"
+    tar --sort=name --owner=0 --group=0 --numeric-owner -C "$stage" -cf - Shiftloom-17.1 runtime/rife-profiles | gzip -1n > "$dest/nodes.tar.gz"
+    runtime_files "$stage" | split -b 1024M -d - "$stage/runtime.part"
+    cat "$stage"/runtime.part* | sha256sum | cut -d' ' -f1 > "$stage/runtime.sha256"
+    printf '%s\0' "$stage"/runtime.part* | xargs -0 -P 5 -n1 bash -ec 'gzip -1nc "$2" > "$1/${2##*/}.gz"' _ "$dest"
+    mv "$stage/runtime.sha256" "$dest/"
+else
+    tar --sort=name --owner=0 --group=0 --numeric-owner --exclude=__pycache__ --exclude='*.pyc' -C "$stage" -cf - Shiftloom-17.1 cpython runtime | gzip -1n > "$dest"
+fi
