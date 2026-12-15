@@ -48,15 +48,24 @@ class Installer {
         string file=Path.Combine(dir,name), tmp=Path.Combine(stage,name);
         if(mirror==null && Valid(file,hash,bytes)) {Console.WriteLine("Verified cached package "+name); return file;}
         Console.WriteLine("Downloading {0} ({1:N1} MB)",name,bytes/1000000.0);
-        string gh=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GitHub CLI","gh.exe");
-        if(mirror==null && File.Exists(gh)) {
-            Run(gh,"release download "+Tag+" --repo "+Repo+" --pattern "+name+" --output "+name,stage);
-        } else {
-            string url=mirror??("https://github.com/"+Repo+"/releases/download/"+Tag+"/");
-            using(var client=new WebClient()) {
-                client.Headers[HttpRequestHeader.UserAgent]="Shiftloom-Installer";
-                try {client.DownloadFile(url+name,tmp);}
-                catch(WebException e) {throw new Exception(e.Message+" For private releases install GitHub CLI and sign in with gh auth login.");}
+        string url=mirror??("https://github.com/"+Repo+"/releases/download/"+Tag+"/");
+        // Framework csc builds without an app.config can inherit legacy TLS defaults.
+        // SystemDefault lets Windows negotiate TLS with GitHub and its asset host.
+        ServicePointManager.SecurityProtocol=SecurityProtocolType.SystemDefault;
+        using(var client=new WebClient()) {
+            client.Headers[HttpRequestHeader.UserAgent]="Shiftloom-Installer";
+            try {client.DownloadFile(url+name,tmp);}
+            catch(WebException e) {
+                string curl=Path.Combine(Environment.SystemDirectory,"curl.exe");
+                if(mirror!=null || !File.Exists(curl))
+                    throw new Exception("Could not download "+name+" ("+e.Status+"). "+e.Message,e);
+                // Retry using the Windows downloader without user config or credentials.
+                Console.WriteLine("Retrying "+name+" with Windows HTTPS ("+e.Status+").");
+                try {
+                    Run(curl,"-q --fail --location --proto =https --proto-redir =https --retry 2 --output "+name+" "+url+name,stage);
+                } catch(Exception retry) {
+                    throw new Exception("Could not download "+name+". "+e.Message+" "+retry.Message,retry);
+                }
             }
         }
         if(!Valid(tmp,hash,bytes)) throw new Exception("Download verification failed for "+name);
@@ -132,7 +141,6 @@ class Installer {
                     mirror=uri.AbsoluteUri;
                 } else throw new Exception("Unknown installer argument");
             }
-            if(!quiet && MessageBox.Show("Install the effects, panel, Face and RIFE CUDA for the current Windows user?\n\nClose After Effects first. Allow 15 GB of free space. Existing components will be backed up. Projects and results are left alone.",Title,MessageBoxButtons.OKCancel)!=DialogResult.OK) return 2;
             bool first;
             using(var m=new Mutex(true,@"Global\Shiftloom-AE2026-Setup",out first)) {
                 if(!first) throw new Exception("Another Shiftloom installer is running.");
@@ -148,7 +156,6 @@ class Installer {
             try { Directory.Delete(stage,true); } catch(IOException) { Console.WriteLine("Empty staging folders retained at "+stage); }
             string done="Installation complete. Start After Effects and open Window > Shiftloom.jsx.";
             Console.WriteLine(done);
-            if(!quiet) MessageBox.Show(done,Title);
             return 0;
         } catch(Exception e) {
             Console.Error.WriteLine(e);
