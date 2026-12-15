@@ -84,6 +84,10 @@ public:
   // Serializes interactive frames on one session owner. Host callbacks stay on the caller.
   static Image retimeFrame(const Image& a, const Image& b, double phase,
                            const std::filesystem::path& worker, const CancelFn& cancel);
+  // AE owns a dedicated effect module and calls stopRetime at global setdown.
+  static void warmRetime(const std::filesystem::path& worker);
+  static Image retimePreview(Image a, Image b, double phase,
+                             const std::filesystem::path& worker, const CancelFn& cancel);
   static void stopRetime();
 
 private:

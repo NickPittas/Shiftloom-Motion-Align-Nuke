@@ -2,6 +2,7 @@
 // transport (profile, ready identity, one deadline per phase, checked close)
 // with the sampled reserve checks R1..R4.
 #include "framerepair/Rife.h"
+#include "framerepair/Retime.h"
 
 #include <algorithm>
 #include <atomic>
@@ -930,14 +931,30 @@ class RetimeWorker {
     stopping_ = false;
   }
 
-  Image run(Task task, std::atomic<bool>& abort, const CancelFn& cancel) {
+  // Admission serializes callers. A cancelled AE request may still be
+  // draining the pipe. Keep at most one waiting request behind it.
+  std::future<Image> submit(Task task, bool persistent, const CancelFn& cancel) {
     auto result = task.get_future();
-    if (!thread_.joinable()) thread_ = std::thread([this] { loop(); });
+    if (!thread_.joinable()) thread_ = std::thread([this, persistent] { loop(persistent); });
     {
-      std::lock_guard<std::mutex> guard(mutex_);
+      std::unique_lock<std::mutex> lock(mutex_);
+      while (pending_.valid()) {
+        wake_.wait_for(lock, std::chrono::milliseconds(20));
+        lock.unlock();
+        if (cancel()) throw cancelledError();
+        lock.lock();
+      }
       pending_ = std::move(task);
     }
     wake_.notify_one();
+    return result;
+  }
+
+  bool started() const { return thread_.joinable(); }
+  bool stopping() const { return stopping_.load(); }
+
+  Image run(Task task, std::atomic<bool>& abort, const CancelFn& cancel) {
+    auto result = submit(std::move(task), false, cancel);
     // Always join the request before the caller's images leave scope.
     try {
       while (result.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready)
@@ -953,12 +970,12 @@ class RetimeWorker {
   }
 
  private:
-  void loop() {
+  void loop(bool persistent) {
     Session session;
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
       auto ready = [&] { return stopping_ || pending_.valid(); };
-      if (session) wake_.wait_for(lock, std::chrono::seconds(10), ready);
+      if (session && !persistent) wake_.wait_for(lock, std::chrono::seconds(10), ready);
       else wake_.wait(lock, ready);
       if (!pending_.valid()) {
         lock.unlock();
@@ -973,6 +990,7 @@ class RetimeWorker {
       }
       Task job = std::move(pending_);
       lock.unlock();
+      wake_.notify_one();
       job(session);
       lock.lock();
     }
@@ -982,7 +1000,7 @@ class RetimeWorker {
   std::mutex mutex_;
   std::condition_variable wake_;
   Task pending_;
-  bool stopping_ = false;
+  std::atomic<bool> stopping_{false};
 };
 
 RetimeWorker& retimer() {
@@ -1012,6 +1030,49 @@ Image RifeSession::retimeFrame(const Image& a, const Image& b, double phase, con
       throw;
     }
   }), abort, cancel);
+}
+
+void RifeSession::warmRetime(const fs::path& worker) {
+  auto& owner = retimer();
+  std::unique_lock<std::timed_mutex> guard(owner.admission, std::try_to_lock);
+  if (!guard || owner.started()) return;
+  // Speculative startup only. If it fails the first real render retries
+  // through the normal checked open and reports the error to the host.
+  owner.submit(RetimeWorker::Task([worker](RetimeWorker::Session& session) {
+    session = openExclusive({{}, worker}, Backend::Cuda, [] { return retimer().stopping(); });
+    return Image{};
+  }), true, [] { return false; });
+}
+
+Image RifeSession::retimePreview(Image a, Image b, double phase, const fs::path& worker, const CancelFn& cancel) {
+  auto guard = acquireRetime(cancel);
+  auto obsolete = std::make_shared<std::atomic<bool>>(false);
+  // Only owned pixels cross the thread boundary. An AE edit can abandon the
+  // future without closing the model or leaving a stale reply in the pipe.
+  auto result = retimer().submit(RetimeWorker::Task(
+      [a = std::move(a), b = std::move(b), phase, worker, obsolete](RetimeWorker::Session& session) mutable {
+        const CancelFn closing = [] { return retimer().stopping(); };
+        if (*obsolete || closing()) throw cancelledError();
+        if (!session) session = openExclusive({{}, worker}, Backend::Cuda, closing);
+        if (*obsolete || closing()) throw cancelledError();
+        return retimeWith(std::move(a), std::move(b), phase, [&](const Image& x, const Image& y, double t) {
+          if (*obsolete) throw cancelledError();
+          try {
+            return session->interpolate(x, y, t, closing);
+          } catch (...) {
+            session.reset();
+            throw;
+          }
+        });
+      }), true, cancel);
+  while (result.wait_for(std::chrono::milliseconds(20)) != std::future_status::ready) {
+    if (cancel()) {
+      *obsolete = true;
+      throw cancelledError();
+    }
+  }
+  if (cancel()) throw cancelledError();
+  return result.get();
 }
 
 void RifeSession::stopRetime() {

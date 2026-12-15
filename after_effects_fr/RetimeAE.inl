@@ -120,7 +120,7 @@ PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
     if (!b.w || b.w->origin_x != a.w->origin_x ||
         b.w->origin_y != a.w->origin_y)
       refuse("RIFE input origins differ.");
-    image = fr::retime(std::move(image),
+    image = fr::RifeSession::retimePreview(std::move(image),
                        worldToImage(*b.w, worldFormat(ws.get(), b.w)), data->t,
                        rifeWorkerPath(),
                        [in] { return PF_ABORT(in) != PF_Err_NONE; });
@@ -169,6 +169,10 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
                                          PF_LayerDef *, void *extra) {
   try {
     switch (cmd) {
+    case PF_Cmd_SEQUENCE_SETUP:
+    case PF_Cmd_SEQUENCE_RESETUP:
+      fr::RifeSession::warmRetime(rifeWorkerPath());
+      break;
     case PF_Cmd_GLOBAL_SETDOWN:
       fr::RifeSession::stopRetime();
       break;
