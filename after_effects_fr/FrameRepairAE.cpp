@@ -40,6 +40,8 @@
 #include "framerepair/FrameRepair.h"
 #include "framerepair/Memory.h"
 #include "store/ResultStore.h"
+#include "store/Internal.h"
+#include <fstream>
 
 #include <windows.h>
 
@@ -124,6 +126,8 @@ void ck(A_Err err, const char* what) {
 }
 
 AEGP_PluginID g_pluginId = 0;  // set once in GLOBAL_SETUP (single-threaded); read-only afterwards
+#include "after_effects/Storage.inl"
+
 
 // The single explicit composition-local raster domain of this adapter. Every saved input key, output record, lookup, render
 // verification and frame metadata uses it. It is not a host view selector: After Effects gives this effect no view identifier.
@@ -1647,6 +1651,7 @@ void switchManifest(PF_InData* in, PF_ParamDef* params[], const std::string& tex
 }
 
 void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
+  const auto folders=storage::capture(in,false);
   Suites s(in->pica_basicP);
   if (!s.handle) refuse("the PF Handle Suite is unavailable");
   const Transient t = readTransient(s.handle.get(), in->sequence_data);
@@ -1685,7 +1690,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
 
   ProgressJob job(s, true);
   UpstreamSource source(s, inst.effect, tm, &job.cancelFlag(), capturedAt, precision.world);
-  st::PublishJob pub(st::Kind::FrameRepair, st::defaultResultsRoot());
+  st::PublishJob pub(st::Kind::FrameRepair, folders.results);
   // Reserve the entire publication before detection, including unresolved rows.
   // The binary manifest, its hex representation and the replacement AE handle
   // can coexist. Each recipe is <320 bytes, generated filenames <32 bytes.
@@ -2125,7 +2130,7 @@ struct SurfaceText {
 
 SurfaceText savedSurfaceText(PF_InData* in, bool withPending) {
   SurfaceText r;
-  r.results = st::defaultResultsRoot();
+  r.results = "No saved result. Open Storage for the next job folder.";
   std::string text;
   try {
     text = readStateText(in);
@@ -2362,6 +2367,13 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.flags=PF_ParamFlag_CANNOT_TIME_VARY;
   def.uu.id=ae::kParamProtect;
   addParamOrThrow(in,def);
+  std::memset(&def,0,sizeof def);
+  def.param_type=PF_Param_BUTTON;
+  std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Storage");
+  def.u.button_d.u.namesptr="Storage...";
+  def.flags=PF_ParamFlag_SUPERVISE;
+  def.uu.id=ae::kParamStorage;
+  addParamOrThrow(in,def);
   out->num_params = ae::kParamCount;
   return PF_Err_NONE;
 }
@@ -2402,6 +2414,10 @@ PF_Err sequenceSetdown(PF_InData* in, PF_OutData* /*out*/) {
 PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
   PF_UserChangedParamExtra* x = static_cast<PF_UserChangedParamExtra*>(extra);
   if (!x) return PF_Err_BAD_CALLBACK_PARAM;
+  if (x->param_index == ae::kParamStorage) {
+    try { storage::edit(in); } catch (const std::exception& e) { setMessage(out,e.what()); }
+    return PF_Err_NONE;
+  }
   try {
     if (x->param_index == ae::kParamAnalyse) {
       setLastAnalysis(in,out,{});

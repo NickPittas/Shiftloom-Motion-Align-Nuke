@@ -31,7 +31,8 @@ enum ParamIndex : int {
   kParamStatus = 5,    // read-only custom UI row (PF_Param_NO_DATA, PF_PUI_CONTROL), drawn in PF_Event_DRAW
   kParamResults = 6,   // read-only custom UI row: the Results folder
   kParamProtect = 7,
-  kParamCount = 8
+  kParamStorage = 8,
+  kParamCount = 9
 };
 enum ParamDiskId : int { kIdEngine = 1, kIdAnalyse = 2, kIdGenerate = 3, kIdState = 4, kIdStatus = 5, kIdResults = 6 };
 

@@ -63,6 +63,7 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include "engine/perf/Timing.h"
 #include "framerepair/Rife.h"
 #include "store/ResultStore.h"
+#include "store/Internal.h"
 
 namespace ma = shiftloom::ma;
 namespace perf = shiftloom::ma::perf;
@@ -234,6 +235,8 @@ void ck(A_Err err, const char* what) {
 }
 
 AEGP_PluginID g_pluginId = 0;  // set once in GLOBAL_SETUP (single-threaded); read-only afterwards
+#include "after_effects/Storage.inl"
+
 
 void setMessage(PF_OutData* out, const std::string& msg) {
   std::snprintf(out->return_msg, sizeof(out->return_msg), "%s", msg.c_str());
@@ -561,6 +564,12 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.u.button_d.u.namesptr="Create RIFE Retimer";
   def.flags=PF_ParamFlag_SUPERVISE;
   add(def,ma2::kParamExport);
+  std::memset(&def,0,sizeof def);
+  def.param_type=PF_Param_BUTTON;
+  std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Storage");
+  def.u.button_d.u.namesptr="Storage...";
+  def.flags=PF_ParamFlag_SUPERVISE;
+  add(def,ma2::kParamStorage);
   // Custom UI for the drawn Status and Results rows (PF_PUI_CONTROL): Effect Controls window only. The PF_Cmd_EVENT /
   // PF_Event_DRAW handler captures the applied instance identity from the draw, which supervised Analyse uses to identify the effect.
   PF_CustomUIInfo ui;
@@ -810,7 +819,7 @@ Options drawOptions(PF_InData* in) {
 // edits through store::pendingChanges, and the real results path.
 SurfaceText surfaceText(PF_InData* in) {
   SurfaceText r;
-  r.results = store::defaultResultsRoot();
+  r.results = "No saved result. Open Storage for the next job folder.";
   r.status = statusLabel(statusValueForDraw(in));
   const std::string text = stateTextForDraw(in);
   if (text.empty()) return r;  // no saved result: the state label alone is the whole story
@@ -1785,6 +1794,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     if (now.project != precision.project || now.world != precision.world)
       throw store::StoreError(store::Code::InputsChanged, "Project or bit depth changed during Analyse.");
   };
+  const auto folders = storage::capture(in,opt.followPerformance);
   const Reacquired re = reacquire(in->pica_basicP, ui);
   struct EffGuard {
     SPBasicSuite* basic;
@@ -1908,7 +1918,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // missing-worker errors (Face.cpp worker/lock checks, framerepair/Rife.cpp worker-script check).
   const std::string tools = toolsDirectory();
   if (opt.followPerformance && !tools.empty())
-    request.face = perf::appFaceProvision(shiftloom::fr::defaultDataDir().u8string(), tools, tempDirectory());
+    request.face = perf::appFaceProvision(shiftloom::fr::defaultDataDir().u8string(), tools, folders.scratch.empty()?tempDirectory():folders.scratch);
 
   // Reserve the last quarter for independent input verification and the switch.
   constexpr std::uint64_t total = 10000;
@@ -1918,7 +1928,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, precision.world, progress, cancelFlag, done, total);
   if(opt.followPerformance)reader.followLimit=request.followBudgetBytes;
   AeIdentity identity(tg, sg);
-  store::PublishJob job(store::Kind::MotionAlign, store::defaultResultsRoot());
+  store::PublishJob job(store::Kind::MotionAlign, folders.results);
   SampleSlots slots(&job);
   // The dialog is pumped only on the thread that entered analyse() (the UI thread): through the engine's
   // callerCheckpoint at stage boundaries and through the publication callbacks below. PF_Interrupt_CANCEL
@@ -2638,6 +2648,10 @@ PF_Err globalSetup(PF_InData* in, PF_OutData* out) {
 PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
   const PF_UserChangedParamExtra* ux = static_cast<const PF_UserChangedParamExtra*>(extra);
   if (!ux) return PF_Err_NONE;
+  if (ux->param_index == ma2::kParamStorage) {
+    try { storage::edit(in); } catch (const std::exception& e) { setMessage(out,e.what()); }
+    return PF_Err_NONE;
+  }
   if (ux->param_index == ma2::kParamExport) {
     try {
       SuiteRef<PF_HandleSuite1> hs(in->pica_basicP,kPFHandleSuite,kPFHandleSuiteVersion1);

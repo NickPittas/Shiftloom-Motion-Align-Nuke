@@ -40,7 +40,8 @@ enum ParamIndex : int {
   kParamHoldFrame = 35,   // Target frame for Hold after frame, conditional
   kParamState = 36,       // hidden arbitrary manifest (persistent, undoable)
   kParamExport = 37,
-  kParamCount = 38
+  kParamStorage = 38,
+  kParamCount = 39
 };
 
 constexpr int kPairCount = 8;
