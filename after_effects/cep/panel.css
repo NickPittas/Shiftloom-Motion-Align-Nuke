@@ -19,7 +19,7 @@ button.primary:hover:not(:disabled){background:#7ae7da}
 label{min-width:0;white-space:nowrap;flex:1;justify-content:space-between}
 input[type=checkbox]{accent-color:var(--teal);width:14px;height:14px;margin:0}
 .checks,.row{flex-wrap:wrap}
-.checks label,.row label:has(input[type=checkbox]){justify-content:flex-start;min-width:max-content}
+.checks label,.row label input[type=checkbox] + span{justify-content:flex-start;min-width:max-content}
 select{flex:1}section>label>select{max-width:calc(100% - 58px)}
 input[type=number]{background:#171f26;font:12px Consolas,monospace;text-align:center;width:68px;flex:1;min-width:50px;color:var(--teal)}
 .row label{flex:1.55;min-width:max-content}
@@ -32,3 +32,5 @@ output{font-variant-numeric:tabular-nums}
 footer{padding:9px 0;background:#191e24;position:sticky;bottom:0;overflow-wrap:anywhere;user-select:text}
 #monitor{margin-bottom:5px}progress{accent-color:var(--teal);flex:3;min-width:0}
 .error{color:#ff9b9b}::-webkit-scrollbar{width:6px}::-webkit-scrollbar-thumb{background:#465361;border-radius:4px}
+
+label input[type=checkbox]{margin:0 2px 0 0} .checks label,.row label.check{justify-content:flex-start}

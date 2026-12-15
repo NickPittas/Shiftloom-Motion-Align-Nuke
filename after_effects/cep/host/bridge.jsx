@@ -31,7 +31,7 @@
         if(l.locked||!l.source)throw Error("Select unlocked footage.");
         return l;
     }
-    function effect(l,name,create){
+    function effect(l,name,create,optional){
         var group=l.property("ADBE Effect Parade"),found=null;
         for(var i=1;i<=group.numProperties;i++)if(group(i).matchName===name){
             if(found)throw Error("Select a layer with one "+name+" effect.");found=group(i);
@@ -41,7 +41,7 @@
             // Zero is a saved choice to follow the comp rate, not an unset value.
             if(name===rt&&l.source.frameDuration>0)found(4).setValue(1/l.source.frameDuration);
         }
-        if(!found)throw Error("Apply "+name+" first.");
+        if(!found&&!optional)throw Error("Use Add / Connect to apply "+name+".");
         return found;
     }
 
@@ -147,13 +147,24 @@
             input=data;
             var undo=false;
             try{
-                var l=selected(),read=action==="read"||action==="connect";
+                var inspect=action==="inspect";
+                if(inspect)action="read";
+                var read=action==="read"||action==="connect";
+                if(read)state={tab:tab,rows:[]};
+                if(inspect){
+                    var comp=app.project.activeItem;
+                    if(!(comp instanceof CompItem)||comp.selectedLayers.length!==1){
+                        state.message="Select a footage layer, then click Add / Connect or Read settings.";
+                        return encode(state);
+                    }
+                }
+                var l=selected();
                 if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
                     throw Error("Selection changed. Read settings for this layer.");
-                if(read)state={tab:tab,rows:[]};
                 snapshot(l);state.error="";state.message="";
                 if(action!=="read"&&action!=="seek"){app.beginUndoGroup("Shiftloom");undo=true;}
-                var f=effect(l,[ma,fr,rt][tab],action==="connect");
+                var f=effect(l,[ma,fr,rt][tab],action==="connect",inspect);
+                if(!f){state.message="Click Add / Connect to apply "+[ma,fr,rt][tab]+".";return encode(state);}
                 if(read){
                     if(tab===2)readTiming(l,f);
                     else{settings(l,f);queue(l,f,tab===0?1:8);}

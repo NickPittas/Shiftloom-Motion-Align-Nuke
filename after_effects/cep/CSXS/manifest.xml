@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<ExtensionManifest Version="7.0" ExtensionBundleId="com.shiftloom.ae" ExtensionBundleVersion="1.0.0" ExtensionBundleName="Shiftloom" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
-  <ExtensionList><Extension Id="com.shiftloom.ae.panel" Version="1.0.0"/></ExtensionList>
+<ExtensionManifest Version="7.0" ExtensionBundleId="com.shiftloom.ae" ExtensionBundleVersion="1.0.5" ExtensionBundleName="Shiftloom" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <ExtensionList><Extension Id="com.shiftloom.ae.panel" Version="1.0.5"/></ExtensionList>
   <ExecutionEnvironment>
     <HostList><Host Name="AEFT" Version="[26.0,27.99]"/></HostList>
     <LocaleList><Locale Code="All"/></LocaleList>
@@ -13,7 +13,7 @@
           <MainPath>./index.html</MainPath>
           <ScriptPath>./host/bridge.jsx</ScriptPath>
         </Resources>
-        <Lifecycle><AutoVisible>false</AutoVisible></Lifecycle>
+        <Lifecycle><AutoVisible>true</AutoVisible></Lifecycle>
         <UI>
           <Type>Panel</Type><Menu>Shiftloom</Menu>
           <Geometry>

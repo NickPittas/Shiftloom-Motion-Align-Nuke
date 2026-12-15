@@ -1,6 +1,7 @@
+(function () {
 "use strict";
 const $ = id => document.getElementById(id);
-const cep = window.__adobe_cep__;
+const host = window.__adobe_cep__;
 const palette = ["#50dcca", "#79b4ff", "#ffb947", "#ff7587"];
 let tab = 0, state = {}, points = [], start = 0, end = 1, locked = false;
 function message(text, error = false) {
@@ -131,7 +132,7 @@ function progress(n){
 }
 function invoke(action,time){
   if(locked)return;
-  if(!cep)return message("Open Shiftloom in After Effects.",true);
+  if(!host)return message("Open Shiftloom in After Effects.",true);
   const input={time};
   try{
     if(["analyse","retime","apply","generate","extend"].includes(action)){
@@ -154,7 +155,7 @@ function invoke(action,time){
       if(data.busy){
         state.cancelPath=data.cancelPath;
         progress(data.percent);message(data.message+"   ·   Esc to cancel");
-        setTimeout(()=>cep.evalScript(bridge+".poll()",reply),300);
+        setTimeout(()=>host.evalScript(bridge+".poll()",reply),300);
         return;
       }
       render(data,action);
@@ -162,11 +163,11 @@ function invoke(action,time){
     $("monitor").hidden=true;$("controls").disabled=false;$("cancel").disabled=false;locked=false;
   }
   // All arguments are fixed command names, bounded numbers and booleans.
-  cep.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);
+  host.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);
 }
 document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.dataset.action));
 document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
-  selectTab(Number(el.dataset.tab));invoke("read");
+  selectTab(Number(el.dataset.tab));invoke("inspect");
 });
 $("controls").onchange=visibility;
 $("cancel").onclick=()=>{
@@ -187,10 +188,13 @@ graph.onkeydown=e=>{
   e.preventDefault();invoke("seek",state.time+(e.key==="ArrowLeft"?-state.fd:state.fd));
 };
 window.onresize=draw;
-selectTab(0);draw();
-if(cep) {
-  cep.addEventListener("com.shiftloom.ae.progress",e=>{
+selectTab(0);
+$("controls").hidden=false;
+draw();
+if(host) {
+  host.addEventListener("com.shiftloom.ae.progress",e=>{
     if(locked&&Number(e.data)>=0)progress(Number(e.data));
   });
-  invoke("read");
+  invoke("inspect");
 }
+})();
