@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [x] Windows installer discovery. Local Mono checks passed for 26.x and 27.x executable metadata, explicit custom folders, version selection and cancel, unsupported version rejection and missing-installation browse. Native Windows setup and AE analysis with this build remain unverified.
+
 - [ ] AE clean workstation installation. Trial setup now reports the final outcome, records child errors and verifies Face, Python and a CUDA interpolation. The standalone checker identified missing Python. Freshly extracted packages passed under a restricted PATH on Kamino-3. Clean Windows and end-to-end installation under the artist account remain unverified. See build/ae-check52/trial-check.log.
 - [ ] AE Analyse. Built native instance lookup for buttons before Status draws and improved dock error delivery. The MSVC build passed for both effects and Controls. Verify actual Analyse on an affected workstation with the Shiftloom dock closed and again from the dock. See build/ae-check52/compile.log.
 - [x] AE Windows installer suggested GitHub login on HTTPS errors. Use Windows TLS defaults and automatic HTTPS fallback without GitHub software or prompts. Kamino-3 downloaded and verified all five public archives in isolation. Final EXE verified the effects ZIP directly and after forced primary connection failure. No installed effects were replaced. See build/ae-tls51/verified*.txt.

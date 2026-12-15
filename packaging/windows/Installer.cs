@@ -12,9 +12,92 @@ using System.Threading;
 class Installer {
     const string Repo = "NickPittas/Shiftloom-Motion-Align-Nuke";
     const string Tag = "ae-2026-windows-c7dca8cf";
-    const string Title = "Shiftloom for After Effects 2026";
+    const string Title = "Shiftloom for After Effects";
     static readonly string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ShiftloomPlugins");
-    static readonly string support = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Adobe","Adobe After Effects 2026","Support Files");
+    static string SupportPath(string version) {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Adobe","Adobe After Effects "+version,"Support Files");
+    }
+    static string support, version, appStage;
+    static string DetectVersion(string folder) {
+        string exe=Path.Combine(folder,"AfterFX.exe");
+        if(!File.Exists(exe)) return null;
+        var info=FileVersionInfo.GetVersionInfo(exe);
+        int major=info.ProductMajorPart!=0 ? info.ProductMajorPart : info.FileMajorPart;
+        return major==26 ? "2026" : major==27 ? "2027" : null;
+    }
+    static void AddLocation(SortedDictionary<string,string> found,string location) {
+        if(String.IsNullOrWhiteSpace(location)) return;
+        try {
+            string path=Environment.ExpandEnvironmentVariables(location.Trim().Trim('"'));
+            if(!Path.IsPathRooted(path)) return;
+            if(String.Equals(Path.GetFileName(path),"AfterFX.exe",StringComparison.OrdinalIgnoreCase))
+                path=Path.GetDirectoryName(path);
+            foreach(string candidate in new[]{path,Path.Combine(path,"Support Files")}) {
+                var folder=Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar,Path.AltDirectorySeparatorChar);
+                string year=DetectVersion(folder);
+                if(year!=null) found[folder]=year;
+            }
+        } catch(Exception e) { Report("Skipped Adobe location: "+e.Message); }
+    }
+    static void DiscoverRegistry(SortedDictionary<string,string> found,Microsoft.Win32.RegistryView view) {
+        using(var machine=Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine,view)) {
+            using(var app=machine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\AfterFX.exe"))
+                if(app!=null) AddLocation(found,app.GetValue("") as string);
+            using(var adobe=machine.OpenSubKey(@"SOFTWARE\Adobe\After Effects")) {
+                if(adobe==null) return;
+                foreach(string name in adobe.GetSubKeyNames()) {
+                    if(!name.StartsWith("26.") && !name.StartsWith("27.")) continue;
+                    using(var key=adobe.OpenSubKey(name))
+                        if(key!=null) AddLocation(found,key.GetValue("InstallPath") as string);
+                }
+            }
+        }
+    }
+    static bool SelectHost(string requested) {
+        var found=new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        if(requested!=null) AddLocation(found,requested);
+        else {
+            foreach(var year in new[]{"2026","2027"}) AddLocation(found,Path.GetFullPath(SupportPath(year)));
+            foreach(var view in new[]{Microsoft.Win32.RegistryView.Registry64,Microsoft.Win32.RegistryView.Registry32})
+                try { DiscoverRegistry(found,view); }
+                catch(Exception e) { Report("Could not read Adobe registry entries: "+e.Message); }
+        }
+        while(true) {
+            var paths=new List<string>(found.Keys);
+            if(paths.Count==1) support=paths[0];
+            else if(quiet || requested!=null)
+                throw new Exception("Specify an After Effects 2026 or 2027 folder with --ae-folder=<path>.");
+            else if(paths.Count>1) {
+                using(var dialog=new Form { Text=Title, Width=700,Height=195,StartPosition=FormStartPosition.CenterScreen,
+                        FormBorderStyle=FormBorderStyle.FixedDialog, MaximizeBox=false,MinimizeBox=false }) {
+                    var choices=new ComboBox { Left=16,Top=43,Width=650,DropDownStyle=ComboBoxStyle.DropDownList };
+                    foreach(var path in paths) choices.Items.Add("After Effects "+found[path]+"  |  "+path);
+                    choices.SelectedIndex=0;
+                    var ok=new Button { Left=450,Top=94,Width=104,Text="Continue",DialogResult=DialogResult.OK };
+                    var cancel=new Button { Left=562,Top=94,Width=104,Text="Cancel",DialogResult=DialogResult.Cancel };
+                    dialog.Controls.AddRange(new Control[]{new Label{Text="Choose the After Effects installation to use.",AutoSize=true,Left=16,Top=16},
+                        choices,new Button{Left=16,Top=94,Width=120,Text="Browse...",DialogResult=DialogResult.Retry},ok,cancel});
+                    dialog.AcceptButton=ok;
+                    dialog.CancelButton=cancel;
+                    var answer=dialog.ShowDialog();
+                    if(answer==DialogResult.OK) support=paths[choices.SelectedIndex];
+                    else if(answer!=DialogResult.Retry) return false;
+                }
+            }
+            if(support!=null) {
+                version=found[support];
+                return true;
+            }
+            using(var picker=new FolderBrowserDialog()) {
+                picker.Description="Select the Adobe After Effects 2026 or 2027 folder, or its Support Files folder containing AfterFX.exe.";
+                picker.ShowNewFolderButton=false;
+                if(picker.ShowDialog()!=DialogResult.OK) return false;
+                found.Clear();
+                AddLocation(found,picker.SelectedPath);
+                if(found.Count==0) MessageBox.Show("No supported AfterFX.exe was found there. Choose the After Effects 2026 or 2027 application folder.",Title,MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            }
+        }
+    }
     static readonly string bin = AppDomain.CurrentDomain.BaseDirectory;
     static readonly string id = DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,8);
     static string mirror, stage, backup;
@@ -145,24 +228,32 @@ class Installer {
         else File.Move(from,to);
         undo.Push(delegate {if(Directory.Exists(to)) Directory.Move(to,from); else File.Move(to,from);});
     }
-    static void Swap(string item,string destination,string saved) {
+    static void Swap(string item,string destination,string saved,string source=null) {
         if(File.Exists(destination)||Directory.Exists(destination)) {
             if((File.GetAttributes(destination)&FileAttributes.ReparsePoint)!=0)
                 throw new Exception("Linked installation path: "+destination);
             Move(destination,Path.Combine(saved,item));
         }
-        Move(Path.Combine(stage,item),destination);
+        Move(Path.Combine(source??stage,item),destination);
     }
     static void Install() {
         CheckClosed();
-        if(!File.Exists(Path.Combine(support,"AfterFX.exe"))) throw new Exception("After Effects 2026 was not found in "+support);
+        if(DetectVersion(support)!=version) throw new Exception("The selected After Effects installation changed. Run setup again.");
         if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("SHIFTLOOM_PLUGIN_RUNTIME")))
             throw new Exception("A custom SHIFTLOOM_PLUGIN_RUNTIME is set. Setup manages the default runtime only.");
         Directory.CreateDirectory(root);
         stage=Path.Combine(root,"setup-"+id);
         Directory.CreateDirectory(stage);
         backup=Path.Combine(root,"Backups",id);
-        var appBackup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Shiftloom","Backups","AE2026",id);
+        var appBackup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Shiftloom","Backups","AE"+version,id);
+        // Keep both application moves and rollback on the destination volume.
+        if(!String.Equals(Path.GetPathRoot(support),Path.GetPathRoot(appBackup),StringComparison.OrdinalIgnoreCase))
+            appBackup=Path.Combine(Directory.GetParent(support).FullName,"Shiftloom Backups","AE"+version,id);
+        appStage=stage;
+        if(!String.Equals(Path.GetPathRoot(support),Path.GetPathRoot(stage),StringComparison.OrdinalIgnoreCase)) {
+            appStage=appBackup+".staging";
+            Directory.CreateDirectory(appStage);
+        }
         var runtime=Path.Combine(root,"runtime");
         Step("Downloading and verifying packages");
         var packages=new List<string>();
@@ -175,7 +266,7 @@ class Installer {
         }
         foreach(var file in packages) {
             Step("Extracting "+Path.GetFileName(file));
-            Run(Path.Combine(Environment.SystemDirectory,"tar.exe"),"-xf \""+file+"\"",stage);
+            Run(Path.Combine(Environment.SystemDirectory,"tar.exe"),"-xf \""+file+"\"",Path.GetFileName(file)=="ae2026-effects.zip"?appStage:stage);
         }
         foreach(string env in new[]{"motion-align-face/1.4.0","rife"}) {
             string venv=Path.Combine(stage,"runtime","python",env,"venv");
@@ -188,8 +279,8 @@ class Installer {
             Swap("runtime/"+key,Path.Combine(runtime,key),backup);
         CheckClosed();
         Step("Installing effects and panel. Previous files go to "+appBackup);
-        Swap("plugins",Path.Combine(support,"Plug-ins","Shiftloom"),appBackup);
-        Swap("Shiftloom.jsx",Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx"),appBackup);
+        Swap("plugins",Path.Combine(support,"Plug-ins","Shiftloom"),appBackup,appStage);
+        Swap("Shiftloom.jsx",Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx"),appBackup,appStage);
         Verify();
         undo.Clear();
     }
@@ -202,16 +293,21 @@ class Installer {
         log=Path.Combine(Path.GetTempPath(),"Shiftloom-AE-"+id+".log");
         Report("Windows account: "+Environment.UserName+"  Runtime: "+root+"  Release: "+Tag);
         Report("Log: "+log);
+        string requested=null;
         Report(Title+"\nMotion Align 2   |   Frame Repair   |   RIFE Retimer   |   Shiftloom panel\n");
         try {
             foreach(var arg in args) {
                 if(arg=="--quiet") quiet=true;
+                else if(arg.StartsWith("--ae-folder=")) requested=arg.Substring("--ae-folder=".Length);
                 else if(arg.StartsWith("--mirror=http://127.0.0.1:")) {
                     var uri=new Uri(arg.Substring(9));
                     if(uri.Host!="127.0.0.1" || !uri.AbsoluteUri.EndsWith("/")) throw new Exception("Invalid local mirror");
                     mirror=uri.AbsoluteUri;
                 } else throw new Exception("Unknown installer argument");
             }
+            Step("Locating After Effects");
+            if(!SelectHost(requested)) return 2;
+            Report("After Effects "+version+" folder: "+support);
             bool first;
             using(var m=new Mutex(true,@"Global\Shiftloom-AE2026-Setup",out first)) {
                 if(!first) throw new Exception("Another Shiftloom installer is running.");
@@ -225,14 +321,15 @@ class Installer {
                     throw;
                 }
             }
+            if(appStage!=null && appStage!=stage) try { Directory.Delete(appStage); } catch(Exception) { Report("Staging folder retained at "+appStage); }
             if(stage!=null) try { Directory.Delete(stage,true); } catch(Exception) { Report("Empty staging folders retained at "+stage); }
-            string done=(checkOnly?"Installation checks passed.":"Installation complete.")+
+            string done="After Effects "+version+"\n"+support+"\n\n"+(checkOnly?"Installation checks passed.":"Installation complete.")+
                 "\n\nEffects and panel files found.\nBundled Python 3.12.9 and Face model loaded.\nRIFE CUDA interpolated a frame.\n\nOpen Window > Shiftloom.jsx in After Effects. Analysis inside AE has not been tested by Setup.";
             if(!quiet) MessageBox.Show(done+"\n\nLog: "+log,Title,MessageBoxButtons.OK,MessageBoxIcon.Information);
             Report(done);
             return 0;
         } catch(Exception e) {
-            Report(e.ToString());
+            Report(e.Message);
             if(!quiet) MessageBox.Show((checkOnly?"Check failed":"Setup failed")+" during "+step+".\n\n"+e.Message+"\n\nLog: "+log,Title,MessageBoxButtons.OK,MessageBoxIcon.Error);
             return 1;
         }
