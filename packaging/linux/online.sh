@@ -1,7 +1,8 @@
 # Included in the standalone downloader with release-specific SHA-256 values.
+mirror=0
 case $# in
     0) url=$release_url ;;
-    2) [[ $1 == --base-url ]] || die 'Expected --base-url URL'; url=${2%/} ;;
+    2) mirror=1; [[ $1 == --base-url ]] || die 'Expected --base-url URL'; url=${2%/} ;;
     *) die 'Usage: bash installer.sh [--base-url URL]' ;;
 esac
 case "$url" in
@@ -16,18 +17,39 @@ cache="$base/.downloads"
 [[ ! -L $cache ]] || die 'Unexpected download cache link.'
 mkdir -p "$cache"
 
+# Only GitHub's API receives credentials. Custom mirrors always use curl.
+github_assets=
+if (( $# == 0 )) && command -v gh >/dev/null; then
+    repo=NickPittas/Shiftloom-Motion-Align-Nuke
+    github_assets=$(gh release view "${release_url##*/}" -R "github.com/$repo" \
+        --json assets --jq '.assets[] | [.name,.apiUrl] | @tsv' 2>/dev/null) || github_assets=
+fi
+
 download() {
     local name=$1 hash=$2 bytes=$3 part="$cache/$2.part"
     [[ ! -L $part && ( ! -e $part || -f $part ) ]] || die "Unexpected cache entry for $name"
     if [[ ! -f $part || $(stat -c %s "$part") -lt $bytes ]]; then
         echo "Downloading $name ($bytes bytes)"
-        curl -q --progress-bar --proto "$protocols" --proto-redir "$protocols" --location --fail \
-            --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 90 \
-            --continue-at - --output "$part" "$url/$name" || {
-                local rc=$?
-                if [[ $rc == 33 ]]; then rm -f -- "$part"; fi
-                die "Download failed for $name. Run this installer again to continue."
-            }
+        if [[ -n $github_assets ]]; then
+            local endpoint offset
+            endpoint=$(awk -F '\t' -v n="$name" '$1==n {print $2}' <<< "$github_assets")
+            [[ $endpoint == "https://api.github.com/repos/$repo/releases/assets/"* && ${endpoint##*/} =~ ^[0-9]+$ ]] || die "Missing release asset $name"
+            offset=0
+            if [[ -f $part ]]; then offset=$(stat -c %s "$part"); fi
+            echo "GitHub download from byte $offset"
+            gh api --hostname github.com -H 'Accept: application/octet-stream' \
+                -H "Range: bytes=$offset-" "$endpoint" >> "$part" || \
+                die "Download interrupted for $name. Run the installer again to resume."
+        else
+            curl -q --progress-bar --proto "$protocols" --proto-redir "$protocols" --location --fail \
+                --retry 3 --connect-timeout 20 --speed-limit 1024 --speed-time 90 \
+                --continue-at - --output "$part" "$url/$name" || {
+                    local rc=$?
+                    if [[ $rc == 33 ]]; then rm -f -- "$part"; fi
+                    if (( ! mirror )); then echo 'For private releases, install GitHub CLI and run gh auth login with a repository member account.' >&2; fi
+                    die "Download failed for $name. Run this installer again to continue."
+                }
+        fi
     fi
     if [[ $(stat -c %s "$part") != "$bytes" || $(sha256sum < "$part") != "$hash  -" ]]; then
         rm -f -- "$part"

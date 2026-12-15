@@ -6,7 +6,7 @@ Use x86-64 Linux, kernel 5.4 or newer with pidfd support, Nuke 17.1 and a CUDA-c
 
 ## Online installation
 
-Finish all jobs and close Nuke. Download the online installer and its checksum from the same release. Run as the Nuke user without sudo.
+Finish all jobs and close Nuke. For private GitHub releases, install GitHub CLI and sign in with a repository member account using `gh auth login --hostname github.com`. Leave GitHub CLI signed in while installing. Download the online installer and its checksum from the same release. Run as the Nuke user without sudo.
 
 ```bash
 sha256sum -c Shiftloom-Nuke-17.1-Linux-online.sh.sha256
@@ -15,7 +15,7 @@ bash Shiftloom-Nuke-17.1-Linux-online.sh
 
 The installer uses curl and GNU tar. It downloads the nodes first, checks the installed runtime against the release and downloads the pinned Python, Face and RIFE CUDA archives only when needed. Allow 13 GiB of free space for a first install. A compatible update downloads only the small nodes archive. The installer still loads Face and runs RIFE on the GPU before switching. Compatible updates leave the existing runtime in place and back up the plug-ins and startup script.
 
-Run the same command after an interruption to resume. Partial files are kept in the ShiftloomPlugins `.downloads` directory until installation succeeds. The installer checks every archive against its embedded size and SHA-256. A damaged download is discarded. For a studio mirror, append `--base-url https://example.org/shiftloom/version` pointing to the matching release assets. Before publication the GitHub URL is unavailable, so use a mirror or the offline installer.
+Run the same command after an interruption to resume. Partial files are kept in the ShiftloomPlugins `.downloads` directory until installation succeeds. The installer checks every archive against its embedded size and SHA-256. A damaged download is discarded. For a studio mirror, append `--base-url https://example.org/shiftloom/version` pointing to the matching release assets. Custom mirrors use curl without GitHub credentials.
 
 ## Offline installation
 
