@@ -1,11 +1,12 @@
 # Plug-in issues
 
+- [x] AE 2026 RIFE Retimer project opening errors 25 :: 237 and 25 :: 241. Build 2C77C5A4 clips the reported result to the request and actual donor bounds, and handles output padding. Kamino-3 reopened a private copy of warm-020707-tested.aep at Full with visible footage and neither error. See build/storage-live/ae23/rt35-open.png.
 - [x] AE Motion Align dock read 100 saved frame decisions including 36 interpolated. Whole frames changed through Apply settings without toggling Effect Controls. Dock Analyse ran Follow Face with RIFE CUDA and produced a new generation. See build/storage-live/ae23/dock26-{read,apply,result}.png.
 - [x] Motion Align in AE 2026 stayed responsive at 0, 2, 4 and 10 percent. A single dock Cancel click stopped analysis. Saved graph pixels matched before and after, 100 solved. See build/storage-live/ae23/dock28-{before,progress,cancelled}.png.
 - [ ] Frame Repair completed Generate with a brief unresponsive period before the queued-input fix. Check cancellation specifically in Frame Repair and check keyboard Escape separately.
 - [x] AE Frame Repair dock added a marker at 50, generated one RIFE CUDA repair and displayed the saved decision. RIFE Retimer wrote a 12.5 key and plotted constant 50% speed with zero speed keys. See build/storage-live/ae23/dock27-{repair,rife}.png and dock26-rife-key.png.
 - [x] AE Motion Align restored Analysed after reverting Whole frames. Reanalysis produced 64 direct, 36 interpolated and no uncertain frames. See build/storage-live/ae23/dock27-{whole-off,ma-final}.png.
-- [ ] RIFE Retimer dock D75C6606 installed. Add / Connect now preserves explicit 0 fps (composition rate). Set span checks visible donors and seeks to the first covered comp frame. Verify in AE.
+- [ ] RIFE Retimer dock D75C6606 installed. Add / Connect now preserves explicit 0 fps (composition rate). Set span checks visible donors and seeks to the first covered comp frame. AE readback and Undo blocked by invisible dock controls in rt32.
 - [ ] AE Project thumbnail and saved curve visual readback after reopen. Window capture omitted both panels. Tiny previews use the first mapped live donor.
 - [x] AE reopen error 516 at 1/17 scale. Kamino-3 Motion Align 2 (057FAE86) reopened the affected project copy without an error dialog. Full Viewer playback advanced and stopped. See build/storage-live/ae23/thumb31-{window,playing,settled}.png.
 - [x] AE exported 100 keys from reopened aligned Source. Timing graph visible. Preview 50–66 stopped cleanly, PID 23880 sampled six times. Active cancellation still needs observation.

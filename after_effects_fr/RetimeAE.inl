@@ -70,6 +70,12 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
   }
   auto data = std::make_unique<RetimeData>();
   data->t = b > a ? (at - a) / (b - a) : 0;
+  auto intersect = [](PF_LRect a, PF_LRect b) {
+    PF_LRect r{std::max(a.left, b.left), std::max(a.top, b.top),
+               std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+    return r.right > r.left && r.bottom > r.top ? r : PF_LRect{};
+  };
+  PF_LRect available{}, maximum{};
   for (int k = 0; k < (data->t > 0 ? 2 : 1); k++) {
     double frame = k ? b : a;
     if (!(frame >= -1000000 && frame <= 1000000))
@@ -87,9 +93,12 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
                                    time.step, time.scale, &r);
     if (e)
       return e;
-    x->output->result_rect = req.rect;
-    x->output->max_result_rect = req.rect;
+    // AE returns the actual downsampled layer bounds, including any crop.
+    available = k ? intersect(available, r.result_rect) : r.result_rect;
+    maximum = k ? intersect(maximum, r.max_result_rect) : r.max_result_rect;
   }
+  x->output->result_rect = intersect(available, x->input->output_request.rect);
+  x->output->max_result_rect = maximum;
   x->output->solid = FALSE;
   x->output->pre_render_data = data.release();
   x->output->delete_pre_render_data_func = [](void *p) {
@@ -120,12 +129,29 @@ PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
   ck(x->cb->checkout_output(in->effect_ref, &dst), "RIFE output");
   if (!dst)
     refuse("Missing RIFE output");
-  const auto dx = dst->origin_x - a.w->origin_x,
-             dy = dst->origin_y - a.w->origin_y;
-  if (dx < 0 || dy < 0 || dx + std::int64_t(dst->width) > image.width ||
-      dy + std::int64_t(dst->height) > image.height)
-    refuse("Output region lies outside the RIFE frame.");
-  writeImage(dst, worldFormat(ws.get(), dst), image, dx, dy);
+  const auto format = worldFormat(ws.get(), dst);
+  const auto dx = std::int64_t(dst->origin_x) - a.w->origin_x;
+  const auto dy = std::int64_t(dst->origin_y) - a.w->origin_y;
+  const auto left = std::max<std::int64_t>(0, -dx);
+  const auto top = std::max<std::int64_t>(0, -dy);
+  const auto right = std::min<std::int64_t>(dst->width, image.width - dx);
+  const auto bottom = std::min<std::int64_t>(dst->height, image.height - dy);
+  // A checkout can include transparent padding outside the donor buffer.
+  // Clear only actual pixels, never AE's row alignment bytes.
+  const auto bytes = format.depth / 2;
+  auto *base = reinterpret_cast<char *>(dst->data);
+  if (left || top || right < dst->width || bottom < dst->height) {
+    for (A_long y = 0; y < dst->height; ++y)
+      std::memset(base + std::ptrdiff_t(y) * dst->rowbytes, 0, std::size_t(dst->width) * bytes);
+  }
+  if (right > left && bottom > top) {
+    PF_EffectWorld region = *dst;
+    region.data = reinterpret_cast<decltype(dst->data)>(base + top * dst->rowbytes + left * bytes);
+    region.width = static_cast<A_long>(right - left);
+    region.height = static_cast<A_long>(bottom - top);
+    writeImage(&region, format, image, static_cast<std::uint32_t>(dx + left),
+               static_cast<std::uint32_t>(dy + top));
+  }
   return PF_Err_NONE;
 }
 } // namespace
