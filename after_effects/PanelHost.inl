@@ -28,8 +28,7 @@ PF_Err dispatch(PF_InData* in, void* extra, F fn) {
 bool progress(std::uint64_t done, std::uint64_t total) {
   if (!active) return false;
   const auto now = std::chrono::steady_clock::now();
-  if (now < nextUpdate) return false;
-  nextUpdate = now + std::chrono::milliseconds(120);
+  // Throttle display updates only. Publication can poll again before the next repaint.
   percent = std::max(percent, int(100.0 * std::min(done, total) / std::max<std::uint64_t>(1, total)));
   // An exclusively WM_PAINT-filtered peek leaves Win32's pending input
   // unobserved, which can ghost AE during a long synchronous operation.
@@ -40,10 +39,16 @@ bool progress(std::uint64_t done, std::uint64_t total) {
       msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
     escape = PeekMessageW(&msg, nullptr, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) != FALSE;
   }
-  std::string args = std::to_string(percent);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+  if (escape || (pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_ESCAPE) & 0x8000)))
+    return true;
   // Hit-test Cancel in the dock without dispatching arbitrary project edits.
   const bool click = PeekMessageW(&msg, nullptr, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_NOREMOVE) &&
                      msg.message == WM_LBUTTONDOWN;
+  if (!click && now < nextUpdate) return false;
+  nextUpdate = now + std::chrono::milliseconds(120);
+  std::string args = std::to_string(percent);
   if (click) args += "," + std::to_string(msg.pt.x) + "," + std::to_string(msg.pt.y);
   const bool cancelled = storage::script(context, "$.global.shiftloomDock.progress(" + args + ")") != "ok";
   if (click && cancelled) PeekMessageW(&msg, nullptr, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE);
@@ -55,9 +60,7 @@ bool progress(std::uint64_t done, std::uint64_t total) {
     }
     DispatchMessageW(&msg);
   }
-  DWORD pid = 0;
-  GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-  return escape || cancelled || (pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_ESCAPE) & 0x8000));
+  return cancelled;
 }
 template <class F>
 auto read(int index, F extract) {
