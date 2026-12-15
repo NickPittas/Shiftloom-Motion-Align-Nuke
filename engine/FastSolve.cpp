@@ -1470,6 +1470,7 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     out.recipes.clear();
     out.timing.clear();
     out.sourceExposure.clear();
+    out.sourceVeto.clear();
     return out;
   };
   Ctx ctx(options);  // declared before the try: the Aborted handler reads it, so it must outlive the try block
@@ -1538,6 +1539,8 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
     ctx.beginStage("shots");
     computeChanges(ctx, T, changeT);
     computeChanges(ctx, S, changeS);
+    out.sourceVeto.assign(m, 0);
+    for (int j = 1; j < m; ++j) out.sourceVeto[j] = changeS[j - 1] > kShotCut;
     // detectCuts off: one span per role (changes are still measured so progress totals are unchanged).
     const auto spans = [&](const std::vector<double>& ch, int len, double thr) {
       return options.detectCuts ? shotsFromChanges(ch, len, thr) : std::vector<ShotSpan>{{0u, static_cast<std::uint32_t>(len)}};

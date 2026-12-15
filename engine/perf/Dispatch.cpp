@@ -248,7 +248,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   inputs.coverage = performanceTable(source);
   if (inputs.coverage.frames != donors) refuse("RIFE requires matching native Source coverage");
   inputs.targetCount = nT;
-  inputs.sourceVeto.assign(nS, 0);
+  inputs.sourceVeto = result.sourceVeto;
   out.donorNative = inputs.coverage.native;
   out.sourceRate = inputs.coverage.rate;
   std::vector<ResolvedSample> resolved(nT);
@@ -274,6 +274,53 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
         sample.op = {SampleOpKind::Between, lo, lo + 1, phase - lo};
         sample.reason = SampleReason::Refined;
         out.recipes[i].held = false;
+      }
+    }
+  }
+  // Fast can match several Target frames to one integer Source frame even
+  // when every match is confident. Keep one exact copy and distribute the
+  // others over the adjacent interval. At the tail, keep the final copy.
+  if (request.settings.performance.sampling == Sampling::RifeCuda) {
+    for (const auto& shot : out.shots) {
+      for (std::size_t begin = shot.targetBegin, end; begin < shot.targetEnd; begin = end) {
+        end = begin + 1;
+        if (resolved[begin].op.kind != SampleOpKind::Direct) continue;
+        const auto donor = resolved[begin].op.a;
+        while (end < shot.targetEnd && resolved[end].op.kind == SampleOpKind::Direct &&
+               resolved[end].op.a == donor) ++end;
+        if (end == begin + 1) continue;
+
+        const bool right = end < shot.targetEnd && resolved[end].phase > donor &&
+                           donor + 1 < shot.sourceEnd && !inputs.sourceVeto[donor + 1];
+        const bool left = begin > shot.targetBegin && resolved[begin - 1].phase < donor &&
+                          donor > shot.sourceBegin && !inputs.sourceVeto[donor];
+        if (!left && !right) continue;
+        std::size_t first = right ? begin : end - 1, last = first;
+        bool manual = false;
+        for (auto k = begin; k < end; ++k) {
+          if (!pinned[k]) continue;
+          if (!manual) first = k;
+          last = k;
+          manual = true;
+        }
+        // Never move a pin or invent motion between identical manual pins.
+        auto between = [&](std::size_t k, std::uint32_t lo, double fraction) {
+          auto& row = resolved[k];
+          row.phase = lo + fraction;
+          row.op = {SampleOpKind::Between, lo, lo + 1, fraction};
+          row.reason = SampleReason::Refined;
+          out.recipes[k].held = false;
+        };
+        if (left) {
+          const double span = std::min(1.0, donor - resolved[begin - 1].phase);
+          for (auto k = begin; k < first; ++k)
+            between(k, donor - 1, 1.0 - span * (first - k) / (first - begin + 1));
+        }
+        if (right) {
+          const double span = std::min(1.0, resolved[end].phase - donor);
+          for (auto k = last + 1; k < end; ++k)
+            between(k, donor, span * (k - last) / (end - last));
+        }
       }
     }
   }

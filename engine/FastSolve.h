@@ -225,6 +225,7 @@ struct FastSolveResult {
   std::vector<FastRecipe> recipes;           // one per Target ordinal (only on Ok)
   // One per Target ordinal (only on Ok, only when the timing stage ran; empty otherwise, also after parseFastRecipe: not serialized).
   std::vector<FastTiming> timing;
+  std::vector<std::uint8_t> sourceVeto;  // Live solver only. A set bit forbids sampling across the preceding cut.
   std::vector<double> sourceExposure;        // fitted fractional Target position per Source frame (only on Ok)
   std::vector<ShotSpan> targetShots, sourceShots;  // statistic > 20
   FastCounters counters;

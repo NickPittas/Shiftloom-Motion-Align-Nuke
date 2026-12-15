@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [x] Nuke Fast RIFE CUDA repeated direct matches. Shot 52 changed from 100 direct with 14 repeated transitions to 86 direct and 14 interpolated. Nuke 17.1v1 rendered all 100 frames to float EXR. No adjacent RGB frames were identical. All 14 interpolated frames matched CUDA output exactly, including the final ramp. Frame 32 also matched after reload. See build/shot52/pixels.txt.
+
 - [x] AE Frame Repair on offset, trimmed layers. Build 3E98300A verified in AE 2026 on a copy of the 25 fps edit, layer 65, frames 221–256. Analyse marked one repeat at 239. Generate from 231 saved one RIFE CUDA repair with zero unresolved. Full display verified at 239. See build/shot9/offset46-{after,read,marked}.png. GitHub release ae-2026-windows-c7db1f43 verified against the installed effects and panel.
 
 - [x] AE Frame Repair composition repeats and off-marker Generate on shots 7 and 9 (24 fps in 25 fps). Kamino-3 AE 2026, b9ac8da4, Frame Repair 1EF3739A, Controls 337CB86C, JSX 975D44FC. Shot 7 detected 4 repeats in 93 ticks. Shot 9 detected 5 in 102 ticks, one detection only. Both generated at unmarked frame 10 with RIFE CUDA and read back 4 repaired, 0 unresolved each. See build/shot9/cadence44-shot{7,9}-{markers,unmarked,read}.png.
