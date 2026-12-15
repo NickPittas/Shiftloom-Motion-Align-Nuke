@@ -305,5 +305,5 @@ struct PixelReservation {
   void reserve(std::uint64_t n);
 };
 FrameMeta repairInput(DD::Image::Iop&, std::int64_t, Rational, int, int,
-                      std::vector<float>&, const std::function<bool()>&);
+                      std::vector<float>&, const std::function<bool()>&, bool verifySavedPixels = false);
 }  // namespace shiftloom::ma::nuke

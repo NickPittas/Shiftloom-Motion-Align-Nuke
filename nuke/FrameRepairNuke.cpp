@@ -9,6 +9,7 @@
 #include "nuke/RepairResults.h"
 #include <DDImage/PlanarIop.h>
 #endif
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -203,12 +204,22 @@ class FrameRepair final : public RepairBase, public Executable, private fr::Job 
       return;
     }
 #endif
-    const auto result = fr::analyse(source, *this, {capture_.engine, 480}, source.budget());
+    auto result = fr::analyse(source, *this, {capture_.engine, 480}, source.budget());
     if (result.count != source.count() || result.automatic.size() > result.duplicates.size())
       throw mn::HostAcquireError("Inconsistent detector result.");
     std::vector<bool> expected(source.count());
     for (auto i : old.ordinals)
       expected.at(i) = true;
+    // A stepped retime can begin A, A, B. The shared motion detector
+    // needs a frame before A to choose which copy to keep. At the clip
+    // boundary keep the first one and interpolate only an isolated repeat.
+    if (source.count() >= 3 && !result.duplicates.empty() && result.duplicates.front() == 1 &&
+        (result.duplicates.size() == 1 || result.duplicates[1] != 2) &&
+        !expected[0] && !expected[2] &&
+        !std::binary_search(result.cuts.begin(), result.cuts.end(), 1) &&
+        !std::binary_search(result.cuts.begin(), result.cuts.end(), 2) &&
+        std::find(result.automatic.begin(), result.automatic.end(), 1) == result.automatic.end())
+      result.automatic.insert(result.automatic.begin(), 1);
     std::size_t added = 0;
     auto merged = capture_.frames;
     for (auto i : result.automatic) {

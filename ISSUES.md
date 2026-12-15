@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [x] Nuke Frame Repair accepts shared retimed images at distinct timeline positions and marks isolated opening repeats. Nuke 17.1v1, RIFE CUDA Generate from unmarked 231. Shot 7 decoded sequence at 24→25 had 4 pairs in 93 frames, shot 52 ProRes at 25→30 had 5 in 30. After reload and float RGB renders, zero repeated pairs and only marked frames changed. 30→25 stepped drop control had zero detections. Opening three-frame hold had two detections, both withheld. See build/fr-cadence/{shot7-check.txt,rate30-check.txt,controls.nk}.
+
 - [x] Nuke Fast RIFE CUDA repeated direct matches. Shot 52 changed from 100 direct with 14 repeated transitions to 86 direct and 14 interpolated. Nuke 17.1v1 rendered all 100 frames to float EXR. No adjacent RGB frames were identical. All 14 interpolated frames matched CUDA output exactly, including the final ramp. Frame 32 also matched after reload. See build/shot52/pixels.txt.
 
 - [x] AE Frame Repair on offset, trimmed layers. Build 3E98300A verified in AE 2026 on a copy of the 25 fps edit, layer 65, frames 221–256. Analyse marked one repeat at 239. Generate from 231 saved one RIFE CUDA repair with zero unresolved. Full display verified at 239. See build/shot9/offset46-{after,read,marked}.png. GitHub release ae-2026-windows-c7db1f43 verified against the installed effects and panel.

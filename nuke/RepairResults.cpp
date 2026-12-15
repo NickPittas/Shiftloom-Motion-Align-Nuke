@@ -237,7 +237,7 @@ fr::Image repairedImage(PixelReservation &pixels, const SavedRepairs &saved, con
       m, row.frame, row.view, false, [&](const store::InputKey &key, store::FrameConsumer &consume) {
         require(offset < 3 && key == row.required[offset], "Unexpected repair input.");
         std::vector<float> rgba;
-        auto meta = repairInput(*inputs[offset], key.frame, fps, w, h, rgba, cancel);
+        auto meta = repairInput(*inputs[offset], key.frame, fps, w, h, rgba, cancel, true);
         consume.image(meta);
         consume.pixels(reinterpret_cast<const uint8_t *>(rgba.data()), p);
         if (!offset) {

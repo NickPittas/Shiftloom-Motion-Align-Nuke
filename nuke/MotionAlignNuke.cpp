@@ -241,7 +241,9 @@ HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t fram
     throw diagnostic("host acquisition: upstream op error while probing the frame (" +
                      contextDiagnostic(op, isTarget, opInput, frame, view, "error/abort state") + ")", op);
   const OutputContext& ctx = op->outputContext();
-  if (ctx.frame() != static_cast<double>(frame) || ctx.view() != view) {
+  if ((ctx.frame() != static_cast<double>(frame) &&
+       (layout_ != Layout::RepairSource || !op->haveHash() || !std::isfinite(ctx.frame()) ||
+        ctx.frame() != std::floor(ctx.frame()))) || ctx.view() != view) {
     char v[160];
     std::snprintf(v, sizeof v, "%s: requested %.17g returned %.17g", ctx.view() != view ? "view" : "frame",
                   ctx.view() != view ? static_cast<double>(view) : static_cast<double>(frame), ctx.view() != view ? static_cast<double>(ctx.view()) : ctx.frame());
@@ -473,10 +475,12 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   Iop* iop = op->iop();
   if (!iop) throw diagnostic("host acquisition: the generated op is not an image op");
 
-  // Only a publication reread has a previously measured pixel identity.
+  // Nuke can share a hashed Op across identical retimed frames. Repair
+  // compares the evaluated pixels at each requested timeline position,
+  // then verifies every capture again before publishing.
   const OutputContext& ctx = op->outputContext();
   representative = ctx.frame() != static_cast<double>(req.frame);
-  if ((representative && !expected) || ctx.view() != req.view || !std::isfinite(ctx.frame()) ||
+  if ((representative && !expected && layout_ != Layout::RepairSource) || ctx.view() != req.view || !std::isfinite(ctx.frame()) ||
       ctx.frame() != std::floor(ctx.frame())) {
     // Diagnostic only: values already held by the returned op; no extra frames, rows or graph changes.
     char v[160];
@@ -1750,12 +1754,15 @@ void PixelReservation::reserve(std::uint64_t n) {
 }
 
 FrameMeta repairInput(DD::Image::Iop& op, std::int64_t frame, Rational fps, int w, int h,
-                      std::vector<float>& rgba, const std::function<bool()>& cancel) {
-  if (op.outputContext().frame() != static_cast<double>(frame))
+                      std::vector<float>& rgba, const std::function<bool()>& cancel, bool verifySavedPixels) {
+  const double actual = op.outputContext().frame();
+  if (actual != static_cast<double>(frame) &&
+      (!verifySavedPixels || !op.haveHash() || !std::isfinite(actual) || actual != std::floor(actual)))
     throw HostAcquireError("Wrong repair input time.");
   FrameMeta m;
   bool alpha = false;
   describeInput(&op, "source", m, alpha);
+  m.frame = frame;  // verifyForRender checks pixels against this requested timeline entry.
   if (op.format().x() || op.format().y() || m.format[2] != w || m.format[3] != h ||
       m.bbox[0] < 0 || m.bbox[1] < 0 || m.bbox[2] > w || m.bbox[3] > h ||
       op.outputContext().scale_x() != 1 || op.outputContext().scale_y() != 1 ||
