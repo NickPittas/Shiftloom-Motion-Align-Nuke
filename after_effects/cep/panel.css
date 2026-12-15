@@ -23,7 +23,7 @@ input[type=checkbox]{accent-color:var(--teal);width:14px;height:14px;margin:0}
 select{flex:1}section>label>select{max-width:calc(100% - 58px)}
 input[type=number]{background:#171f26;font:12px Consolas,monospace;text-align:center;width:68px;flex:1;min-width:50px;color:var(--teal)}
 .row label{flex:1.55;min-width:max-content}
-canvas{display:block;width:100%;height:130px;cursor:crosshair;outline-offset:2px}
+canvas{display:block;width:100%;height:130px;cursor:ew-resize;touch-action:none;outline-offset:2px}
 small,footer,output,#legend{font-size:11.5px;color:var(--muted)}
 #count{margin-left:auto}#legend{gap:12px;flex-wrap:wrap}
 #legend span:before{content:"● ";color:var(--teal)}

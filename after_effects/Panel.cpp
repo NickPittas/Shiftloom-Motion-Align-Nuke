@@ -90,19 +90,32 @@ void invoke() {
     check(layers->AEGP_GetLayerInPoint(l, AEGP_LTimeMode_LayerTime, &now));
   else
     check(layers->AEGP_GetLayerCurrentTime(l, AEGP_LTimeMode_LayerTime, &now));
-  check(effects->AEGP_GetLayerEffectByIndex(id, l, job.index - 1, &job.effect));
+  // JSX propertyIndex belongs to the scripting property group. Resolve the
+  // unique native instance on the verified layer at idle dispatch instead.
+  const bool repair = job.action >= 5 && job.action <= 8;
+  const char* name = repair ? "Shiftloom Frame Repair" : "Shiftloom Motion Align 2";
   struct Release {
     const AEGP_EffectSuite5* s;
-    AEGP_EffectRefH h;
-    ~Release() { s->AEGP_DisposeEffect(h); }
+    AEGP_EffectRefH& h;
+    ~Release() { if (h) s->AEGP_DisposeEffect(h); }
   } release{effects.ptr, job.effect};
-  AEGP_InstalledEffectKey key{};
-  char name[AEGP_MAX_EFFECT_MATCH_NAME_SIZE]{};
-  check(effects->AEGP_GetInstalledKeyFromLayerEffect(job.effect, &key));
-  check(effects->AEGP_GetEffectMatchName(key, name));
-  bool repair = job.action >= 5 && job.action <= 8;
-  if (std::strcmp(name, repair ? "Shiftloom Frame Repair" : "Shiftloom Motion Align 2"))
-    throw std::runtime_error("The selected effect has changed.");
+  A_long count = 0;
+  check(effects->AEGP_GetLayerNumEffects(l, &count));
+  for (A_long i = 0; i < count; ++i) {
+    AEGP_EffectRefH candidate = nullptr;
+    Release guard{effects.ptr, candidate};
+    check(effects->AEGP_GetLayerEffectByIndex(id, l, i, &candidate));
+    AEGP_InstalledEffectKey key{};
+    char match[AEGP_MAX_EFFECT_MATCH_NAME_SIZE]{};
+    check(effects->AEGP_GetInstalledKeyFromLayerEffect(candidate, &key));
+    check(effects->AEGP_GetEffectMatchName(key, match));
+    if (std::strcmp(match, name)) continue;
+    if (job.effect) throw std::runtime_error(std::string("Multiple instances of ") + name + " on the selected layer.");
+    job.effect = candidate;
+    job.index = i + 1;
+    candidate = nullptr;
+  }
+  if (!job.effect) throw std::runtime_error(std::string(name) + " is missing from the selected layer. Read settings again.");
   AEGP_StreamRefH st = nullptr;
   check(streams->AEGP_GetNewEffectStreamByIndex(id, job.effect, repair ? 1 : 5, &st));
   auto e = streams->AEGP_GetUniqueStreamID(st, &job.stream);

@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [ ] AE 1.0.7. Render timing reported “The selected effect has changed.” Verify the updated native effect lookup on a single Motion Align layer and a layer with RIFE Retimer above it. Verify drag scrubbing moves the playhead continuously and settles at release on all three graphs.
+
 - [ ] Verify Motion Align engine changes in AE. Compare all exported keys after Render timing with Fast and Follow. Confirm a changed input prevents timing-only regeneration and cancellation retains the prior mapping.
 - [ ] AE 26.5.4 on Kamino-3 showed the signed 1.0.4 dock and native Analyse completed with 100 solved frames. The dock still showed zero. Verify 1.0.6 refresh after native Analyse, Frame Repair Generate, and switching layers. Verify native actions with the dock closed.
 - [ ] Verify the Windows GUI installer, standalone checker, upgrade from ScriptUI and rollback on a clean Windows desktop. Bundled FFmpeg ran the interpolation filter on Windows with only System32 on PATH.

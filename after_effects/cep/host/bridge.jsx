@@ -95,7 +95,7 @@
         var cmd=app.findMenuCommandId("Shiftloom Panel Action");
         if(!cmd)throw Error("Install Shiftloom Controls and restart After Effects.");
         var file=new File(Folder.temp.fsName+"/shiftloom-"+new Date().getTime()+"-"+Math.floor(Math.random()*1e9)+".cancel");
-        job={serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,index:f.propertyIndex,target:targetId||0,file:file};
+        job={serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,match:f.matchName,index:f.propertyIndex,target:targetId||0,file:file};
         state.busy=true;state.cancelPath=file.fsName;state.percent=0;
         state.message=id===6?"Generating repairs…":id===2||id===5?"Analysing…":"Loading…";
         try{app.executeCommand(cmd);app.scheduleTask("if($.global.shiftloomDock)$.global.shiftloomDock.timeout("+serial+")",5000,false);}
@@ -117,7 +117,11 @@
         stamp:function(){return job?"busy":stamp();},
         request:function(){
             if(!job||job.started)return "";
-            try{owner();}catch(e){return "error:"+e.toString();}job.started=true;
+            try{
+                var current=effect(owner(),job.match);
+                if(current.propertyIndex!==job.index)throw Error("Effect order changed. Read settings again.");
+            }catch(e){return "error:"+e.toString();}
+            job.started=true;
             return [job.id,job.comp,job.layer,job.index,job.target].join(",");
         },
         timeout:function(n){if(job&&job.serial===n&&!job.started)this.finish("AE did not receive the panel command.");},
@@ -150,6 +154,16 @@
             job=null;state.busy=false;state.cancelPath=null;state.stamp=stamp();notify(-1);
         },
         poll:function(){return encode(state);},
+        seek:function(comp,layer,time){
+            try{
+                var l=selected(),c=l.containingComp;
+                if(job||l.id!==layer||c.id!==comp||state.layer!==layer||state.comp!==comp)
+                    throw Error("Selection changed. Read settings again.");
+                c.time=Math.max(0,Math.min(c.duration-c.frameDuration,Math.round(time/c.frameDuration)*c.frameDuration));
+                state.time=c.time;
+                return String(c.time);
+            }catch(e){return e.toString();}
+        },
         call:function(action,tab,data){
             if(job)return encode(state);
             input=data;
@@ -170,15 +184,12 @@
                 if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
                     throw Error("Selection changed. Read settings for this layer.");
                 snapshot(l);state.error="";state.message="";
-                if(action!=="read"&&action!=="seek"){app.beginUndoGroup("Shiftloom");undo=true;}
+                if(action!=="read"){app.beginUndoGroup("Shiftloom");undo=true;}
                 var f=effect(l,[ma,fr,rt][tab],action==="connect",inspect);
                 if(!f){state.message="Click Add / Connect to apply "+[ma,fr,rt][tab]+".";return encode(state);}
                 if(read){
                     if(tab===2)readTiming(l,f);
                     else{settings(l,f);queue(l,f,tab===0?1:8);}
-                }else if(action==="seek"){
-                    var c=l.containingComp;c.time=Math.max(0,Math.min(c.duration-c.frameDuration,Math.round(input.time/c.frameDuration)*c.frameDuration));
-                    state.time=c.time;state.message="Composition frame "+Math.round(c.time/c.frameDuration);
                 }else if(action==="storage")queue(l,f,tab===0?4:7);
                 else if(action==="apply"||action==="retime"||action==="analyse"||action==="generate"){
                     if(tab===0&&(action==="analyse"||action==="retime"))targetIndex(l);
@@ -194,7 +205,7 @@
                 else if(action==="deleteKey")removeKey(l);
                 else throw Error("Unknown Shiftloom command.");
             }catch(e){state.error=e.toString();}
-            finally{if(undo)app.endUndoGroup();if(action!=="seek")state.stamp=stamp();}
+            finally{if(undo)app.endUndoGroup();state.stamp=stamp();}
             return encode(state);
         }
     };

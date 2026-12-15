@@ -99,7 +99,7 @@ function render(data,action) {
   state=data;
   if(data.tab!==undefined&&data.tab!==tab)selectTab(data.tab);
   $("layer").textContent=data.name||"Select a footage layer";
-  if(action!=="seek" && data.name) {
+  if(data.name) {
     if(data.targets) options("target",[[0,"Choose Target"],...data.targets],data.target);
     for(const id of ["engine","priority","at","speed","position","fps","left","right"])
       if(data[id]!==undefined)$(id).value=data[id];
@@ -117,7 +117,7 @@ function render(data,action) {
   }else $("count").textContent=data.mode?["Speed","Source frame","Repair spans"][data.mode-1]+" · "+data.keys+" keys":"";
   draw();
   $("sample").textContent="Read settings to load frames";
-  sample(data.time,action==="seek");
+  sample(data.time,false);
   message(data.error||data.message||"Ready",!!data.error);
 }
 function number(id){
@@ -132,7 +132,7 @@ function progress(n){
   $("monitor").querySelector("progress").value=n;
 }
 function invoke(action,time){
-  if(locked)return;
+  if(locked||seeking||pointer!==null)return;
   if(!host)return message("Open Shiftloom in After Effects.",true);
   const input={time};
   try{
@@ -159,7 +159,7 @@ function invoke(action,time){
         setTimeout(()=>host.evalScript(bridge+".poll()",reply),300);
         return;
       }
-      if (!data.error && action!=="seek" && action!=="storage")
+      if (!data.error && action!=="storage")
         editing=false;
       render(data,action);
     }catch(e){message("After Effects could not return the action result. "+String(raw).slice(0,160),true);}
@@ -170,6 +170,7 @@ function invoke(action,time){
 }
 document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.dataset.action));
 document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
+  if(locked||seeking||pointer!==null)return;
   selectTab(Number(el.dataset.tab));invoke("inspect");
 });
 $("controls").oninput=()=>{editing=true;};
@@ -184,12 +185,53 @@ function graphTime(event){
   const rect=graph.getBoundingClientRect();
   return start+(end-start)*Math.max(0,Math.min(1,(event.clientX-rect.left-6)/(rect.width-12)));
 }
-graph.onmousemove=e=>sample(graphTime(e),false);
-graph.onmouseleave=()=>sample(state.time,false);
-graph.onclick=e=>{if(state.fd)invoke("seek",graphTime(e));};
+// Keep a single host seek in flight. A slow preview never queues a trail
+// of intermediate frames ahead of the pointer's most recent position.
+let pointer=null, seeking=false, pendingTime=null;
+function seek(time){
+  if(!host||locked||!state.fd||!state.layer||!Number.isFinite(time))return;
+  pendingTime=Math.round(Math.max(start,Math.min(end,time))/state.fd)*state.fd;
+  state.time=pendingTime;
+  draw();sample(state.time,false);
+  if(seeking)return;
+  seeking=true;
+  const sent=pendingTime;
+  pendingTime=null;
+  host.evalScript("$.global.shiftloomDock.seek("+state.comp+","+state.layer+","+sent+")",raw=>{
+    seeking=false;
+    const actual=Number(raw);
+    if(!raw||!Number.isFinite(actual)){
+      pendingTime=null;pointer=null;
+      message(raw||"After Effects could not move the playhead.",true);
+      return;
+    }
+    if(pendingTime!==null && pendingTime!==sent)return seek(pendingTime);
+    pendingTime=null;
+    state.time=actual;draw();sample(actual,pointer===null);
+  });
+}
+graph.onpointerdown=e=>{
+  if(e.button!==0||pointer!==null||locked||!state.fd)return;
+  e.preventDefault();graph.focus();
+  pointer=e.pointerId;graph.setPointerCapture(pointer);
+  seek(graphTime(e));
+};
+graph.onpointermove=e=>{
+  if(e.pointerId===pointer)seek(graphTime(e));
+  else if(pointer===null)sample(graphTime(e),false);
+};
+graph.onpointerup=e=>{
+  if(e.pointerId!==pointer)return;
+  pointer=null;
+  seek(graphTime(e));
+};
+graph.onpointercancel=graph.onlostpointercapture=e=>{
+  if(e.pointerId===pointer)pointer=null;
+};
+graph.onpointerleave=()=>{if(pointer===null)sample(state.time,false);};
 graph.onkeydown=e=>{
   if(!state.fd||!["ArrowLeft","ArrowRight"].includes(e.key))return;
-  e.preventDefault();invoke("seek",state.time+(e.key==="ArrowLeft"?-state.fd:state.fd));
+  e.preventDefault();seek(state.time+(e.key==="ArrowLeft"?-state.fd:state.fd));
 };
 window.onresize=draw;
 selectTab(0);
@@ -200,7 +242,7 @@ if(host) {
     if(locked&&Number(e.data)>=0)progress(Number(e.data));
   });
   invoke("inspect");
-  const readyToRefresh=()=>!locked&&!editing&&!document.hidden&&state.stamp&&
+  const readyToRefresh=()=>!locked&&!seeking&&pointer===null&&!editing&&!document.hidden&&state.stamp&&
     !document.activeElement.matches("input,select");
   setInterval(()=>{
     if(checking||!readyToRefresh())return;
