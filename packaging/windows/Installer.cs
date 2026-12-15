@@ -24,12 +24,66 @@ class Installer {
         foreach (var name in new[]{"AfterFX","aerender","aerendercore"})
             if(Process.GetProcessesByName(name).Length>0) throw new Exception("Close After Effects and wait for renders to finish, then run Setup again.");
     }
-    static void Run(string program,string args,string cwd) {
-        var info = new ProcessStartInfo(program,args){UseShellExecute=false,WorkingDirectory=cwd};
-        using(var p = Process.Start(info)) {
-            p.WaitForExit();
-            if(p.ExitCode!=0) throw new Exception(Path.GetFileName(program)+" failed ("+p.ExitCode+"). Check the messages above.");
+    static string log, step="Starting setup";
+    static readonly object logLock=new object();
+    static void Report(string format,params object[] args) {
+        string line=args.Length==0?format:String.Format(format,args);
+        lock(logLock) {
+            try { Console.WriteLine(line); } catch(IOException) {}
+            if(log!=null) try { File.AppendAllText(log,line+Environment.NewLine); }
+            catch(IOException) { log=null; }
+            catch(UnauthorizedAccessException) { log=null; }
         }
+    }
+    static void Step(string text) { step=text; Report(text); }
+    static void Run(string program,string args,string cwd) {
+        var info = new ProcessStartInfo(program,args){UseShellExecute=false,WorkingDirectory=cwd,
+            RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
+        string detail=null;
+        using(var p = new Process { StartInfo=info }) {
+            p.OutputDataReceived+=(sender,e)=>{if(e.Data!=null)Report(e.Data);};
+            p.ErrorDataReceived+=(sender,e)=>{if(!String.IsNullOrWhiteSpace(e.Data)){detail=e.Data;Report(e.Data);}};
+            p.Start();
+            p.BeginOutputReadLine();
+            p.BeginErrorReadLine();
+            p.WaitForExit();
+            if(p.ExitCode!=0) throw new Exception(Path.GetFileName(program)+" failed ("+p.ExitCode+"). "+detail);
+        }
+    }
+    static void Require(string path) {
+        if(!File.Exists(path)||new FileInfo(path).Length==0)
+            throw new Exception("Missing or empty file: "+path+". Run the online installer again as the Windows user who runs AE.");
+    }
+    static void Verify() {
+        Step("Checking the installed effects and panel");
+        Require(Path.Combine(support,"AfterFX.exe"));
+        var plugins=Path.Combine(support,"Plug-ins","Shiftloom");
+        foreach(var name in new[]{"ShiftloomControls.aex","ShiftloomFrameRepairAE.aex","ShiftloomMotionAlign2AE.aex",
+            "ShiftloomRetimeAE.aex","rife_worker.py","tools/rife_worker.py","tools/motion_align_face.py","tools/motion-align-face-lock.txt"})
+            Require(Path.Combine(plugins,name));
+        Require(Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx"));
+        if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("SHIFTLOOM_PLUGIN_RUNTIME")))
+            throw new Exception("A custom SHIFTLOOM_PLUGIN_RUNTIME overrides the installed runtime.");
+        var runtime=Path.Combine(root,"runtime");
+        Step("Checking bundled Python 3.12.9");
+        Require(Path.Combine(runtime,"cpython/python.exe"));
+        const string prefix="import sys,os; print(sys.executable,sys.version); assert sys.version_info[:3]==(3,12,9) and os.path.samefile(sys.base_prefix,'cpython'),'Wrong Python environment'; ";
+        Run(Path.Combine(runtime,"cpython/python.exe"),"-I -B -c \""+prefix+"print('Python OK')\"",runtime);
+        Step("Loading the Face model in the bundled environment");
+        Require(Path.Combine(runtime,"python/motion-align-face/1.4.0/ready.json"));
+        var face=Path.Combine(runtime,"python/motion-align-face/1.4.0/venv/Scripts/python.exe");
+        Require(face);
+        Run(face,"-I -B -c \""+prefix+"import mediapipe as m; m.tasks.vision.FaceLandmarker.create_from_model_path('models/motion-align-face/float16-1/face_landmarker.task').close(); print('Face OK')\"",runtime);
+        Step("Loading RIFE weights and interpolating a frame on the NVIDIA GPU");
+        var rife=Path.Combine(runtime,"python/rife/venv/Scripts/python.exe");
+        Require(rife);
+        Run(rife,"-I -B -c \""+prefix+
+            "import runpy,numpy as np,json,hashlib; w=runpy.run_path(sys.argv[1]); "+
+            "m,t,d,i=w['load_runtime']({'runtime_dir':'python/rife','backend':'cuda'}); print(i['device_name']); "+
+            "profile=json.load(open('rife-profiles/cuda.json')); assert profile['approved'] and all(profile[k]==i[k] for k in ('backend','source_tree_sha256','runtime_lock_sha256','flownet_sha256','manifest_sha256','adapter','protocol','transport')),'RIFE runtime profile mismatch'; "+
+            "assert all(hashlib.sha256(open(f,'rb').read()).hexdigest()==profile['worker_sha256'] for f in sys.argv[1:]),'RIFE worker mismatch'; "+
+            "x=t.zeros(1,3,64,64); y=w['run_model'](m,t,d,x,x+1,64,64,0.5); assert y.shape==(64,64,3) and np.isfinite(y).all(); print('RIFE CUDA OK')\" \""+
+            Path.Combine(plugins,"rife_worker.py")+"\" \""+Path.Combine(plugins,"tools/rife_worker.py")+"\"",runtime);
     }
     static bool Valid(string path,string hash,long size) {
         if(!File.Exists(path) || new FileInfo(path).Length!=size) return false;
@@ -37,17 +91,28 @@ class Installer {
             return BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant()==hash;
     }
     static string Fetch(string name,string hash,long bytes) {
+        // An embedded effects archive lets a trial use the public runtime
+        // without ever substituting a previous release's effects.
+        using(var embedded=typeof(Installer).Assembly.GetManifestResourceStream(name)) {
+            if(embedded!=null) {
+                var archive=Path.Combine(stage,name);
+                using(var output=File.Create(archive)) embedded.CopyTo(output);
+                if(!Valid(archive,hash,bytes)) throw new Exception("Damaged embedded package: "+name);
+                Report("Verified embedded package "+name);
+                return archive;
+            }
+        }
         string adjacent=Path.Combine(bin,"packages",name);
         if(mirror==null && File.Exists(adjacent)) {
             if(!Valid(adjacent,hash,bytes)) throw new Exception("Damaged local package: "+name);
-            Console.WriteLine("Verified local package "+name);
+            Report("Verified local package "+name);
             return adjacent;
         }
         var dir=Path.Combine(root,"Downloads",Tag);
         Directory.CreateDirectory(dir);
         string file=Path.Combine(dir,name), tmp=Path.Combine(stage,name);
-        if(mirror==null && Valid(file,hash,bytes)) {Console.WriteLine("Verified cached package "+name); return file;}
-        Console.WriteLine("Downloading {0} ({1:N1} MB)",name,bytes/1000000.0);
+        if(mirror==null && Valid(file,hash,bytes)) {Report("Verified cached package "+name); return file;}
+        Report("Downloading {0} ({1:N1} MB)",name,bytes/1000000.0);
         string url=mirror??("https://github.com/"+Repo+"/releases/download/"+Tag+"/");
         // Framework csc builds without an app.config can inherit legacy TLS defaults.
         // SystemDefault lets Windows negotiate TLS with GitHub and its asset host.
@@ -60,9 +125,9 @@ class Installer {
                 if(mirror!=null || !File.Exists(curl))
                     throw new Exception("Could not download "+name+" ("+e.Status+"). "+e.Message,e);
                 // Retry using the Windows downloader without user config or credentials.
-                Console.WriteLine("Retrying "+name+" with Windows HTTPS ("+e.Status+").");
+                Report("Retrying "+name+" with Windows HTTPS ("+e.Status+").");
                 try {
-                    Run(curl,"-q --fail --location --proto =https --proto-redir =https --retry 2 --output "+name+" "+url+name,stage);
+                    Run(curl,"-q --silent --show-error --fail --location --proto =https --proto-redir =https --retry 2 --output "+name+" "+url+name,stage);
                 } catch(Exception retry) {
                     throw new Exception("Could not download "+name+". "+e.Message+" "+retry.Message,retry);
                 }
@@ -99,6 +164,7 @@ class Installer {
         backup=Path.Combine(root,"Backups",id);
         var appBackup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Shiftloom","Backups","AE2026",id);
         var runtime=Path.Combine(root,"runtime");
+        Step("Downloading and verifying packages");
         var packages=new List<string>();
         using(var sr=new StreamReader(typeof(Installer).Assembly.GetManifestResourceStream("assets.txt"))) {
             string line;
@@ -108,7 +174,7 @@ class Installer {
             }
         }
         foreach(var file in packages) {
-            Console.WriteLine("Extracting "+Path.GetFileName(file));
+            Step("Extracting "+Path.GetFileName(file));
             Run(Path.Combine(Environment.SystemDirectory,"tar.exe"),"-xf \""+file+"\"",stage);
         }
         foreach(string env in new[]{"motion-align-face/1.4.0","rife"}) {
@@ -117,21 +183,26 @@ class Installer {
             File.WriteAllText(Path.Combine(venv,"pyvenv.cfg"),"home = "+Path.Combine(runtime,"cpython")+"\ninclude-system-site-packages = false\nversion = 3.12.9\n",new UTF8Encoding(false));
         }
         CheckClosed();
-        Console.WriteLine("Installing runtime. Previous files go to "+backup);
+        Step("Installing runtime. Previous files go to "+backup);
         foreach(var key in new[]{"cpython","models/motion-align-face/float16-1","python/motion-align-face/1.4.0","python/rife","rife-profiles/cuda.json","rife-profiles/cpu.json"})
             Swap("runtime/"+key,Path.Combine(runtime,key),backup);
-        Console.WriteLine("Checking Face and RIFE CUDA on this PC...");
-        Run(Path.Combine(runtime,"python/motion-align-face/1.4.0/venv/Scripts/python.exe"),"-I -B -c \"import mediapipe as m; m.tasks.vision.FaceLandmarker.create_from_model_path('models/motion-align-face/float16-1/face_landmarker.task').close(); print('Face model loaded')\"",runtime);
-        Run(Path.Combine(runtime,"python/rife/venv/Scripts/python.exe"),"-I -B -c \"import torch, torchvision, sys; sys.path.insert(0,'python/rife/source'); import RIFE_HDv3; print(torch.cuda.get_device_name(0)); print(torch.ones(1,device='cuda').item())\"",runtime);
         CheckClosed();
-        Console.WriteLine("Installing effects and panel. Previous files go to "+appBackup);
+        Step("Installing effects and panel. Previous files go to "+appBackup);
         Swap("plugins",Path.Combine(support,"Plug-ins","Shiftloom"),appBackup);
         Swap("Shiftloom.jsx",Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx"),appBackup);
+        Verify();
         undo.Clear();
     }
     [STAThread] static int Main(string[] args) {
-        Console.Title=Title;
-        Console.WriteLine(Title+"\nMotion Align 2   |   Frame Repair   |   RIFE Retimer   |   Shiftloom panel\n");
+#if CHECK_ONLY
+        bool checkOnly=true;
+#else
+        bool checkOnly=false;
+#endif
+        log=Path.Combine(Path.GetTempPath(),"Shiftloom-AE-"+id+".log");
+        Report("Windows account: "+Environment.UserName+"  Runtime: "+root+"  Release: "+Tag);
+        Report("Log: "+log);
+        Report(Title+"\nMotion Align 2   |   Frame Repair   |   RIFE Retimer   |   Shiftloom panel\n");
         try {
             foreach(var arg in args) {
                 if(arg=="--quiet") quiet=true;
@@ -144,22 +215,25 @@ class Installer {
             bool first;
             using(var m=new Mutex(true,@"Global\Shiftloom-AE2026-Setup",out first)) {
                 if(!first) throw new Exception("Another Shiftloom installer is running.");
-                try { Install(); }
+                try { if(checkOnly) Verify(); else Install(); }
                 catch {
+                    if(undo.Count>0) Report("Restoring previous installation");
                     while(undo.Count>0) {
                         try {undo.Pop()();}
-                        catch(Exception ex) {Console.Error.WriteLine("Restore failed: "+ex.Message);}
+                        catch(Exception ex) {Report("Restore failed: "+ex.Message);}
                     }
                     throw;
                 }
             }
-            try { Directory.Delete(stage,true); } catch(IOException) { Console.WriteLine("Empty staging folders retained at "+stage); }
-            string done="Installation complete. Start After Effects and open Window > Shiftloom.jsx.";
-            Console.WriteLine(done);
+            if(stage!=null) try { Directory.Delete(stage,true); } catch(Exception) { Report("Empty staging folders retained at "+stage); }
+            string done=(checkOnly?"Installation checks passed.":"Installation complete.")+
+                "\n\nEffects and panel files found.\nBundled Python 3.12.9 and Face model loaded.\nRIFE CUDA interpolated a frame.\n\nOpen Window > Shiftloom.jsx in After Effects. Analysis inside AE has not been tested by Setup.";
+            if(!quiet) MessageBox.Show(done+"\n\nLog: "+log,Title,MessageBoxButtons.OK,MessageBoxIcon.Information);
+            Report(done);
             return 0;
         } catch(Exception e) {
-            Console.Error.WriteLine(e);
-            if(!quiet) MessageBox.Show(e.Message+"\n"+stage,Title,MessageBoxButtons.OK,MessageBoxIcon.Error);
+            Report(e.ToString());
+            if(!quiet) MessageBox.Show((checkOnly?"Check failed":"Setup failed")+" during "+step+".\n\n"+e.Message+"\n\nLog: "+log,Title,MessageBoxButtons.OK,MessageBoxIcon.Error);
             return 1;
         }
     }

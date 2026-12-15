@@ -5,8 +5,69 @@ thread_local ShiftloomAction* active = nullptr;
 thread_local PF_InData* context = nullptr;
 thread_local int percent = -1;
 thread_local std::chrono::steady_clock::time_point nextUpdate;
+// A supervised button can run before AE draws the status row. PFInterface
+// is unavailable in that callback. Ask only same-type effects on the active
+// layer to identify the calling instance via a synchronous, read-only call.
+struct OwnerQuery {
+  PF_Handle sequence;
+  bool matched = false;
+};
+thread_local OwnerQuery* querying = nullptr;
+ShiftloomAction buttonOwner(PF_InData* in, const char* match, int parameter) {
+  if (!in->sequence_data || querying) refuse("AE has no live effect instance for this action.");
+  SuiteRef<AEGP_LayerSuite9> layers(in->pica_basicP,kAEGPLayerSuite,kAEGPLayerSuiteVersion9);
+  SuiteRef<AEGP_CompSuite13> comps(in->pica_basicP,kAEGPCompSuite,kAEGPCompSuiteVersion13);
+  SuiteRef<AEGP_ItemSuite9> items(in->pica_basicP,kAEGPItemSuite,kAEGPItemSuiteVersion9);
+  SuiteRef<AEGP_EffectSuite5> effects(in->pica_basicP,kAEGPEffectSuite,kAEGPEffectSuiteVersion5);
+  SuiteRef<AEGP_StreamSuite7> streams(in->pica_basicP,kAEGPStreamSuite,kAEGPStreamSuiteVersion7);
+  if (!layers || !comps || !items || !effects || !streams) refuse("AE effect services unavailable.");
+  AEGP_LayerH layer=nullptr;
+  ck(layers->AEGP_GetActiveLayer(&layer),"Find active Source");
+  if (!layer) refuse("Select just the Source layer in the timeline and try again.");
+  AEGP_CompH comp=nullptr;
+  AEGP_ItemH item=nullptr;
+  A_long cid=0, count=0;
+  AEGP_LayerIDVal lid=0;
+  A_Time time{};
+  ck(layers->AEGP_GetLayerParentComp(layer,&comp),"Source composition");
+  ck(comps->AEGP_GetItemFromComp(comp,&item),"Composition item");
+  ck(items->AEGP_GetItemID(item,&cid),"Composition ID");
+  ck(layers->AEGP_GetLayerID(layer,&lid),"Source layer ID");
+  ck(layers->AEGP_GetLayerInPoint(layer,AEGP_LTimeMode_LayerTime,&time),"Source start");
+  ck(effects->AEGP_GetLayerNumEffects(layer,&count),"Source effects");
+  ShiftloomAction result;
+  result.comp=cid;
+  result.layer=lid;
+  for(A_long i=0;i<count;++i) {
+    AEGP_EffectRefH fx=nullptr;
+    ck(effects->AEGP_GetLayerEffectByIndex(g_pluginId,layer,i,&fx),"Read Source effect");
+    Defer release([&]{effects->AEGP_DisposeEffect(fx);});
+    AEGP_InstalledEffectKey key{};
+    char name[AEGP_MAX_EFFECT_MATCH_NAME_SIZE]{};
+    ck(effects->AEGP_GetInstalledKeyFromLayerEffect(fx,&key),"Identify effect");
+    ck(effects->AEGP_GetEffectMatchName(key,name),"Identify effect type");
+    if(std::strcmp(name,match)) continue;
+    OwnerQuery query{in->sequence_data};
+    Defer reset([]{querying=nullptr;});
+    querying=&query;
+    ck(effects->AEGP_EffectCallGeneric(g_pluginId,fx,&time,PF_Cmd_COMPLETELY_GENERAL,&query),"Confirm Source instance");
+    if(!query.matched) continue;
+    if(result.index) refuse("More than one effect matched the active instance.");
+    AEGP_StreamRefH stream=nullptr;
+    ck(streams->AEGP_GetNewEffectStreamByIndex(g_pluginId,fx,parameter,&stream),"Source control");
+    Defer freeStream([&]{streams->AEGP_DisposeStream(stream);});
+    ck(streams->AEGP_GetUniqueStreamID(stream,&result.stream),"Source control ID");
+    result.index=i+1;
+  }
+  if(!result.index) refuse("AE could not match this effect to the selected layer. Select the layer that owns this effect.");
+  return result;
+}
 template <class F>
 PF_Err dispatch(PF_InData* in, void* extra, F fn) {
+  if (querying && extra == querying) {
+    querying->matched = in->sequence_data && in->sequence_data == querying->sequence;
+    return PF_Err_NONE;
+  }
   auto* job = static_cast<ShiftloomAction*>(extra);
   if (!job || job->magic != 0x534c5031 || active) return PF_Err_BAD_CALLBACK_PARAM;
   active = job;

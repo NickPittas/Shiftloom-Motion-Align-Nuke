@@ -1269,14 +1269,23 @@ void setLastAnalysis(PF_InData* in, PF_OutData* out, const std::string& text) {
   if (out) out->out_flags |= PF_OutFlag_REFRESH_UI;
 }
 
+bool transientCaptured(const PF_HandleSuite1* hs, PF_Handle h);
+Transient buttonIdentity(PF_InData* in, const PF_HandleSuite1* hs) {
+  if (!dock::active && transientCaptured(hs,in->sequence_data)) return readTransient(hs,in->sequence_data);
+  const auto owner=dock::active ? *dock::active : dock::buttonOwner(in,ae::kEffectName,ae::kParamEngine);
+  Transient t{};
+  t.magic=kTransientMagic;
+  t.valid=1;
+  t.compItemId=owner.comp;
+  t.layerId=owner.layer;
+  t.streamId=owner.stream;
+  return t;
+}
+
 void analyseTransaction(PF_InData* in, PF_OutData* out) {
   Suites s(in->pica_basicP);
   if (!s.handle) refuse("the PF Handle Suite is unavailable");
-  Transient t;
-  if (dock::active) {
-    t.magic=kTransientMagic;t.valid=1;t.compItemId=dock::active->comp;
-    t.layerId=dock::active->layer;t.streamId=dock::active->stream;
-  } else t=readTransient(s.handle.get(),in->sequence_data);
+  const auto t=buttonIdentity(in,s.handle.get());
   Instance inst = reacquireInstance(s, t);
   Defer dEff([&] {
     if (inst.effect) s.effect->AEGP_DisposeEffect(inst.effect);
@@ -1690,11 +1699,7 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   const auto folders=storage::capture(in,false);
   Suites s(in->pica_basicP);
   if (!s.handle) refuse("the PF Handle Suite is unavailable");
-  Transient t;
-  if (dock::active) {
-    t.magic=kTransientMagic;t.valid=1;t.compItemId=dock::active->comp;
-    t.layerId=dock::active->layer;t.streamId=dock::active->stream;
-  } else t=readTransient(s.handle.get(),in->sequence_data);
+  const auto t=buttonIdentity(in,s.handle.get());
   Instance inst = reacquireInstance(s, t);
   Defer dEff([&] {
     if (inst.effect) s.effect->AEGP_DisposeEffect(inst.effect);

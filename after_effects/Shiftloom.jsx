@@ -10,10 +10,14 @@
         if(l.locked||!l.source)throw Error("Select unlocked footage.");
         return l;
     }
+    function showError(text){
+        status.text=String(text);status.helpTip=status.text;repaint();
+        if(!/cancelled|canceled/i.test(status.text))alert(status.text,"Shiftloom");
+    }
     function run(fn){
-        if(job)return;
+        if(job){status.text="A Shiftloom action is already running.";repaint();return;}
         try{status.text="";app.beginUndoGroup("Shiftloom");var layer=selected();sourceName.text="Source    "+layer.name;fn(layer);}
-        catch(e){status.text=e.toString();}
+        catch(e){showError(e.toString());}
         finally{app.endUndoGroup();}
     }
     function line(p){var g=p.add("group");g.alignChildren=["fill","center"];return g;}
@@ -139,6 +143,7 @@
         if(job)throw Error("Another action is running.");
         var cmd=app.findMenuCommandId("Shiftloom Panel Action");
         if(!cmd)throw Error("Install Shiftloom Controls and restart After Effects.");
+        $.global.shiftloomDock=bridge;
         job={origin:origin,serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,index:f.propertyIndex,target:targetId||0,started:false,cancelled:false};
         busy(true);meter.value=0;cancel.enabled=id===2||id===5||id===6;
         status.text=id===6?"Generating repairs…":id===2||id===5?"Analysing…":"Loading…";
@@ -150,10 +155,10 @@
         if(!job||l.id!==job.layer||l.containingComp.id!==job.comp)throw Error("Layer selection changed. Read settings again.");
         return l;
     }
-    $.global.shiftloomDock={
+    var bridge=$.global.shiftloomDock={
         request:function(){
             if(!job||job.started)return "";
-            owner();job.started=true;
+            try{owner();}catch(e){return "error:"+e.toString();}job.started=true;
             return [job.id,job.comp,job.layer,job.index,job.target].join(",");
         },
         timeout:function(n){if(job&&job.serial===n&&!job.started)this.finish("AE did not receive the panel command.");},
@@ -193,8 +198,8 @@
             busy(false);cancel.enabled=false;
             try{
                 if(!error&&old.id===3){var l=owner();tabs.selection=2;readTiming(l,effect(l,rt));}
-                status.text=error||old.result||(old.id===3?"Retimer created":"Ready");
-            }catch(e){status.text=e.toString();}
+                if(error)showError(error);else status.text=old.result||(old.id===3?"Retimer created":"Ready");
+            }catch(e){showError(e.toString());}
             job=null;meter.value=error?0:100;repaint();
         }
     };

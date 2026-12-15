@@ -28,22 +28,29 @@ void check(A_Err e) {
 std::string script(const std::string& code) {
   Suite<AEGP_UtilitySuite6> u(kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
   Suite<AEGP_MemorySuite1> m(kAEGPMemorySuite, kAEGPMemorySuiteVersion1);
-  AEGP_MemHandle result = nullptr;
-  check(u->AEGP_ExecuteScript(id, code.c_str(), FALSE, &result, nullptr));
-  if (!result) throw std::runtime_error("Open the Shiftloom panel.");
-  void* data = nullptr;
-  auto err = m->AEGP_LockMemHandle(result, &data);
-  std::string s;
-  if (!err) {
-    if (data) s = static_cast<char*>(data);
-    m->AEGP_UnlockMemHandle(result);
-  }
-  m->AEGP_FreeMemHandle(result);
-  check(err);
-  return s;
+  AEGP_MemHandle result = nullptr, error = nullptr;
+  const auto rc = u->AEGP_ExecuteScript(id, code.c_str(), FALSE, &result, &error);
+  auto consume = [&](AEGP_MemHandle h) {
+    std::string text;
+    if (h) {
+      void* data = nullptr;
+      if (!m->AEGP_LockMemHandle(h, &data)) {
+        if (data) text = static_cast<const char*>(data);
+        m->AEGP_UnlockMemHandle(h);
+      }
+      m->AEGP_FreeMemHandle(h);
+    }
+    return text;
+  };
+  auto message = consume(error);
+  auto value = consume(result);
+  if (!message.empty()) throw std::runtime_error(message);
+  if (rc || !result) throw std::runtime_error("AE could not execute the Shiftloom panel command (code " + std::to_string(rc) + ").");
+  return value;
 }
 void invoke() {
   auto request = script("$.global.shiftloomDock.request()");
+  if (request.compare(0,6,"error:")==0) throw std::runtime_error(request.substr(6));
   ShiftloomAction job;
   if (std::sscanf(request.c_str(), "%d,%d,%d,%d,%d", &job.action, &job.comp, &job.layer, &job.index, &job.target) !=
           5 ||
@@ -101,7 +108,9 @@ void invoke() {
   auto e = streams->AEGP_GetUniqueStreamID(st, &job.stream);
   streams->AEGP_DisposeStream(st);
   check(e);
-  check(effects->AEGP_EffectCallGeneric(id, job.effect, &now, PF_Cmd_COMPLETELY_GENERAL, &job));
+  auto rc = effects->AEGP_EffectCallGeneric(id, job.effect, &now, PF_Cmd_COMPLETELY_GENERAL, &job);
+  if (rc) throw std::runtime_error(job.error[0] ? std::string(job.error) :
+      "AE could not run " + std::string(name) + " (code " + std::to_string(rc) + ").");
   if (!job.completed) throw std::runtime_error(job.error[0] ? job.error : "Update the installed Shiftloom effects.");
 }
 A_Err idle(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long*) {
@@ -124,7 +133,12 @@ A_Err idle(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long*) {
       encoded += buf;
     }
     script("$.global.shiftloomDock.finish(decodeURIComponent('" + encoded + "'));'ok'");
-  } catch (...) {
+  } catch (const std::exception& e) {
+    try {
+      Suite<AEGP_UtilitySuite6> u(kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+      if (error.empty()) error = "AE could not display the action result. Read settings before retrying.";
+      u->AEGP_ReportInfo(id, (error + "\n" + e.what()).c_str());
+    } catch (...) {}
   }
   running = false;
   return 0;

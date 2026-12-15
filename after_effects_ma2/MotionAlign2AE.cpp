@@ -604,7 +604,7 @@ void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
 
 // The section B capture, called from every drawn row's PF_Event_DRAW: stores identifiers only and re-applies the Follow
 // visibility. Effect and stream handles are disposed here; nothing is retained. Silent on failure: the row is still
-// drawn, and supervised Analyse then asks the user to open the effect controls once. The previous transient identity
+// drawn, and supervised Analyse can resolve the instance on demand. The previous transient identity
 // is invalidated before the capture is attempted, so a failed acquisition can never leave it reusable.
 void captureIdentity(PF_InData* in) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
@@ -1723,7 +1723,7 @@ Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
     found.effect = eh;
     eh = nullptr;
   }
-  if (!found.effect) refuse("the Motion Align 2 effect could not be found again; open the effect controls and press Analyse again");
+  if (!found.effect) refuse("the Motion Align 2 effect could not be found again; select its Source layer and press Analyse again");
   keep = true;
   return found;
 }
@@ -2714,6 +2714,17 @@ PF_Err globalSetup(PF_InData* in, PF_OutData* out) {
 
 #include "ExportRetime.inl"
 #include "PanelAction.inl"
+UiIdentity buttonIdentity(PF_InData* in, const PF_HandleSuite1* hs) {
+  auto ui=readUi(hs,in->sequence_data);
+  if (!ui.valid) {
+    const auto owner=dock::buttonOwner(in,ma2::kMatchName,ma2::kParamDetectCuts);
+    ui.valid=uiGeneration.load();
+    ui.compItemId=owner.comp;
+    ui.layerId=owner.layer;
+    ui.detectCutsStreamId=owner.stream;
+  }
+  return ui;
+}
 PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
   const PF_UserChangedParamExtra* ux = static_cast<const PF_UserChangedParamExtra*>(extra);
   if (!ux) return PF_Err_NONE;
@@ -2725,20 +2736,15 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
     try {
       SuiteRef<PF_HandleSuite1> hs(in->pica_basicP,kPFHandleSuite,kPFHandleSuiteVersion1);
       if (!hs) refuse("Missing handle suite");
-      exportRetime(in,readUi(hs.get(),static_cast<PF_Handle>(in->sequence_data)));
+      exportRetime(in,buttonIdentity(in,hs.get()));
     } catch (const std::exception& e) { setMessage(out,e.what()); }
     return PF_Err_NONE;
   }
   if (ux->param_index == ma2::kParamAnalyze) {
     SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
     if (!hs) return PF_Err_INTERNAL_STRUCT_DAMAGED;
-    const UiIdentity ui = readUi(hs.get(), static_cast<PF_Handle>(in->sequence_data));
-    if (!ui.valid) {
-      setStatus(params, ma2::kStRefused);
-      setMessage(out, "Shiftloom Motion Align 2: open the effect controls once, then press Analyse again.");
-      return PF_Err_NONE;
-    }
     try {
+      const UiIdentity ui = buttonIdentity(in,hs.get());
       const AnalyseOutcome r = analyseNow(in, params, ui);
       setStatus(params, r.uncertain ? ma2::kStUncertain : ma2::kStAnalysed);
       diag(r.message);
