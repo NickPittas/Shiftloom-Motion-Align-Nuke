@@ -12,7 +12,7 @@ If you installed an earlier version, follow the removal guide for [Linux](docs/I
 
 ## After Effects on Windows
 
-The current development builds of Motion Align 2 and Frame Repair still need verification inside After Effects. The [earlier Motion Align guide](docs/INSTALL-AE.md) covers the original single effect.
+The [Windows installer for After Effects 2026](docs/INSTALL-AE-2026.md) includes Motion Align 2, Frame Repair, RIFE Retimer, the Shiftloom panel, Face and RIFE CUDA. The [earlier Motion Align guide](docs/INSTALL-AE.md) covers the original single effect.
 
 ## Releases
 
