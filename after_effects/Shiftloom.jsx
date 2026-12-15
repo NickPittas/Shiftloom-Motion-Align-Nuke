@@ -114,7 +114,11 @@
         for(var i=1;i<=group.numProperties;i++)if(group(i).matchName===name){
             if(found)throw Error("Select a layer with one "+name+" effect.");found=group(i);
         }
-        if(!found&&create)found=group.addProperty(name);
+        if(!found&&create){
+            found=group.addProperty(name);
+            // Zero is a saved choice to follow the comp rate, not an unset value.
+            if(name===rt&&l.source.frameDuration>0)found(4).setValue(1/l.source.frameDuration);
+        }
         if(!found)throw Error("Apply "+name+" first.");
         return found;
     }
@@ -389,8 +393,7 @@
     retime.spacing=4;
     var actions=line(retime);
     btn(actions,"Add / Connect",function(l){
-        var r=effect(l,rt,true);if(!r(4).value)r(4).setValue(1/l.source.frameDuration);
-        readTiming(l,r);
+        readTiming(l,effect(l,rt,true));
     });
     btn(actions,"Read settings",function(l){readTiming(l,effect(l,rt));});
     var params=card(retime,"RIFE CUDA"),rateRow=line(params),rate=field(rateRow,"Speed %");
@@ -412,6 +415,7 @@
     btn(rateRow,"Use speed",function(l){writeTiming(l,2,decimal(rate));});
     btn(frameRow,"Set frame key",function(l){writeTiming(l,3,decimal(position));},true);
     var fpsRow=line(params),sourceFPS=field(fpsRow,"Source fps");
+    sourceFPS.helpTip="0 follows the composition frame rate.";
     btn(fpsRow,"Apply fps",function(l){
         var r=effect(l,rt),v=decimal(sourceFPS);
         if(v<0||v>1000)throw Error("Use 0 for comp rate or enter a positive fps up to 1000.");
@@ -424,15 +428,22 @@
         var a=num(leftFrame),b=num(rightFrame),r=effect(l,rt),fps=r(4).value||l.containingComp.frameRate;
         if(l.timeRemapEnabled||l.stretch!==100||a<0||b<=a+1||b>=l.source.duration*fps-0.000001)
             throw Error("Choose two good Source frames surrounding the damage.");
-        var t=l.startTime+(a+1)/fps;
-        if(t<l.inPoint||t>=l.outPoint)throw Error("Repair is outside the visible layer.");
+        var t=l.startTime+(a+1)/fps,c=l.containingComp;
+        var seek=Math.max(0,Math.ceil(t/c.frameDuration-0.000001)*c.frameDuration);
+        if(l.startTime+a/fps<l.inPoint-0.000001||l.startTime+b/fps>=l.outPoint-0.000001)
+            throw Error("Both good frames must be inside the visible layer.");
+        if(seek>=c.duration||seek>=l.startTime+b/fps-0.000001)
+            throw Error("No composition frame falls between these donors.");
         if(r(5).expressionEnabled||r(6).expressionEnabled)throw Error("Disable donor expressions first.");
         for(var i=5;i<=6;i++){
             var k=r(i).addKey(t);
             r(i).setValueAtKey(k,i===5?a:b);
             r(i).setInterpolationTypeAtKey(k,KeyframeInterpolationType.HOLD,KeyframeInterpolationType.HOLD);
         }
-        r(1).setValue(3);readTiming(l,r);
+        r(1).setValue(3);
+        // Read settings at the new span, not at an unrelated key under the old playhead.
+        c.time=seek;
+        readTiming(l,r);
     });
     var timingGraph=graph(retime,"Timing");
     function readTiming(l,r){
@@ -458,7 +469,7 @@
             if(i<last&&i+step>last)i=last-step;
         }
         timingGraph(l,points,["Speed","Source frame","Repair spans"][mode-1]+"    ·    "+p.numKeys+(p.numKeys===1?" key":" keys"));
-        status.text="Source rate  "+(r(4).value||l.containingComp.frameRate).toFixed(3)+" fps";
+        status.text="Source rate  "+(r(4).value||l.containingComp.frameRate).toFixed(3)+" fps"+(r(4).value?"":" (comp)");
     }
     var legend=line(retime);
     label(legend,"● Direct",accent);label(legend,"● Interpolated",blue);label(legend,"● Repair",amber);

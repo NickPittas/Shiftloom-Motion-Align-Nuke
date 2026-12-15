@@ -5,8 +5,9 @@
 - [ ] Frame Repair completed Generate with a brief unresponsive period before the queued-input fix. Check cancellation specifically in Frame Repair and check keyboard Escape separately.
 - [x] AE Frame Repair dock added a marker at 50, generated one RIFE CUDA repair and displayed the saved decision. RIFE Retimer wrote a 12.5 key and plotted constant 50% speed with zero speed keys. See build/storage-live/ae23/dock27-{repair,rife}.png and dock26-rife-key.png.
 - [x] AE Motion Align restored Analysed after reverting Whole frames. Reanalysis produced 64 direct, 36 interpolated and no uncertain frames. See build/storage-live/ae23/dock27-{whole-off,ma-final}.png.
-- [ ] Verify RIFE Retimer dock donor span editing and source fps changes separately.
-- [ ] AE reopen error 516 at 1/17 scale. Built and installed Motion Align 2 on Kamino-3 (057FAE86). Thumbnail-sized requests use the mapped live donor. Full playback retains native verification. Awaiting live reopen.
+- [ ] RIFE Retimer dock D75C6606 installed. Add / Connect now preserves explicit 0 fps (composition rate). Set span checks visible donors and seeks to the first covered comp frame. Verify in AE.
+- [ ] AE Project thumbnail and saved curve visual readback after reopen. Window capture omitted both panels. Tiny previews use the first mapped live donor.
+- [x] AE reopen error 516 at 1/17 scale. Kamino-3 Motion Align 2 (057FAE86) reopened the affected project copy without an error dialog. Full Viewer playback advanced and stopped. See build/storage-live/ae23/thumb31-{window,playing,settled}.png.
 - [x] AE exported 100 keys from reopened aligned Source. Timing graph visible. Preview 50–66 stopped cleanly, PID 23880 sampled six times. Active cancellation still needs observation.
 - [x] AE Extend Source to Target verified in Kamino-3 AE 2026 with Follow Face RIFE CUDA. Saved manifest confirmed 89 Source frames at 24 fps, 100 Target frames and 100 outputs. Viewer frame 99 displayed at Full. See build/storage-live/ae23/short-31972-counts.txt.
 - [ ] Verify a manually time-remapped inner layer separately. The verified precomp preserved native timing.
