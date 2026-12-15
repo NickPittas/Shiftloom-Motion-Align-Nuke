@@ -1,7 +1,10 @@
 # Plug-in issues
 
+- [ ] AE Frame Repair misses composition repeats on shots 7 and 9 (24 fps in 25 fps). Generate must repair all eligible markers regardless of playhead position.
+
 - [x] Windows AE 2026 installer 4f65736a on Kamino-3. Five HTTP mirror packages (3,074,312,921 bytes). Face loaded and CUDA inference passed on RTX 4090. Fixed duplicate discovery by moving backups outside Adobe. AE loaded all four AEX modules, recognized the dock and played distinct frames. Custom 5 x 5 used the packaged CPython RIFE worker. See build/ae-online/install43.log, install43-fr-modules.csv, install43-worker.csv.
-- [ ] Windows AE installer GitHub-hosted download and second-PC installation remain unverified.
+- [x] Windows AE installer GitHub release downloads verified on Kamino-3.
+- [ ] Windows AE installer second-PC installation remains unverified.
 - [x] AE 2026 RIFE Retimer project opening errors 25 :: 237 and 25 :: 241. Build 2C77C5A4 clips the reported result to the request and actual donor bounds, and handles output padding. Kamino-3 reopened a private copy of warm-020707-tested.aep at Full with visible footage and neither error. See build/storage-live/ae23/rt35-open.png.
 - [x] AE Motion Align dock read 100 saved frame decisions including 36 interpolated. Whole frames changed through Apply settings without toggling Effect Controls. Dock Analyse ran Follow Face with RIFE CUDA and produced a new generation. See build/storage-live/ae23/dock26-{read,apply,result}.png.
 - [x] Motion Align in AE 2026 stayed responsive at 0, 2, 4 and 10 percent. A single dock Cancel click stopped analysis. Saved graph pixels matched before and after, 100 solved. See build/storage-live/ae23/dock28-{before,progress,cancelled}.png.

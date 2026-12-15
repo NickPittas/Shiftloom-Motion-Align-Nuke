@@ -77,7 +77,12 @@ void invoke() {
   check(items->AEGP_GetItemID(item, &cid));
   if (cid != job.comp || lid != job.layer) throw std::runtime_error("Layer selection changed.");
   A_Time now{};
-  check(layers->AEGP_GetLayerCurrentTime(l, AEGP_LTimeMode_LayerTime, &now));
+  // Analysis and generation operate on the selected layer's entire marker
+  // stream. Give AE a stable invocation time even when the CTI is outside it.
+  if (job.action == 5 || job.action == 6)
+    check(layers->AEGP_GetLayerInPoint(l, AEGP_LTimeMode_LayerTime, &now));
+  else
+    check(layers->AEGP_GetLayerCurrentTime(l, AEGP_LTimeMode_LayerTime, &now));
   check(effects->AEGP_GetLayerEffectByIndex(id, l, job.index - 1, &job.effect));
   struct Release {
     const AEGP_EffectSuite5* s;

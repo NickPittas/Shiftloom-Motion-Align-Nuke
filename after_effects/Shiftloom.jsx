@@ -182,7 +182,9 @@
         repairs:function(rows){
             var l=owner(),f=effect(l,fr);
             repairLayer=l.id;repairRows=rows;refresh(l,f,false,rows);
-            job.result=job.result||rows.length+(rows.length===1?" saved repair decision":" saved repair decisions");
+            var solved=0;
+            for(var i=0;i<rows.length;i++)if(rows[i][1])solved++;
+            job.result=job.result||solved+" repaired    ·    "+(rows.length-solved)+" unresolved";
         },
         finish:function(error){
             if(!job)return;
@@ -323,7 +325,7 @@
             }
             var markers=points.length;
             if(!saved&&repairLayer===l.id)saved=repairRows;
-            if(saved)for(i=0;i<saved.length;i++)points.push({t:l.startTime+saved[i][0]*l.source.frameDuration,v:1,c:saved[i][1]?accent:[1,.38,.45,1]});
+            if(saved)for(i=0;i<saved.length;i++)points.push({t:l.startTime+(saved[i].length>2?saved[i][2]:saved[i][0]*l.source.frameDuration),v:1,c:saved[i][1]?accent:[1,.38,.45,1]});
             repairGraph(l,points,markers+(markers===1?" marker":" markers")+"    ·    "+(saved?saved.length+" saved":"Click to seek"));
         }
     }
@@ -365,7 +367,7 @@
     btn(outputRow,"Create RIFE Retimer",function(l){queue(l,effect(l,ma),3);});
     hint(repair,"Gold marks are layer markers. Green frames are repaired. Red frames remain unresolved.");
     btn(repair,"Create RIFE Retimer",function(l){
-        var original=effect(l,fr),idx=original.propertyIndex,markers=l.property("ADBE Marker"),fd=l.source.frameDuration;
+        var original=effect(l,fr),idx=original.propertyIndex,markers=l.property("ADBE Marker"),fd=l.containingComp.frameDuration;
         if(l.timeRemapEnabled||l.stretch!==100||!(fd>0))throw Error("Use unstretched footage without Time Remap.");
         var runs=[],i,span;
         for(i=1;i<=markers.numKeys;i++){
