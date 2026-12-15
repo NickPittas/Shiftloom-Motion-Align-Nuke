@@ -1,8 +1,8 @@
 # Plug-in issues
 
-- [ ] AE Motion Align CUDA Fast mode. Installed 53270410 on Kamino-3. Offline Fast run on the saved shot 52 donor sequence reduced 14 repeats to zero. Native Fast reanalysis and export verification still pending.
+- [x] AE 2026 Fast RIFE CUDA on Kamino-3, Motion Align 53270410. Follow Performance, Whole frames and Hold after off. 100 solved from 89 Source, 51 direct, 49 interpolated, no manual pins. All 99 adjacent key pairs increase. Target 39–55 advances only from Source 52 to 53. Full Viewer frames 50, 97 and 99 differed. See build/ae-curve/curve48-keys.txt.
 - [x] AE Follow CUDA exported 100 strictly increasing positions after reanalysis, 64 direct and 36 interpolated. See build/ae-curve/curve47-keys.txt.
-- [ ] AE dock reported Bad argument after creating a valid retimer. Changed tab enable order and selection in source. Native check pending.
+- [x] AE dock 845F7968 created RIFE Retimer with one click, switched tabs and displayed the graph with 100 keys without Bad argument. See build/ae-curve/curve48-create.png.
 
 - [x] Nuke Frame Repair accepts shared retimed images at distinct timeline positions and marks isolated opening repeats. Nuke 17.1v1, RIFE CUDA Generate from unmarked 231. Shot 7 decoded sequence at 24→25 had 4 pairs in 93 frames, shot 52 ProRes at 25→30 had 5 in 30. After reload and float RGB renders, zero repeated pairs and only marked frames changed. 30→25 stepped drop control had zero detections. Opening three-frame hold had two detections, both withheld. See build/fr-cadence/{shot7-check.txt,rate30-check.txt,controls.nk}.
 
