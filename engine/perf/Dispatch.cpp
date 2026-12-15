@@ -171,6 +171,104 @@ void spreadRepeats(const Inputs& inputs, const std::vector<Shot>& shots,
   }
 }
 
+// Keep the closest Fast curve (least squares) with a minimum local speed.
+// Subtracting the minimum ramp turns this into isotonic regression. Pool
+// adjacent violations so a stall borrows time from both sides, without
+// pushing drift through the rest of the shot.
+void limitFastStalls(const Inputs& inputs, const std::vector<Shot>& shots,
+                     const std::vector<std::uint8_t>& target, const std::vector<std::uint8_t>& mask,
+                     const std::function<bool()>& cancel,
+                     std::vector<ResolvedSample>& rows, const std::vector<bool>& pinned) {
+  struct Block { double mean; std::size_t count; };
+  std::vector<Block> blocks;
+  std::vector<double> ramp(rows.size()), activity;
+  const auto fit = [&](std::size_t first, std::size_t last) {
+    if (last <= first + 1) return;
+    const double start = rows[first].phase;
+    const double distance = rows[last].phase - start;
+    if (distance <= 0) return;
+    // Only reconsider sustained stalls. Short fluctuations and uniform
+    // slow motion keep the original solver's exact matches.
+    const double rate = std::min(1.0, distance / (last - first));
+    bool stalled = false;
+    for (auto k = first + 5; k <= last; ++k)
+      if (rows[k].phase - rows[k - 5].phase < 1.5 * rate) { stalled = true; break; }
+    if (!stalled) return;
+
+    // Estimate relative Target activity in this span. Suppress one-code
+    // noise and cap large changes so a bright moving edge cannot dominate.
+    activity.clear();
+    for (auto k = first + 1; k <= last; ++k) {
+      checkCancel(cancel);
+      const auto offset = k * kQ;
+      double change = 0, weight = 0;
+      for (std::size_t j = offset; j < offset + kQ; ++j) {
+        const int w = mask.empty() ? 1 : mask[j];
+        const int delta = std::abs(int(target[j]) - int(target[j - kQ]));
+        change += w * std::clamp(delta - 1, 0, 12);
+        weight += w;
+      }
+      ramp[k] = weight ? change / weight : 0;
+      activity.push_back(ramp[k]);
+    }
+    const auto middle = activity.begin() + activity.size() / 2;
+    std::nth_element(activity.begin(), middle, activity.end());
+    if (*middle <= 0) return;
+    ramp[first] = 0;
+    for (auto k = first + 1; k <= last; ++k) {
+      const double motion = std::min(1.0, ramp[k] / *middle);
+      // Do not increase the minimum speed through a stationary Target.
+      ramp[k] = ramp[k - 1] + 0.7 * rate * motion;
+    }
+    const double ceiling = rows[last].phase - ramp[last];
+    blocks.clear();
+    for (auto k = first + 1; k < last; ++k) {
+      Block b{rows[k].phase - ramp[k], 1};
+      while (!blocks.empty() && blocks.back().mean > b.mean) {
+        const auto prev = blocks.back();
+        blocks.pop_back();
+        b.count += prev.count;
+        b.mean += (prev.mean - b.mean) * prev.count / b.count;
+      }
+      blocks.push_back(b);
+    }
+    auto k = first;
+    for (const auto& b : blocks) {
+      const double level = std::clamp(b.mean, start, ceiling);
+      for (std::size_t n = 0; n < b.count; ++n) {
+        auto& row = rows[++k];
+        double phase = level + ramp[k];
+        if (std::abs(phase - row.phase) < 1e-9) continue;
+        if (std::abs(phase - std::round(phase)) < 1e-9) phase = std::round(phase);
+        const auto lo = static_cast<std::uint32_t>(phase);
+        row.phase = phase;
+        row.op = phase == lo ? SampleOp{SampleOpKind::Direct, lo}
+                             : SampleOp{SampleOpKind::Between, lo, lo + 1, phase - lo};
+        row.reason = SampleReason::Refined;
+      }
+    }
+  };
+  const auto& native = inputs.coverage.native;
+  for (const auto& shot : shots) {
+    auto first = shot.targetBegin;
+    for (auto i = first + 1; i < shot.targetEnd; ++i) {
+      const auto& prev = rows[i - 1];
+      const auto& curr = rows[i];
+      bool split = curr.phase < prev.phase || curr.op.kind == SampleOpKind::Hold ||
+                   prev.op.kind == SampleOpKind::Hold;
+      for (auto d = prev.op.a + 1; !split && d <= curr.op.a; ++d)
+        split = inputs.sourceVeto[d] || native[d] - native[d - 1] != 1;
+      if (split) {
+        fit(first, i - 1);
+        first = i;
+      } else if (pinned[i] || i + 1 == shot.targetEnd) {
+        fit(first, i);
+        first = i;
+      }
+    }
+  }
+}
+
 void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress,
                Checkpoints& cp) {
   const Timeline &target = request.target, &source = request.source;
@@ -341,6 +439,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   }
   if (request.settings.performance.sampling == Sampling::RifeCuda) {
     spreadRepeats(inputs, out.shots, resolved, pinned, false);
+    limitFastStalls(inputs, out.shots, targetQ, targetMask, cancel, resolved, pinned);
     for (std::size_t i = 0; i < nT; ++i)
       if (resolved[i].op.kind == SampleOpKind::Between) out.recipes[i].held = false;
   }
