@@ -11,7 +11,7 @@ using System.Threading;
 
 class Installer {
     const string Repo = "NickPittas/Shiftloom-Motion-Align-Nuke";
-    const string Tag = "ae-2026-windows-d187f37d";
+    const string Tag = "ae-2026-windows-c7dca8cf";
     const string Title = "Shiftloom for After Effects 2026";
     static readonly string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ShiftloomPlugins");
     static readonly string support = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"Adobe","Adobe After Effects 2026","Support Files");
