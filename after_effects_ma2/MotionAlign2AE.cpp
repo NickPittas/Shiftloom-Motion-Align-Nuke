@@ -20,6 +20,7 @@
 #include "AE_Macros.h"
 #include "AE_EffectCBSuites.h"
 #include "AE_GeneralPlug.h"
+#include "after_effects/Panel.h"
 #include "AE_EffectSuites.h"
 // The SDK copy in this tree names DRAWBOT_UTF16Char in DrawString but does not define it. UTF-16 code units are unsigned short.
 typedef unsigned short DRAWBOT_UTF16Char;
@@ -260,6 +261,7 @@ struct Defer {
   Defer& operator=(const Defer&) = delete;
 };
 
+#include "after_effects/PanelHost.inl"
 // Handle helpers (PF handle suite). Text handles hold the hidden manifest; the state is never typed or keyframed.
 PF_Handle newHandleText(const PF_HandleSuite1* hs, const std::string& text) {
   // An empty arbitrary parameter still needs lockable storage. The sentinel
@@ -788,6 +790,9 @@ A_long statusValueForDraw(PF_InData* in) {
 std::string stateTextForDraw(PF_InData* in) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
   if (!hs) refuse("the PF Handle Suite is unavailable");
+  if (dock::active) return dock::read(ma2::kParamState, [&](auto& v) {
+    return readHandleText(hs.get(), reinterpret_cast<PF_Handle>(v.arbH));
+  });
   PF_ParamDef def;
   std::memset(&def, 0, sizeof def);
   DrawCheckout g(in, &def);
@@ -805,6 +810,16 @@ Options drawOptions(PF_InData* in) {
   std::memset(defs, 0, sizeof defs);
   DrawCheckout g(in, defs);
   for (int i = 0; i < kCount; ++i) {
+    if (dock::active) {
+      const int index = ma2::kParamDetectCuts + i;
+      const int value = dock::number(index);
+      if (index == ma2::kParamPriority || index == ma2::kParamSampling) defs[i].u.pd.value = value;
+      else if (index <= ma2::kParamFollow || index == ma2::kParamHoldEnable ||
+               (index < ma2::kParamHoldEnable && (index - ma2::pairEnableIndex(0)) % 3 == 0))
+        defs[i].u.bd.value = value != 0;
+      else defs[i].u.sd.value = value;
+      continue;
+    }
     const PF_Err e = PF_CHECKOUT_PARAM(in, ma2::kParamDetectCuts + i, in->current_time, in->time_step, in->time_scale, &defs[i]);
     if (e != PF_Err_NONE)
       refuse("the current settings could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
@@ -956,7 +971,7 @@ class AnalyzeProgress {
  public:
   explicit AnalyzeProgress(PF_InData* in) : in_(in), app_(in->pica_basicP, kPFAppSuite, kPFAppSuiteVersion6) {
     last_ = std::chrono::steady_clock::now();
-    if (!create("Motion Align 2: preparing Analyse")) diag("progress dialog unavailable; falling back to PF_PROGRESS / PF_ABORT");
+    if (!dock::active && !create("Motion Align 2: preparing Analyse")) diag("progress dialog unavailable; falling back to PF_PROGRESS / PF_ABORT");
     update(true);
   }
   ~AnalyzeProgress() {
@@ -987,6 +1002,10 @@ class AnalyzeProgress {
     last_ = std::chrono::steady_clock::now();  // checkpoints run at stage boundaries: never throttled
     const A_long tl = static_cast<A_long>(std::min<std::uint64_t>(total_, 1000000000u));
     const A_long dl = static_cast<A_long>(std::min<std::uint64_t>(done_, static_cast<std::uint64_t>(tl)));
+    if (dock::active) {
+      cancelled_=cancelled_ || dock::progress(done_,total_);
+      return cancelled_?PF_Interrupt_CANCEL:PF_Err_NONE;
+    }
     if (dlg_) {
       const PF_Err r = app_->PF_AppProgressDialogUpdate(dlg_, dl, tl);
       if (r == PF_Interrupt_CANCEL) cancelled_ = true;
@@ -1021,6 +1040,7 @@ class AnalyzeProgress {
     last_ = now;
     const A_long tl = static_cast<A_long>(std::min<std::uint64_t>(total_, 1000000000u));
     const A_long dl = static_cast<A_long>(std::min<std::uint64_t>(done_, static_cast<std::uint64_t>(tl)));
+    if (dock::active) { cancelled_=cancelled_ || dock::progress(done_,total_); return; }
     if (dlg_) {
       if (app_->PF_AppProgressDialogUpdate(dlg_, dl, tl) == PF_Interrupt_CANCEL) cancelled_ = true;
     } else {
@@ -1784,7 +1804,7 @@ struct AnalyseOutcome {
 };
 
 AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity& ui) {
-  const Options opt = readOptions(params);
+  const Options opt = params ? readOptions(params) : drawOptions(in);
   if (in->downsample_x.num != in->downsample_x.den || in->downsample_y.num != in->downsample_y.den)
     refuse("the composition is not at Full resolution; set Resolution to Full before Analyse (the analysis needs native pixels)");
 
@@ -2212,6 +2232,10 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     if (!replacement) return false;
     // As in Frame Repair, AE owns the previous arbitrary value and disposes
     // it via PF_Arbitrary_DISPOSE_FUNC. Never resize or unlock it here.
+    if (dock::active) {
+      dock::publish(ma2::kParamState, replacement, ma2::kParamStatus, ma2::kStAnalysed);
+      return true;
+    }
     auto& state = *params[ma2::kParamState];
     state.u.arb_d.value = replacement;
     state.uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
@@ -2645,6 +2669,7 @@ PF_Err globalSetup(PF_InData* in, PF_OutData* out) {
 }
 
 #include "ExportRetime.inl"
+#include "PanelAction.inl"
 PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
   const PF_UserChangedParamExtra* ux = static_cast<const PF_UserChangedParamExtra*>(extra);
   if (!ux) return PF_Err_NONE;
@@ -2707,7 +2732,9 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
           const store::Manifest active = store::parseManifest(text);
           const Options o = readOptions(params);
           const store::Pending p = store::pendingChanges(active, settingsOf(o), editsOf(o));
-          setStatus(params, (p.edits || p.settings) ? ma2::kStPending : sv);
+          const bool uncertain = std::any_of(active.snapshot.outputs.begin(), active.snapshot.outputs.end(),
+              [](const auto& row) { return row.state != store::OutputState::Resolved; });
+          setStatus(params, (p.edits || p.settings) ? ma2::kStPending : (uncertain ? ma2::kStUncertain : ma2::kStAnalysed));
         } catch (const std::exception&) {
           // A damaged or newer manifest is reported at render; Status keeps its value here.
         }
@@ -2719,6 +2746,7 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
 
 PF_Err entryPoint(PF_Cmd cmd, PF_InData* in_data, PF_OutData* out_data, PF_ParamDef* params[], void* extra) {
   switch (cmd) {
+    case PF_Cmd_COMPLETELY_GENERAL: return panelAction(in_data,extra);
     case PF_Cmd_GLOBAL_SETUP:
       return globalSetup(in_data, out_data);
     case PF_Cmd_PARAMS_SETUP:

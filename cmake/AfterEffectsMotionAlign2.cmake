@@ -93,3 +93,21 @@ shiftloom_ae_set_output_dirs(ShiftloomMotionAlign2AE "${_ma2_ae_staging_dir}")
 shiftloom_ae_stage_tools(ShiftloomMotionAlign2AE "${_ma2_ae_staging_dir}"
   tools/rife_worker.py tools/motion_align_face.py tools/motion-align-face-lock.txt)
 unset(_ma2_ae_staging_dir)
+
+# Load the dock's command hook once with AE, independently of effect instances.
+set(_dock "${CMAKE_CURRENT_BINARY_DIR}/shiftloom-panel")
+file(MAKE_DIRECTORY "${_dock}")
+add_custom_command(OUTPUT "${_dock}/panel.rc"
+  COMMAND "${CMAKE_CXX_COMPILER}" /nologo /D MSWindows /EP /P "/I${SHIFTLOOM_AE_HEADERS_DIR}" "/Fi${_dock}/panel.rr" /Tp "${CMAKE_CURRENT_SOURCE_DIR}/after_effects/PanelPiPL.r"
+  COMMAND "${SHIFTLOOM_AE_PIPLTOOL}" "${_dock}/panel.rr" "${_dock}/panel.rrc"
+  COMMAND "${CMAKE_CXX_COMPILER}" /nologo /D MSWindows /EP /P "/Fi${_dock}/panel.rc" /Tp "${_dock}/panel.rrc"
+  DEPENDS after_effects/PanelPiPL.r VERBATIM)
+add_library(ShiftloomControls MODULE after_effects/Panel.cpp "${_dock}/panel.rc")
+set_target_properties(ShiftloomControls PROPERTIES PREFIX "" SUFFIX ".aex")
+target_include_directories(ShiftloomControls SYSTEM PRIVATE "${SHIFTLOOM_AE_HEADERS_DIR}" "${SHIFTLOOM_AE_HEADERS_DIR}/SP" "${SHIFTLOOM_AE_UTIL_DIR}")
+target_compile_definitions(ShiftloomControls PRIVATE MSWindows)
+target_compile_options(ShiftloomControls PRIVATE /EHsc)
+shiftloom_ma_apply_policy(ShiftloomControls)
+shiftloom_ae_set_output_dirs(ShiftloomControls "${CMAKE_BINARY_DIR}/staging/AfterEffects")
+add_dependencies(ShiftloomMotionAlign2AE ShiftloomControls)
+unset(_dock)

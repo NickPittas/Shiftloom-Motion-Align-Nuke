@@ -1,5 +1,10 @@
 # Plug-in issues
 
+- [x] AE Motion Align dock read 100 saved frame decisions including 36 interpolated. Whole frames changed through Apply settings without toggling Effect Controls. Dock Analyse ran Follow Face with RIFE CUDA and produced a new generation. See build/storage-live/ae23/dock26-{read,apply,result}.png.
+- [ ] Verify the compact AE dock progress and cancellation in the changed build. First bridge run completed with a Windows unresponsive indication and progress below the panel edge.
+- [ ] Verify Frame Repair dock marker analysis, generation and saved decisions. Check RIFE donor spans, rate and evaluated timing through the dock.
+- [ ] AE thumbnail checkout on reopen requested 113x64, resulting in error 516 for the 1920x1088 Target.
+- [x] AE exported 100 keys from reopened aligned Source. Timing graph visible. Preview 50–66 stopped cleanly, PID 23880 sampled six times. Active cancellation still needs observation.
 - [x] AE Extend Source to Target verified in Kamino-3 AE 2026 with Follow Face RIFE CUDA. Saved manifest confirmed 89 Source frames at 24 fps, 100 Target frames and 100 outputs. Viewer frame 99 displayed at Full. See build/storage-live/ae23/short-31972-counts.txt.
 - [ ] Verify a manually time-remapped inner layer separately. The verified precomp preserved native timing.
 - [x] New Nuke GUI RIFE Retimer nodes integrate animated Speed from Pivot. Verified the saved expression and a linear 0 to 2 ramp over frames 1–21. Rendered frames 11 and 21 exactly matched Source 6 and 21. Legacy Source curve checks at 30 and 100 were exact. GPU frame 50 mean absolute difference 2.20e-7. See build/storage-live/ramp25.

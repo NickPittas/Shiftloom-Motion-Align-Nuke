@@ -1,0 +1,161 @@
+#include "Panel.h"
+
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+extern "C" __declspec(dllexport) AEGP_PluginInitFuncPrototype EntryPointFunc;
+namespace {
+SPBasicSuite* host;
+AEGP_Command command;
+AEGP_PluginID id;
+bool pending = false, running = false;
+template <class T>
+struct Suite {
+  const char* name;
+  int v;
+  const T* ptr = nullptr;
+  Suite(const char* n, int version) : name(n), v(version) {
+    if (host->AcquireSuite(n, v, (const void**)&ptr) || !ptr) throw std::runtime_error(n);
+  }
+  ~Suite() { host->ReleaseSuite(name, v); }
+  const T* operator->() const { return ptr; }
+};
+void check(A_Err e) {
+  if (e) throw std::runtime_error("AE could not access the selected effect.");
+}
+std::string script(const std::string& code) {
+  Suite<AEGP_UtilitySuite6> u(kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+  Suite<AEGP_MemorySuite1> m(kAEGPMemorySuite, kAEGPMemorySuiteVersion1);
+  AEGP_MemHandle result = nullptr;
+  check(u->AEGP_ExecuteScript(id, code.c_str(), FALSE, &result, nullptr));
+  if (!result) throw std::runtime_error("Open the Shiftloom panel.");
+  void* data = nullptr;
+  auto err = m->AEGP_LockMemHandle(result, &data);
+  std::string s;
+  if (!err) {
+    if (data) s = static_cast<char*>(data);
+    m->AEGP_UnlockMemHandle(result);
+  }
+  m->AEGP_FreeMemHandle(result);
+  check(err);
+  return s;
+}
+void invoke() {
+  auto request = script("$.global.shiftloomDock.request()");
+  ShiftloomAction job;
+  if (std::sscanf(request.c_str(), "%d,%d,%d,%d,%d", &job.action, &job.comp, &job.layer, &job.index, &job.target) !=
+          5 ||
+      job.index < 1 || job.action < 1 || job.action > 8)
+    throw std::runtime_error("Select one Shiftloom layer.");
+  Suite<AEGP_ItemSuite9> items(kAEGPItemSuite, kAEGPItemSuiteVersion9);
+  Suite<AEGP_CompSuite13> comps(kAEGPCompSuite, kAEGPCompSuiteVersion13);
+  Suite<AEGP_LayerSuite9> layers(kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
+  Suite<AEGP_EffectSuite5> effects(kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
+  Suite<AEGP_StreamSuite7> streams(kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  AEGP_LayerH l = nullptr;
+  AEGP_CompH c = nullptr;
+  AEGP_ItemH item = nullptr;
+  A_long cid = 0;
+  AEGP_LayerIDVal lid = 0;
+  // A dock can own focus while the timeline still has one selected layer.
+  // request() already checked the live selection in the scripting API.
+  check(layers->AEGP_GetActiveLayer(&l));
+  if (!l) {
+    check(items->AEGP_GetActiveItem(&item));
+    if (!item) throw std::runtime_error("Select the Source composition.");
+    check(items->AEGP_GetItemID(item, &cid));
+    if (cid != job.comp) throw std::runtime_error("Composition changed.");
+    check(comps->AEGP_GetCompFromItem(item, &c));
+    check(layers->AEGP_GetLayerFromLayerID(c, job.layer, &l));
+  }
+  if (!l) throw std::runtime_error("Select the Source layer.");
+  check(layers->AEGP_GetLayerID(l, &lid));
+  check(layers->AEGP_GetLayerParentComp(l, &c));
+  check(comps->AEGP_GetItemFromComp(c, &item));
+  check(items->AEGP_GetItemID(item, &cid));
+  if (cid != job.comp || lid != job.layer) throw std::runtime_error("Layer selection changed.");
+  A_Time now{};
+  check(layers->AEGP_GetLayerCurrentTime(l, AEGP_LTimeMode_LayerTime, &now));
+  check(effects->AEGP_GetLayerEffectByIndex(id, l, job.index - 1, &job.effect));
+  struct Release {
+    const AEGP_EffectSuite5* s;
+    AEGP_EffectRefH h;
+    ~Release() { s->AEGP_DisposeEffect(h); }
+  } release{effects.ptr, job.effect};
+  AEGP_InstalledEffectKey key{};
+  char name[AEGP_MAX_EFFECT_MATCH_NAME_SIZE]{};
+  check(effects->AEGP_GetInstalledKeyFromLayerEffect(job.effect, &key));
+  check(effects->AEGP_GetEffectMatchName(key, name));
+  bool repair = job.action >= 5;
+  if (std::strcmp(name, repair ? "Shiftloom Frame Repair" : "Shiftloom Motion Align 2"))
+    throw std::runtime_error("The selected effect has changed.");
+  AEGP_StreamRefH st = nullptr;
+  check(streams->AEGP_GetNewEffectStreamByIndex(id, job.effect, repair ? 1 : 5, &st));
+  auto e = streams->AEGP_GetUniqueStreamID(st, &job.stream);
+  streams->AEGP_DisposeStream(st);
+  check(e);
+  check(effects->AEGP_EffectCallGeneric(id, job.effect, &now, PF_Cmd_COMPLETELY_GENERAL, &job));
+  if (!job.completed) throw std::runtime_error(job.error[0] ? job.error : "Update the installed Shiftloom effects.");
+}
+A_Err idle(AEGP_GlobalRefcon, AEGP_IdleRefcon, A_long*) {
+  if (!pending || running) return 0;
+  pending = false;
+  running = true;
+  std::string error;
+  try {
+    invoke();
+  } catch (const std::exception& e) {
+    error = e.what();
+  } catch (...) {
+    error = "AE action interrupted.";
+  }
+  try {
+    std::string encoded;
+    for (unsigned char ch : error) {
+      char buf[4];
+      std::snprintf(buf, sizeof buf, "%%%02X", ch);
+      encoded += buf;
+    }
+    script("$.global.shiftloomDock.finish(decodeURIComponent('" + encoded + "'));'ok'");
+  } catch (...) {
+  }
+  running = false;
+  return 0;
+}
+A_Err onCommand(AEGP_GlobalRefcon, AEGP_CommandRefcon, AEGP_Command cmd, AEGP_HookPriority, A_Boolean handled,
+                A_Boolean* done) {
+  if (cmd == command && !handled) {
+    *done = TRUE;
+    if (!running) pending = true;
+  }
+  return 0;
+}
+A_Err menu(AEGP_GlobalRefcon, AEGP_UpdateMenuRefcon, AEGP_WindowType) {
+  try {
+    Suite<AEGP_CommandSuite1> cmds(kAEGPCommandSuite, kAEGPCommandSuiteVersion1);
+    return cmds->AEGP_EnableCommand(command);
+  } catch (...) {
+    return 1;
+  }
+}
+}  // namespace
+extern "C" __declspec(dllexport) A_Err EntryPointFunc(SPBasicSuite* p, A_long, A_long, AEGP_PluginID plugin,
+                                                      AEGP_GlobalRefcon*) {
+  try {
+    host = p;
+    id = plugin;
+    Suite<AEGP_CommandSuite1> cmds(kAEGPCommandSuite, kAEGPCommandSuiteVersion1);
+    Suite<AEGP_RegisterSuite5> reg(kAEGPRegisterSuite, kAEGPRegisterSuiteVersion5);
+    check(cmds->AEGP_GetUniqueCommand(&command));
+    check(
+        cmds->AEGP_InsertMenuCommand(command, "Shiftloom Panel Action", AEGP_Menu_WINDOW, AEGP_MENU_INSERT_AT_BOTTOM));
+    check(reg->AEGP_RegisterCommandHook(id, AEGP_HP_BeforeAE, command, onCommand, nullptr));
+    check(reg->AEGP_RegisterUpdateMenuHook(id, menu, nullptr));
+    check(reg->AEGP_RegisterIdleHook(id, idle, nullptr));
+    return cmds->AEGP_EnableCommand(command);
+  } catch (...) {
+    return 1;
+  }
+}

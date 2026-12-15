@@ -2,10 +2,7 @@
 (function (host) {
     var w = host instanceof Panel ? host : new Window("palette", "Shiftloom", undefined, {resizeable:true});
     var ma = "Shiftloom Motion Align 2", fr = "Shiftloom Frame Repair", rt = "Shiftloom RIFE Retimer";
-    w.orientation = "column"; w.alignChildren = ["fill","top"]; w.spacing = 8;
-    var tabs = w.add("tabbedpanel"), motion = tabs.add("tab",undefined,"Motion Align"),
-        repair = tabs.add("tab",undefined,"Frame Repair"), retime = tabs.add("tab",undefined,"RIFE Retimer");
-    var status = w.add("statictext",undefined,"Select a Source layer.",{multiline:true}); status.preferredSize.height=42;
+    w.orientation = "column"; w.alignChildren = ["fill","top"]; w.spacing = 1;
     function selected(){
         var c=app.project.activeItem;
         if(!(c instanceof CompItem)||c.selectedLayers.length!==1)throw Error("Select one Source layer.");
@@ -14,7 +11,8 @@
         return l;
     }
     function run(fn){
-        try{status.text="";app.beginUndoGroup("Shiftloom");fn(selected());}
+        if(job)return;
+        try{status.text="";app.beginUndoGroup("Shiftloom");var layer=selected();sourceName.text="Source    "+layer.name;fn(layer);}
         catch(e){status.text=e.toString();}
         finally{app.endUndoGroup();}
     }
@@ -29,13 +27,13 @@
     }
     function card(p,title){
         var c=p.add("group");c.orientation="column";c.alignChildren=["fill","top"];
-        c.spacing=6;c.margins=9;paint(c,cardBg);label(c,title,accent);return c;
+        c.spacing=3;c.margins=6;paint(c,cardBg);label(c,title,accent);return c;
     }
     function rect(g,x,y,wid,h,c){
         g.newPath();g.rectPath(x,y,wid,h);g.fillPath(brush(g,c));
     }
     function btn(p,title,fn,primary){
-        var b=p.add("button",undefined,title);b.preferredSize.height=27;
+        var b=p.add("button",undefined,title);b.preferredSize.height=25;
         b.onClick=function(){run(fn);};
         b.onDraw=function(){
             var g=this.graphics,x=this.size.width,y=this.size.height,s=g.measureString(title,g.font);
@@ -49,13 +47,13 @@
     // Snapshot only values from the selected layer. Adding an AE effect invalidates live property handles.
     function graph(p,title){
         var box=card(p,title), plot=box.add("button",undefined,""), caption=label(box,"Read settings to load frames.",muted);
-        plot.preferredSize=[292,82];plot.alignment=["fill","top"];
+        caption.alignment=["fill","top"];plot.preferredSize=[292,74];plot.alignment=["fill","top"];
         var data=[],lo=0,hi=1,start=0,end=1,current=0,owner=null;
         function x(t,width){return 6+(width-12)*(t-start)/(end-start);}
         plot.onDraw=function(){
             var g=this.graphics,width=this.size.width,h=this.size.height;
             rect(g,0,0,width,h,ink);
-            for(var k=1;k<4;k++)rect(g,6,k*15,width-12,1,cardBg);
+            for(var k=1;k<4;k++)rect(g,6,k*(h-22)/4,width-12,1,cardBg);
             var last=null;
             for(var i=0;i<data.length;i++){
                 var d=data[i],u=x(d.t,width),v=7+(hi-d.v)*(h-33)/Math.max(1,hi-lo);
@@ -70,18 +68,31 @@
         plot.helpTip="Click to move the composition playhead";
         plot.addEventListener("mousedown",function(e){
             run(function(l){
-                if(l!==owner)throw Error("Read settings for the selected layer first.");
+                if(!owner||l.id!==owner)throw Error("Read settings for the selected layer first.");
                 var c=l.containingComp,fd=c.frameDuration;
                 var t=start+(end-start)*Math.max(0,Math.min(1,(e.clientX-6)/(plot.size.width-12)));
                 current=c.time=Math.max(0,Math.min(c.duration-fd,Math.round(t/fd)*fd));
                 plot.visible=false;plot.visible=true;
+                var nearest=null;
+                for(var i=0;i<data.length;i++){
+                    if(!nearest||Math.abs(data[i].t-current)<Math.abs(nearest.t-current))nearest=data[i];
+                }
                 status.text="Composition frame "+Math.round(current/fd);
+                if(nearest&&Math.abs(nearest.t-current)<=fd){
+                    if(nearest.target!==undefined){
+                        target.text=String(nearest.target);source.text=String(Math.round(nearest.v));
+                        status.text="Target "+nearest.target+"   ←   Source "+Number(nearest.v.toFixed(3))+"    ·    "+nearest.kind;
+                    }else if(p===retime){
+                        position.text=String(Number(nearest.v.toFixed(6)));
+                        status.text+="    ·    Source "+position.text;
+                    }else if(p===repair)status.text+=nearest.v?"    ·    Saved decision":"    ·    Marker";
+                }
             });
         });
         return function(l,points,text){
             var c=l.containingComp;
             start=Math.max(0,l.inPoint);end=Math.max(start+c.frameDuration,Math.min(l.outPoint,c.duration)-c.frameDuration);
-            owner=l;current=c.time;data=points;lo=hi=data.length?data[0].v:0;
+            owner=l.id;current=c.time;data=points;lo=hi=data.length?data[0].v:0;
             for(var i=0;i<data.length;i++){
                 lo=Math.min(lo,data[i].v);hi=Math.max(hi,data[i].v);
                 start=Math.min(start,data[i].t);end=Math.max(end,data[i].t);
@@ -89,8 +100,8 @@
             caption.text=text;plot.visible=false;plot.visible=true;
         };
     }
-    paint(w,ink);w.margins=7;w.minimumSize=[365,560];
-    status.graphics.foregroundColor=pen(status.graphics,muted);
+    paint(w,ink);w.margins=4;w.minimumSize=[365,560];
+
     function field(g,s){g.add("statictext",undefined,s);var ed=g.add("edittext",undefined,"0");ed.characters=5;return ed;}
     function num(e){var v=Number(e.text);if(!/^-?\d+$/.test(e.text)||Math.abs(v)>1000000)throw Error("Enter a whole frame number.");return v;}
     function effect(l,name,create){
@@ -102,13 +113,99 @@
         if(!found)throw Error("Apply "+name+" first.");
         return found;
     }
-    function show(f){f.selected=true;app.executeCommand(2163);}
+    var head=w.add("group");head.orientation="stack";head.alignChildren=["fill","center"];
+    var job=null,serial=0,sourceName=label(head,"Selected layer",accent);
+    sourceName.alignment=["fill","top"];
+    var monitor=line(head),meter=monitor.add("progressbar",undefined,0,100),cancel=monitor.add("button",undefined,"Cancel");
+    meter.preferredSize=[200,10];cancel.enabled=false;
+    monitor.visible=false;
+    var status=w.add("statictext",undefined,"Select a Source layer and click Add / Connect.",{multiline:true});
+    status.preferredSize=[300,29];status.graphics.foregroundColor=pen(status.graphics,muted);
+    var tabs = w.add("tabbedpanel"), motion = tabs.add("tab",undefined,"Motion Align"),
+        repair = tabs.add("tab",undefined,"Frame Repair"), retime = tabs.add("tab",undefined,"RIFE Retimer");
+    function busy(value){monitor.visible=value;sourceName.visible=!value;tabs.enabled=!value;}
+    cancel.onClick=function(){if(job){job.cancelled=true;status.text="Cancelling…";}};
+    function repaint(){try{var win=w.window||w;win.update();}catch(e){}}
+    function queue(l,f,id,targetId){
+        if(job)throw Error("Another action is running.");
+        var cmd=app.findMenuCommandId("Shiftloom Panel Action");
+        if(!cmd)throw Error("Install Shiftloom Controls and restart After Effects.");
+        job={serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,index:f.propertyIndex,target:targetId||0,started:false,cancelled:false};
+        busy(true);meter.value=0;cancel.enabled=id===2||id===5||id===6;
+        status.text=id===6?"Generating repairs…":id===2||id===5?"Analysing…":"Loading…";
+        try{app.executeCommand(cmd);app.scheduleTask("if($.global.shiftloomDock)$.global.shiftloomDock.timeout("+serial+")",4000,false);}
+        catch(e){job=null;busy(false);cancel.enabled=false;throw e;}
+    }
+    function owner(){
+        var l=selected();
+        if(!job||l.id!==job.layer||l.containingComp.id!==job.comp)throw Error("Layer selection changed. Read settings again.");
+        return l;
+    }
+    $.global.shiftloomDock={
+        request:function(){
+            if(!job||job.started)return "";
+            owner();job.started=true;
+            return [job.id,job.comp,job.layer,job.index,job.target].join(",");
+        },
+        timeout:function(n){if(job&&job.serial===n&&!job.started)this.finish("AE did not receive the panel command.");},
+        progress:function(n){
+            if(!job)return "cancel";
+            meter.value=n;
+            status.text=(job.id===6?"Generating":"Analysing")+"   "+n+"%    ·    Esc to cancel";
+            repaint();
+            return job.cancelled||ScriptUI.environment.keyboardState.keyName==="Escape"?"cancel":"ok";
+        },
+        mapping:function(rows){
+            var l=owner(),points=[],colors=[accent,blue,amber,[1,.38,.45,1]],count=[0,0,0,0];
+            for(var i=0;i<rows.length;i++){
+                var d=rows[i];count[d[2]]++;
+                points.push({t:d[0],v:d[1],c:colors[d[2]],join:true,target:d[3],kind:["Direct","Interpolated","Manual","Uncertain"][d[2]]});
+            }
+            graphLayer=l.id;matchGraph(l,points,rows.length?rows.length+" saved   ·   "+count[1]+" interpolated   ·   "+count[2]+" manual"+(count[3]?"   ·   "+count[3]+" uncertain":""):"No saved analysis");
+            job.result=rows.length?rows.length+" Target frames    ·    "+count[0]+" direct":"Choose Target and press Analyse.";
+        },
+        summary:function(text){if(job)job.result=text;},
+        repairs:function(rows){
+            var l=owner(),f=effect(l,fr);
+            repairLayer=l.id;repairRows=rows;refresh(l,f,false,rows);
+            job.result=job.result||rows.length+(rows.length===1?" saved repair decision":" saved repair decisions");
+        },
+        finish:function(error){
+            if(!job)return;
+            var old=job;
+            try{
+                if(!error&&old.id===3){var l=owner();tabs.selection=retime;readTiming(l,effect(l,rt));}
+                status.text=error||old.result||(old.id===3?"Retimer created":"Ready");
+            }catch(e){status.text=e.toString();}
+            job=null;busy(false);cancel.enabled=false;meter.value=error?0:100;repaint();
+        }
+    };
+    var targetList,targetOwner,graphLayer,repairLayer,repairRows;
+    function populate(l,f){
+        var c=l.containingComp,idx=f(1).value;
+        targetOwner=l.id;targetList.removeAll();targetList.add("item","Choose Target");targetList.selection=0;
+        for(var i=1;i<=c.numLayers;i++){
+            var x=c.layer(i);if(x.id===l.id||!x.hasVideo||!x.source)continue;
+            var option=targetList.add("item",i+". "+x.name);option.layerID=x.id;
+            if(i===idx)targetList.selection=option;
+        }
+    }
+    function targetIndex(l){
+        if(targetOwner!==l.id||!targetList.selection||!targetList.selection.layerID)throw Error("Choose Target for this Source.");
+        var x=app.project.layerByID(targetList.selection.layerID);
+        if(!x||x.containingComp.id!==l.containingComp.id||x.id===l.id)throw Error("Target changed. Read settings again.");
+        return x.index;
+    }
+
     function edit(parent,name){
-        parent.orientation="column";parent.alignChildren=["fill","top"];parent.spacing=7;paint(parent,ink);
+        parent.orientation="column";parent.alignChildren=["fill","top"];parent.spacing=3;paint(parent,ink);
         var top=line(parent);
-        btn(top,"Apply / Open",function(l){var f=effect(l,name,true);sync(f,l);show(f);});
-        btn(top,"Read settings",function(l){sync(effect(l,name),l);});
+        btn(top,"Add / Connect",function(l){load(l,true);});
+        btn(top,"Read settings",function(l){load(l,false);});
+        btn(top,"Storage…",function(l){queue(l,effect(l,name),align?4:7);});
+        function load(l,create){var f=effect(l,name,create);sync(f,l);queue(l,f,align?1:8);}
         var settings=card(parent,name===ma?"Alignment":"Repair settings");
+        if(name===ma){var row=line(settings);label(row,"Target");targetList=row.add("dropdownlist",undefined,["Choose Target"]);targetList.selection=0;targetList.preferredSize.width=190;}
         var g=line(settings);g.add("statictext",undefined,"Engine");
         var align=name===ma;
         var engine=g.add("dropdownlist",undefined,align?["Automatic","RIFE CPU","RIFE CUDA","Whole frames","FFmpeg"]:["FFmpeg","RIFE CPU","RIFE CUDA"]);
@@ -132,23 +229,33 @@
         if(align){follow.onClick=hold.onClick=whole.onClick=visibility;visibility();}
         function sync(f,l){
             engine.selection=f(align?9:1).value-1;cuts.value=!!f(align?5:7).value;
-            if(align){whole.value=!!f(6).value;follow.value=!!f(7).value;priority.selection=f(8).value-1;hold.value=!!f(34).value;at.text=String(f(35).value);}
+            if(align){populate(l,f);whole.value=!!f(6).value;follow.value=!!f(7).value;priority.selection=f(8).value-1;hold.value=!!f(34).value;at.text=String(f(35).value);}
             visibility();
             refresh(l,f,align);status.text="Loaded "+f.name;
         }
-        btn(settings,"Apply settings",function(l){
+        function apply(l){
             var n=align&&follow.value&&hold.value?num(at):0,f=effect(l,name,true);
+            if(align&&targetList.selection&&targetList.selection.layerID){var idx=targetIndex(l);if(f(1).value!==idx)f(1).setValue(idx);}
             f(align?9:1).setValue(engine.selection.index+1);f(align?5:7).setValue(cuts.value?1:0);
             if(align){f(6).setValue(whole.value?1:0);f(7).setValue(follow.value?1:0);if(follow.value){f(8).setValue(priority.selection.index+1);f(34).setValue(hold.value?1:0);if(hold.value)f(35).setValue(n);}}
-            sync(f,l);show(f);
+            sync(f,l);status.text="Applied to "+l.name+"    ·    "+engine.selection.text;return f;
+        }
+        var buttons=line(settings);
+        btn(buttons,"Apply settings",apply);
+        btn(buttons,"Analyse",function(l){
+            var id=align?l.containingComp.layer(targetIndex(l)).id:0;
+            queue(l,apply(l),align?2:5,id);
         },true);
+        if(!align)btn(buttons,"Generate",function(l){queue(l,apply(l),6);},true);
     }
     edit(motion,ma);edit(repair,fr);
     // Keep the effect on the existing outer layer. Only the container grows.
     // The inner layer keeps the real donor interval, including any Source trim.
-    btn(motion,"Extend Source to Target",function(l){
-        var c=l.containingComp,fx=effect(l,ma),index=fx(1).value;
-        if(!index||index===l.index)throw Error("Choose a different Target layer in Effect Controls.");
+    var outputRow=line(motion);
+    btn(outputRow,"Extend Source to Target",function(l){
+        var c=l.containingComp,fx=effect(l,ma),index=targetIndex(l);
+        if(fx(1).value!==index)fx(1).setValue(index);
+        if(!index||index===l.index)throw Error("Choose a different Target layer.");
         var targetLayer=c.layer(index),end=targetLayer.outPoint,src=l.source;
         if(l.timeRemapEnabled||l.stretch!==100||l.collapseTransformation)
             throw Error("Use 100% stretch with remapping and collapse off on the outer layer.");
@@ -180,10 +287,10 @@
             }
             throw e;
         }
-        status.text="Source extended to Target. Run Analyse in Effect Controls.";
+        status.text="Source extended to Target. Press Analyse.";
     },true);
-    var matchGraph=graph(motion,"Manual matches"),repairGraph=graph(repair,"Repair markers");
-    function refresh(l,f,align){
+    var matchGraph=graph(motion,"Mapping"),repairGraph=graph(repair,"Repair markers");
+    function refresh(l,f,align,saved){
         var points=[],i,summary=[];
         if(align){
             for(i=10;i<34;i+=3)if(f(i).value){
@@ -192,14 +299,18 @@
                 if(ref&&ref.source)points.push({t:ref.startTime+t*ref.source.frameDuration,v:s,c:amber});
                 summary.push(t+" → "+s);
             }
-            matchGraph(l,points,summary.length?summary.join("    "):"No manual matches");
+            if(graphLayer!==l.id){graphLayer=null;matchGraph(l,points,"Read settings to load the saved mapping.");}
+            pinSummary.text=summary.length?summary.join("    "):"No manual matches";
         }else{
             var m=l.property("ADBE Marker");
             for(i=1;i<=m.numKeys;i++){
                 var time=m.keyTime(i);if(time<l.inPoint||time>=l.outPoint)continue;
                 points.push({t:time,v:0,c:amber});
             }
-            repairGraph(l,points,points.length+" markers in range    ·    Click to seek");
+            var markers=points.length;
+            if(!saved&&repairLayer===l.id)saved=repairRows;
+            if(saved)for(i=0;i<saved.length;i++)points.push({t:l.startTime+saved[i][0]*l.source.frameDuration,v:1,c:saved[i][1]?accent:[1,.38,.45,1]});
+            repairGraph(l,points,markers+(markers===1?" marker":" markers")+"    ·    "+(saved?saved.length+" saved":"Click to seek"));
         }
     }
     var markerRow=line(repair);
@@ -219,8 +330,11 @@
     }
     btn(markerRow,"Mark current frame",function(l){changeMarker(l,false);});
     btn(markerRow,"Remove mark",function(l){changeMarker(l,true);});
+    var legendMA=line(motion);
+    label(legendMA,"● Direct",accent);label(legendMA,"● Interpolated",blue);label(legendMA,"● Manual",amber);
+    var pinSummary=label(motion,"No manual matches",muted);pinSummary.alignment=["fill","top"];
     var pins=motion,g=line(pins);
-    var target=field(g,"Target"),source=field(g,"Source");g=line(pins);
+    var target=field(g,"Target"),source=field(g,"Source");target.characters=source.characters=4;g.spacing=4;
     function pin(l,remove){
         var f=effect(l,ma),t=num(target),s=remove?0:num(source),slot=0;
         if(t<0||s<0)throw Error("Use non-negative frame numbers.");
@@ -232,10 +346,10 @@
         if(!remove){f(slot+1).setValue(t);f(slot+2).setValue(s);}
         f(slot).setValue(remove?0:1);refresh(l,f,true);status.text="Run Analyse to apply matches.";
     }
-    btn(g,"Set",function(l){pin(l,false);});btn(g,"Remove",function(l){pin(l,true);});
+    btn(g,"Set",function(l){pin(l,false);}).preferredSize.width=46;btn(g,"Remove",function(l){pin(l,true);}).preferredSize.width=62;
     function hint(p,s){var txt=p.add("statictext",undefined,s,{multiline:true});txt.preferredSize=[315,55];}
-    hint(motion,"In Effect Controls choose Target and Effects & Masks, then Analyse. Create RIFE Retimer exports the saved timing as editable Source frame keys.");
-    hint(repair,"Analyse in Effect Controls adds layer markers. Generate bakes repairs. Create RIFE Retimer uses the current marker frames instead.");
+    btn(outputRow,"Create RIFE Retimer",function(l){queue(l,effect(l,ma),3);});
+    hint(repair,"Gold marks are layer markers. Green frames are repaired. Red frames remain unresolved.");
     btn(repair,"Create RIFE Retimer",function(l){
         var original=effect(l,fr),idx=original.propertyIndex,markers=l.property("ADBE Marker"),fd=l.source.frameDuration;
         if(l.timeRemapEnabled||l.stretch!==100||!(fd>0))throw Error("Use unstretched footage without Time Remap.");
@@ -259,13 +373,14 @@
             }
             r.moveTo(idx);j=idx;fx(idx+1).enabled=false;
         }catch(e){if(j)fx(j).remove();throw e;}
-        status.text="Created "+runs.length+" repair spans.";show(fx(idx));
+        status.text="Created "+runs.length+" repair spans.";tabs.selection=retime;readTiming(l,fx(idx));
     },true);
     retime.orientation="column";retime.alignChildren=["fill","top"];paint(retime,ink);
+    retime.spacing=4;
     var actions=line(retime);
-    btn(actions,"Apply / Open",function(l){
+    btn(actions,"Add / Connect",function(l){
         var r=effect(l,rt,true);if(!r(4).value)r(4).setValue(1/l.source.frameDuration);
-        readTiming(l,r);show(r);
+        readTiming(l,r);
     });
     btn(actions,"Read settings",function(l){readTiming(l,effect(l,rt));});
     var params=card(retime,"RIFE CUDA"),rateRow=line(params),rate=field(rateRow,"Speed %");
@@ -286,20 +401,63 @@
     }
     btn(rateRow,"Use speed",function(l){writeTiming(l,2,decimal(rate));});
     btn(frameRow,"Set frame key",function(l){writeTiming(l,3,decimal(position));},true);
+    var fpsRow=line(params),sourceFPS=field(fpsRow,"Source fps");
+    btn(fpsRow,"Apply fps",function(l){
+        var r=effect(l,rt),v=decimal(sourceFPS);
+        if(v<0||v>1000)throw Error("Use 0 for comp rate or enter a positive fps up to 1000.");
+        if(r(4).expressionEnabled)throw Error("Disable the rate expression first.");
+        if(r(4).numKeys)r(4).setValueAtTime(l.containingComp.time,v);else r(4).setValue(v);
+        readTiming(l,r);
+    });
+    var spanRow=line(params),leftFrame=field(spanRow,"Good before"),rightFrame=field(spanRow,"After");
+    btn(spanRow,"Set span",function(l){
+        var a=num(leftFrame),b=num(rightFrame),r=effect(l,rt),fps=r(4).value||l.containingComp.frameRate;
+        if(l.timeRemapEnabled||l.stretch!==100||a<0||b<=a+1||b>=l.source.duration*fps-0.000001)
+            throw Error("Choose two good Source frames surrounding the damage.");
+        var t=l.startTime+(a+1)/fps;
+        if(t<l.inPoint||t>=l.outPoint)throw Error("Repair is outside the visible layer.");
+        if(r(5).expressionEnabled||r(6).expressionEnabled)throw Error("Disable donor expressions first.");
+        for(var i=5;i<=6;i++){
+            var k=r(i).addKey(t);
+            r(i).setValueAtKey(k,i===5?a:b);
+            r(i).setInterpolationTypeAtKey(k,KeyframeInterpolationType.HOLD,KeyframeInterpolationType.HOLD);
+        }
+        r(1).setValue(3);readTiming(l,r);
+    });
     var timingGraph=graph(retime,"Timing");
     function readTiming(l,r){
         var points=[],mode=r(1).value,p=r(mode===3?5:mode===2?3:2),i,v;
+        leftFrame.text=String(r(5).value);rightFrame.text=String(r(6).value);
         rate.text=String(r(2).value);position.text=String(r(3).value);
-        for(i=1;i<=p.numKeys;i++){
-            v=p.keyValue(i);
-            points.push({t:p.keyTime(i),v:v,c:mode===3?amber:mode===2&&Math.abs(v-Math.round(v))>1e-7?blue:accent,join:mode!==3});
+        sourceFPS.text=String(r(4).value);
+        // Plot the evaluated source time, including constant speed with no keys.
+        var c=l.containingComp,fd=c.frameDuration,first=Math.max(0,Math.ceil(l.inPoint/fd-0.000001));
+        var last=Math.ceil(Math.min(l.outPoint,c.duration)/fd-0.000001)-1;
+        var step=Math.max(1,Math.ceil((last-first)/1200));
+        for(i=first;i<=last;i+=step){
+            var t=i*fd,fps=r(4).valueAtTime(t,false)||c.frameRate,now=(t-l.startTime)*fps;
+            v=p.valueAtTime(t,false);
+            var repairing=false;
+            if(mode===1)v=now*v/100;
+            if(mode===3){
+                var frame=Math.floor(now+0.0000001);
+                repairing=frame>v&&frame<r(6).valueAtTime(t,false);
+                v=frame;
+            }
+            points.push({t:t,v:v,c:repairing?amber:Math.abs(v-Math.round(v))>1e-7?blue:accent,join:true});
+            if(i<last&&i+step>last)i=last-step;
         }
-        timingGraph(l,points,["Speed","Source frame","Repair spans"][mode-1]+"    ·    "+points.length+" keys");
+        timingGraph(l,points,["Speed","Source frame","Repair spans"][mode-1]+"    ·    "+p.numKeys+(p.numKeys===1?" key":" keys"));
         status.text="Source rate  "+(r(4).value||l.containingComp.frameRate).toFixed(3)+" fps";
     }
     var legend=line(retime);
     label(legend,"● Direct",accent);label(legend,"● Interpolated",blue);label(legend,"● Repair",amber);
     hint(retime,"Speed is a percentage. Set frame key switches to Source frame mode at the playhead. Source frames start at zero.");
+    btn(retime,"Remove current frame key",function(l){
+        var r=effect(l,rt),p=r(3),t=l.containingComp.time,k=p.numKeys?p.nearestKeyIndex(t):0;
+        if(!k||Math.abs(p.keyTime(k)-t)>0.000001)throw Error("No Source key on this frame.");
+        p.removeKey(k);readTiming(l,r);
+    });
     tabs.selection=motion;w.onResizing=w.onResize=function(){this.layout.resize();};w.layout.layout(true);
     if(w instanceof Window){w.center();w.show();}
 })(this);

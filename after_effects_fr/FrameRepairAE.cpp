@@ -32,6 +32,7 @@
 #include "AE_Macros.h"
 #include "AE_EffectCBSuites.h"
 #include "AE_GeneralPlug.h"
+#include "after_effects/Panel.h"
 #include "AE_EffectSuites.h"
 #include "adobesdk/DrawbotSuite.h"
 
@@ -127,6 +128,7 @@ void ck(A_Err err, const char* what) {
 
 AEGP_PluginID g_pluginId = 0;  // set once in GLOBAL_SETUP (single-threaded); read-only afterwards
 #include "after_effects/Storage.inl"
+#include "after_effects/PanelHost.inl"
 
 
 // The single explicit composition-local raster domain of this adapter. Every saved input key, output record, lookup, render
@@ -1066,6 +1068,7 @@ std::vector<A_Time> readMarkerStarts(Suites& s, AEGP_LayerH layer) {
 class ProgressJob final : public fr::Job {
  public:
   explicit ProgressJob(Suites& s, bool generating = false) : s_(s), generating_(generating) {
+    if (dock::active) return;
     if (!s_.app) refuse("the PF AE App Suite is unavailable; the supervised progress dialog is required.");
     static const A_UTF16Char kTitle[] = {'S', 'h', 'i', 'f', 't', 'l', 'o', 'o', 'm', ' ', 'F', 'r', 'a', 'm', 'e', ' ', 'R', 'e', 'p', 'a', 'i', 'r', 0};
     dlg_ = nullptr;
@@ -1111,7 +1114,7 @@ class ProgressJob final : public fr::Job {
       lastDone_ = static_cast<A_long>(done);
       lastTotal_ = static_cast<A_long>(total);
     }
-    const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
+    const PF_Err e = dock::active ? (dock::progress(lastDone_,lastTotal_) ? PF_Interrupt_CANCEL : PF_Err_NONE) : s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
     if (e == PF_Interrupt_CANCEL) {
       cancelled_.store(true);
       return;
@@ -1133,7 +1136,7 @@ class ProgressJob final : public fr::Job {
   }
   bool pollCancel() {
     if (std::this_thread::get_id() != uiThread_) return cancelled_.load();
-    const PF_Err e = s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
+    const PF_Err e = dock::active ? (dock::progress(lastDone_,lastTotal_) ? PF_Interrupt_CANCEL : PF_Err_NONE) : s_.app->PF_AppProgressDialogUpdate(dlg_, lastDone_, lastTotal_);
     if (e == PF_Interrupt_CANCEL) {
       cancelled_.store(true);
       return true;
@@ -1238,6 +1241,10 @@ std::string outsideNote(const std::vector<A_Time>& outside) {
 fr::Engine currentEngine(PF_InData* in);
 
 void setLastAnalysis(PF_InData* in, PF_OutData* out, const std::string& text) {
+  if (dock::active) {
+    // The analysis summary contains counts and frame numbers only.
+    storage::script(in, "$.global.shiftloomDock.summary('" + text + "');'ok'");
+  }
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
   if (!hs || !in->sequence_data || hs->host_get_handle_size(in->sequence_data)!=sizeof(Transient)) return;
   auto* t=static_cast<Transient*>(*in->sequence_data);
@@ -1245,13 +1252,17 @@ void setLastAnalysis(PF_InData* in, PF_OutData* out, const std::string& text) {
   const auto n=std::min(sizeof(t->lastAnalysis)-1,text.size());
   std::memcpy(t->lastAnalysis,text.data(),n);
   t->lastAnalysis[n]=0;
-  out->out_flags |= PF_OutFlag_REFRESH_UI;
+  if (out) out->out_flags |= PF_OutFlag_REFRESH_UI;
 }
 
 void analyseTransaction(PF_InData* in, PF_OutData* out) {
   Suites s(in->pica_basicP);
   if (!s.handle) refuse("the PF Handle Suite is unavailable");
-  const Transient t = readTransient(s.handle.get(), in->sequence_data);
+  Transient t;
+  if (dock::active) {
+    t.magic=kTransientMagic;t.valid=1;t.compItemId=dock::active->comp;
+    t.layerId=dock::active->layer;t.streamId=dock::active->stream;
+  } else t=readTransient(s.handle.get(),in->sequence_data);
   Instance inst = reacquireInstance(s, t);
   Defer dEff([&] {
     if (inst.effect) s.effect->AEGP_DisposeEffect(inst.effect);
@@ -1621,6 +1632,7 @@ fr::Engine engineFromPopup(int value) {
 
 // The parameter array supplied at Generate time can be stale after a dialog update.
 fr::Engine currentEngine(PF_InData* in) {
+  if (dock::active) return engineFromPopup(dock::number(ae::kParamEngine));
   PF_ParamDef def{};
   ck(PF_CHECKOUT_PARAM(in, ae::kParamEngine, in->current_time, in->time_step, in->time_scale, &def), "Frame Repair engine checkout");
   const int value = def.u.pd.value;
@@ -1629,6 +1641,7 @@ fr::Engine currentEngine(PF_InData* in) {
 }
 
 bool protectCuts(PF_InData* in) {
+  if (dock::active) return dock::number(ae::kParamProtect) != 0;
   PF_ParamDef d{};
   ck(PF_CHECKOUT_PARAM(in, ae::kParamProtect, in->current_time,in->time_step,in->time_scale,&d),"Protect cuts");
   bool value=d.u.bd.value!=0;
@@ -1646,6 +1659,7 @@ void switchManifest(PF_InData* in, PF_ParamDef* params[], const std::string& tex
   if (!s.handle) refuse("the PF Handle Suite is unavailable");
   PF_Handle nh = newHandleText(s.handle.get(), text);
   if (!nh) refuse("out of memory while switching the Frame Repair result");
+  if (dock::active) { dock::publish(ae::kParamState,nh); return; }
   params[ae::kParamState]->u.arb_d.value = nh;
   params[ae::kParamState]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
 }
@@ -1654,7 +1668,11 @@ void generateTransaction(PF_InData* in, PF_ParamDef* params[]) {
   const auto folders=storage::capture(in,false);
   Suites s(in->pica_basicP);
   if (!s.handle) refuse("the PF Handle Suite is unavailable");
-  const Transient t = readTransient(s.handle.get(), in->sequence_data);
+  Transient t;
+  if (dock::active) {
+    t.magic=kTransientMagic;t.valid=1;t.compItemId=dock::active->comp;
+    t.layerId=dock::active->layer;t.streamId=dock::active->stream;
+  } else t=readTransient(s.handle.get(),in->sequence_data);
   Instance inst = reacquireInstance(s, t);
   Defer dEff([&] {
     if (inst.effect) s.effect->AEGP_DisposeEffect(inst.effect);
@@ -1822,6 +1840,9 @@ void deletePlan(void* p) { delete static_cast<RenderPlan*>(p); }
 std::string readStateText(PF_InData* in) {
   SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
   if (!hs) refuse("the PF Handle Suite is unavailable");
+  if (dock::active) return dock::read(ae::kParamState, [&](auto& v) {
+    return readHandleText(hs.get(), reinterpret_cast<PF_Handle>(v.arbH));
+  });
   PF_ParamDef def;
   std::memset(&def, 0, sizeof def);
   const PF_Err e = PF_CHECKOUT_PARAM(in, ae::kParamState, in->current_time, in->time_step, in->time_scale, &def);
@@ -2485,6 +2506,25 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData* in_data, PF_OutD
   (void)output;
   try {
     switch (cmd) {
+      case PF_Cmd_COMPLETELY_GENERAL:
+        return dock::dispatch(in_data,extra,[&](ShiftloomAction& job){
+          if(job.action==5)analyseTransaction(in_data,out_data);
+          else if(job.action==6)generateTransaction(in_data,nullptr);
+          else if(job.action==7){storage::edit(in_data);return;}
+          else if(job.action!=8)refuse("Unknown Frame Repair action.");
+          auto text=readStateText(in_data);
+          std::string js="$.global.shiftloomDock.repairs([";
+          if(!text.empty()){
+            auto m=st::parseManifest(text);
+            bool first=true;
+            for(auto& row:m.snapshot.outputs){
+              if(!first)js+=",";
+              first=false;
+              js+="["+std::to_string(row.frame)+","+(row.state==st::OutputState::Resolved?"1":"0")+"]";
+            }
+          }
+          storage::script(in_data,js+"]);'ok'");
+        });
       case PF_Cmd_ABOUT:
         std::snprintf(out_data->return_msg, sizeof(out_data->return_msg),
                       "Shiftloom Frame Repair 1.0\rRepairs marked repeated frames of the generated Source layer. Analyse adds markers. Generate scans every frame before repair. Missing input stops the job even with cut protection off.");
