@@ -6,7 +6,7 @@
 
 ## Nuke 17.1
 
-The OpenFX builds are retired after reports of freezes and repeated errors during playback. Avoid using them in working projects. The native Nuke SDK replacement is in development. There is no verified replacement installer yet.
+The OpenFX builds are retired after reports of freezes and repeated errors during playback. Avoid using them in working projects. The [native Linux installer](docs/INSTALL.md) includes Motion Align, Frame Repair, RIFE Retimer and the Shiftloom dock.
 
 If you installed an earlier version, follow the removal guide for [Linux](docs/INSTALL.md) or [Windows](docs/INSTALL-Nuke-Windows.md). Keep your original scripts and saved results.
 
@@ -20,7 +20,7 @@ Published packages belong in **Releases**. Check the host, platform and version 
 
 ## Optional plug-in runtimes
 
-The development package runs independently of the Shiftloom editor. It never starts the editor or connects to an editor service. The native Nuke build currently exposes the Fast matcher only. The following setup is for the Windows After Effects development effects.
+The development package runs independently of the Shiftloom editor. It never starts the editor or connects to an editor service. The Linux installer bundles its own Face and RIFE CUDA runtimes. The following setup is for the Windows After Effects development effects.
 
 From the staged AfterEffects directory, use a separate 64-bit CPython 3.12.9 installation. Run `python -I runtime/setup.py face` for Follow Performance or `python -I runtime/setup.py rife` to stage the RIFE model and dependencies. These explicit setup commands download files. Neither runs when loading a plug-in or rendering. Keep the interpreter installed for the private virtual environments.
 

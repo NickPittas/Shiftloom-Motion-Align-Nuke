@@ -28,6 +28,9 @@
 - [x] Installed Nuke 17.1 profile on Dathomir and AE 2026 effects and panel on Kamino-3. Windows host verification tracked separately.
 
 ## Verified on Linux
+- [x] Nuke 17.1v1 offline Linux installer on Dathomir. Empty profile with spaces and upgrade with existing results both passed Face loading and RTX 3080 RIFE inference. Startup scripts stayed byte-identical on upgrade. Fresh Follow analysis completed with Face and RIFE CUDA. Installed Motion Align and Frame Repair rendered frame 50 exactly. RIFE Retimer rendered 100 finite frames with two worker processes, including one idle restart. Frame 50 mean absolute RGB difference from the previous retime was below 0.00000024. See build/linux17/verify.
+- [ ] Second physical Linux workstation check. The offline EL8 container loaded the packaged Face model and imported CUDA PyTorch, but host and GPU checks ran on Dathomir only.
+- [ ] Kamino-3 desktop returned black captures during the remaining Frame Repair and RIFE dock checks. Resume with a visible Windows display.
 - [x] Motion Align dock alignment. Verified one row for Detect cuts, Whole frames and Follow performance, conditional Follow priority and Hold after controls, and aligned dropdowns in Nuke 17.1v1. See build/storage-live/MotionAlign-aligned.png.
 
 - [x] Custom Nuke dock for Motion Align and Frame Repair. Open Shiftloom on either node, then select nodes to switch controls. Shot 46 RIFE CUDA Analyze produced 60 direct and 40 interpolated matches with zero unresolved. Verified manual 30 to 1 removal and restoration, repair frame 50 removal and addition, Generate, Viewer output, timeline seek and reopen. Captures in build/storage-live/MotionAlign.png, FrameRepair.png, dock17complete.png and dock19output.png.

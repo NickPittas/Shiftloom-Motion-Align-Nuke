@@ -20,8 +20,16 @@
 #include <pthread.h>
 #include <spawn.h>
 #include <sys/types.h>
-#include <sys/pidfd.h>
 #include <sys/wait.h>
+#if __GLIBC_PREREQ(2, 39)
+#include <sys/pidfd.h>
+#else
+#include <sys/syscall.h>
+// Linux x86-64 ABI constants missing from the EL8 build headers.
+constexpr auto kWaitPidfd = static_cast<idtype_t>(3);
+constexpr long kPidfdSendSignal = 424;
+constexpr unsigned long kClonePidfd = 0x1000;
+#endif
 #include <unistd.h>
 extern char** environ;
 #endif
@@ -151,7 +159,7 @@ struct Process::State {
 #ifdef _WIN32
   HANDLE process = nullptr;
 #else
-  int process = -1;  // pidfd_spawn binds this descriptor atomically to the child.
+  int process = -1;  // Bound atomically at child creation on both Linux paths.
 #endif
   Handle in = kNone, out = kNone, err = kNone;
   std::thread drain;
@@ -168,7 +176,10 @@ struct Process::State {
     clean = GetExitCodeProcess(process, &code) && code == 0;
 #else
     siginfo_t info{};
-    if (waitid(P_PIDFD, process, &info, WEXITED | WNOHANG) == 0) {
+#if __GLIBC_PREREQ(2, 39)
+    constexpr auto kWaitPidfd = P_PIDFD;
+#endif
+    if (waitid(kWaitPidfd, process, &info, WEXITED | WNOHANG) == 0) {
       if (!info.si_pid) return false;
       clean = info.si_code == CLD_EXITED && info.si_status == 0;
     } else {
@@ -189,7 +200,11 @@ struct Process::State {
 #ifdef _WIN32
     if (!TerminateProcess(process, 1) && exited()) return true;
 #else
+#if __GLIBC_PREREQ(2, 39)
     if (pidfd_send_signal(process, SIGKILL, nullptr, 0) != 0 && exited()) return true;
+#else
+    if (syscall(kPidfdSendSignal, process, SIGKILL, nullptr, 0) != 0 && exited()) return true;
+#endif
 #endif
     const auto deadline = Clock::now() + kCleanup;
     while (!exited() && Clock::now() < deadline)
@@ -362,6 +377,7 @@ bool Process::start(const std::vector<std::string>& argv, const std::vector<std:
   args.push_back(nullptr);
   if (!nonblocking(s->in) || !nonblocking(s->out) || !nonblocking(s->err))
     return abandon("cannot configure nonblocking face worker pipes");
+#if __GLIBC_PREREQ(2, 39)
   posix_spawn_file_actions_t actions;
   int rc = posix_spawn_file_actions_init(&actions);
   if (rc) return abandon(std::strerror(rc));
@@ -371,6 +387,22 @@ bool Process::start(const std::vector<std::string>& argv, const std::vector<std:
   if (!rc) rc = pidfd_spawn(&s->process, owned[0].c_str(), &actions, nullptr, args.data(), envp.data());
   posix_spawn_file_actions_destroy(&actions);
   if (rc != 0) return abandon(std::strerror(rc));
+#else
+  // Older libc lacks pidfd_spawn. Use fork-style clone with an atomic
+  // pidfd instead of looking up a potentially reaped child by numeric PID.
+  if (childIn < 3 || childOut < 3 || childErr < 3)
+    return abandon("face worker requires standard descriptors");
+  char** const av = args.data();
+  char** const env = envp.data();
+  const long child = syscall(SYS_clone, kClonePidfd | SIGCHLD, nullptr, &s->process, nullptr, 0);
+  if (child < 0) return abandon(std::strerror(errno));
+  if (!child) {
+    // No host callbacks, locks or allocations between clone and exec.
+    if (dup2(childIn, 0) >= 0 && dup2(childOut, 1) >= 0 && dup2(childErr, 2) >= 0)
+      execve(av[0], av, env);
+    _exit(127);
+  }
+#endif
 #endif
   closeHandle(childIn);
   closeHandle(childOut);
