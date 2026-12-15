@@ -1,6 +1,7 @@
 # Plug-in issues
 
-- [ ] AE Frame Repair misses composition repeats on shots 7 and 9 (24 fps in 25 fps). Generate must repair all eligible markers regardless of playhead position.
+- [x] AE Frame Repair composition repeats and off-marker Generate on shots 7 and 9 (24 fps in 25 fps). Kamino-3 AE 2026, b9ac8da4, Frame Repair 1EF3739A, Controls 337CB86C, JSX 975D44FC. Shot 7 detected 4 repeats in 93 ticks. Shot 9 detected 5 in 102 ticks, one detection only. Both generated at unmarked frame 10 with RIFE CUDA and read back 4 repaired, 0 unresolved each. See build/shot9/cadence44-shot{7,9}-{markers,unmarked,read}.png.
+- [ ] Verify remaining AE mixed-rate combinations including 25 to 30 and dropped-frame controls. No duplicate should be inferred solely from frame rates.
 
 - [x] Windows AE 2026 installer 4f65736a on Kamino-3. Five HTTP mirror packages (3,074,312,921 bytes). Face loaded and CUDA inference passed on RTX 4090. Fixed duplicate discovery by moving backups outside Adobe. AE loaded all four AEX modules, recognized the dock and played distinct frames. Custom 5 x 5 used the packaged CPython RIFE worker. See build/ae-online/install43.log, install43-fr-modules.csv, install43-worker.csv.
 - [x] Windows AE installer GitHub release downloads verified on Kamino-3.
