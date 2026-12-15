@@ -19,7 +19,7 @@ ShiftloomAction buttonOwner(PF_InData* in, const char* match, int parameter) {
   SuiteRef<AEGP_CompSuite13> comps(in->pica_basicP,kAEGPCompSuite,kAEGPCompSuiteVersion13);
   SuiteRef<AEGP_ItemSuite9> items(in->pica_basicP,kAEGPItemSuite,kAEGPItemSuiteVersion9);
   SuiteRef<AEGP_EffectSuite5> effects(in->pica_basicP,kAEGPEffectSuite,kAEGPEffectSuiteVersion5);
-  SuiteRef<AEGP_StreamSuite7> streams(in->pica_basicP,kAEGPStreamSuite,kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP,kAEGPStreamSuite,kAEGPStreamSuiteVersion6);
   if (!layers || !comps || !items || !effects || !streams) refuse("AE effect services unavailable.");
   AEGP_LayerH layer=nullptr;
   ck(layers->AEGP_GetActiveLayer(&layer),"Find active Source");
@@ -125,7 +125,7 @@ bool progress(std::uint64_t done, std::uint64_t total) {
 }
 template <class F>
 auto read(int index, F extract) {
-  SuiteRef<AEGP_StreamSuite7> streams(context->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_StreamSuite6> streams(context->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   if (!streams) refuse("AE streams unavailable.");
   AEGP_StreamRefH st = nullptr;
   ck(streams->AEGP_GetNewEffectStreamByIndex(g_pluginId, active->effect, index, &st), "Get panel control");
@@ -144,7 +144,7 @@ void publish(int index, PF_Handle h, int statusIndex = 0, int status = 0) {
   SuiteRef<PF_HandleSuite1> hs(context->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
   if (!hs) refuse("Handle suite unavailable.");
   Defer dispose([&] { hs->host_dispose_handle(h); });
-  SuiteRef<AEGP_StreamSuite7> streams(context->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_StreamSuite6> streams(context->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   SuiteRef<AEGP_UtilitySuite6> utility(context->pica_basicP, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
   if (!streams || !utility) refuse("AE stream services unavailable.");
   AEGP_StreamRefH st = nullptr;

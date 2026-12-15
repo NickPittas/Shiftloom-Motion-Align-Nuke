@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [ ] AE 26.3 Analyse returned “AEGP Stream Suite”. Switched common actions to Suite 6 and kept Suite 7 optional for Motion Align Target stage checks. Windows build and installer payload verified. Confirm Frame Repair and plain Target Motion Align in AE 26.3.
+
 - [x] Windows installer discovery. Local Mono checks passed for 26.x and 27.x executable metadata, explicit custom folders, version selection and cancel, unsupported version rejection and missing-installation browse. Native Windows setup and AE analysis with this build remain unverified.
 
 - [ ] AE clean workstation installation. Trial setup now reports the final outcome, records child errors and verifies Face, Python and a CUDA interpolation. The standalone checker identified missing Python. Freshly extracted packages passed under a restricted PATH on Kamino-3. Clean Windows and end-to-end installation under the artist account remain unverified. See build/ae-check52/trial-check.log.

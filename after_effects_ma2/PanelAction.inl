@@ -14,7 +14,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
       return;
     }
     if (job.action == 2) {
-      SuiteRef<AEGP_StreamSuite7> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+      SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
       SuiteRef<AEGP_LayerSuite9> layers(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
       SuiteRef<AEGP_EffectSuite5> effects(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
       if (!streams || !layers || !effects || job.target <= 0 || job.target == job.layer)
@@ -30,9 +30,15 @@ PF_Err panelAction(PF_InData* in, void* extra) {
       AEGP_StreamValue2 v{};
       v.streamH = st;
       v.val.layer_id = job.target;
-      ck(streams->AEGP_SetStreamLayerParamAndStageValue(g_pluginId, st, &v, AEGP_LayerParamStage_ALL_EFFECTS),
-         "Set Target with Effects & Masks");
-      requireCycleSafeAllEffects(streams.get(), st, "panel");
+      SuiteRef<AEGP_StreamSuite7> stages(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+      if (stages) {
+        ck(stages->AEGP_SetStreamLayerParamAndStageValue(g_pluginId, st, &v, AEGP_LayerParamStage_ALL_EFFECTS),
+           "Set Target with Effects & Masks");
+        requireCycleSafeAllEffects(stages.get(), st, "panel");
+      } else {
+        requirePlainTarget(in->pica_basicP, target);
+        ck(streams->AEGP_SetStreamValue(g_pluginId, st, &v), "Set Target layer");
+      }
       analyseNow(in, nullptr, ui);
     } else if (job.action != 1)
       refuse("Unknown Motion Align action.");

@@ -147,7 +147,7 @@ struct Suites {
   SuiteRef<AEGP_CompSuite13> comp;
   SuiteRef<AEGP_LayerSuite9> layer;
   SuiteRef<AEGP_EffectSuite5> effect;
-  SuiteRef<AEGP_StreamSuite7> stream;
+  SuiteRef<AEGP_StreamSuite6> stream;
   SuiteRef<AEGP_KeyframeSuite5> keyframe;  // UNVERIFIED: marker streams are read and written through the keyframe suite
   SuiteRef<AEGP_FootageSuite5> footage;    // source footage interpretation (SDK 27; kAEGPFootageSuiteVersion5 frozen AE 10.0)
   SuiteRef<AEGP_UtilitySuite6> util;
@@ -165,7 +165,7 @@ struct Suites {
         comp(b, kAEGPCompSuite, kAEGPCompSuiteVersion13),
         layer(b, kAEGPLayerSuite, kAEGPLayerSuiteVersion9),
         effect(b, kAEGPEffectSuite, kAEGPEffectSuiteVersion5),
-        stream(b, kAEGPStreamSuite, kAEGPStreamSuiteVersion7),
+        stream(b, kAEGPStreamSuite, kAEGPStreamSuiteVersion6),
         keyframe(b, kAEGPKeyframeSuite, kAEGPKeyframeSuiteVersion5),
         footage(b, kAEGPFootageSuite, kAEGPFootageSuiteVersion5),
         util(b, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6),
@@ -573,7 +573,7 @@ Instance reacquireInstance(Suites& s, const Transient& t) {
     if (std::strcmp(matchName, ae::kEffectName) != 0) continue;
     // The Engine parameter stream must exist before it is requested (SDK: the index is valid in [0, num-1]).
     A_long numParams = 0;
-    ck(s.stream->AEGP_GetEffectNumParamStreams(eff, &numParams), "AEGP_GetEffectNumParamStreams");  // StreamSuite7 member (SDK AE_GeneralPlug.h:1755), not EffectSuite5
+    ck(s.stream->AEGP_GetEffectNumParamStreams(eff, &numParams), "AEGP_GetEffectNumParamStreams");
     if (numParams <= ae::kParamEngine) {
       refuse("Frame Repair: an applied instance is missing its Engine parameter stream; the instance was not used.");
     }

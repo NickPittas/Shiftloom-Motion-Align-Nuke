@@ -586,7 +586,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
 // Keep scriptable controls writable when Follow changes in a single panel action.
 // AE refuses writes to hidden streams until the next Effect Controls redraw.
 void applyFollowVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff) {
-  SuiteRef<AEGP_StreamSuite7> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_StreamSuite6> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   SuiteRef<AEGP_DynamicStreamSuite4> dyn(basic, kAEGPDynamicStreamSuite, kAEGPDynamicStreamSuiteVersion4);
   if (!stream || !dyn) return;
   // Clear stale hidden flags saved by the earlier Follow-only controls.
@@ -617,7 +617,7 @@ void captureIdentity(PF_InData* in) {
   SuiteRef<AEGP_LayerSuite9> layer(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   SuiteRef<AEGP_CompSuite13> comp(in->pica_basicP, kAEGPCompSuite, kAEGPCompSuiteVersion13);
   SuiteRef<AEGP_ItemSuite9> item(in->pica_basicP, kAEGPItemSuite, kAEGPItemSuiteVersion9);
-  SuiteRef<AEGP_StreamSuite7> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_StreamSuite6> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   SuiteRef<AEGP_EffectSuite5> effect(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
   if (!pfi || !layer || !comp || !item || !stream || !effect) return;
 
@@ -1312,6 +1312,22 @@ void requireCycleSafeAllEffects(const AEGP_StreamSuite7* streams, AEGP_StreamRef
            "limit is positive evidence that the Target's effect chain is render-cycle-free at \"All Effects\"");
 }
 
+// Suite 6 cannot inspect the Target render stage. Only use it when the
+// source, masks and effects stages necessarily give the same pixels.
+void requirePlainTarget(SPBasicSuite* basic, AEGP_LayerH target) {
+  SuiteRef<AEGP_MaskSuite6> masks(basic, kAEGPMaskSuite, kAEGPMaskSuiteVersion6);
+  SuiteRef<AEGP_EffectSuite5> effects(basic, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
+  SuiteRef<AEGP_LayerSuite9> layers(basic, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
+  if (!masks || !effects || !layers) refuse("After Effects could not inspect the Target layer.");
+  A_long maskCount = 0, effectCount = 0;
+  A_Boolean matte = FALSE;
+  ck(masks->AEGP_GetLayerNumMasks(target, &maskCount), "Count Target masks");
+  ck(effects->AEGP_GetLayerNumEffects(target, &effectCount), "Count Target effects");
+  ck(layers->AEGP_DoesLayerHaveTrackMatte(target, &matte), "Check Target track matte");
+  if (maskCount || effectCount || matte)
+    refuse("This After Effects version cannot verify the Target render stage. Choose a Target without effects, masks or a track matte, or update After Effects.");
+}
+
 // ARGB worlds (top row first): 8/16 bpc are integer, 32 bpc is float. Output Picture is top-down, premultiplied.
 std::size_t pixelBytes(AEGP_WorldType type) {
   if (type == AEGP_WorldType_8) return sizeof(PF_Pixel8);
@@ -1657,7 +1673,7 @@ Reacquired reacquire(SPBasicSuite* basic, const UiIdentity& u) {
   SuiteRef<AEGP_CompSuite13> cmp(basic, kAEGPCompSuite, kAEGPCompSuiteVersion13);
   SuiteRef<AEGP_LayerSuite9> lay(basic, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   SuiteRef<AEGP_EffectSuite5> effectS(basic, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
-  SuiteRef<AEGP_StreamSuite7> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_StreamSuite6> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   if (!proj || !item || !cmp || !lay || !effectS || !stream) refuse("the AEGP project suites are unavailable in this After Effects build");
 
   A_long numProjects = 0;
@@ -1827,7 +1843,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     }
   } effGuard{in->pica_basicP, re.effect};
 
-  SuiteRef<AEGP_StreamSuite7> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  SuiteRef<AEGP_StreamSuite6> stream(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   SuiteRef<AEGP_LayerSuite9> lay(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   if (!stream || !lay) refuse("the AEGP stream or layer suite is unavailable in this After Effects build");
 
@@ -1835,31 +1851,40 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   AEGP_StreamRefH targetStream = nullptr;
   ck(stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, re.effect, ma2::kParamTarget, &targetStream), "AEGP_GetNewEffectStreamByIndex(Target)");
   struct StreamGuard {
-    const AEGP_StreamSuite7* s;
+    const AEGP_StreamSuite6* s;
     AEGP_StreamRefH h;
     ~StreamGuard() {
       if (h) s->AEGP_DisposeStream(h);
     }
   } streamGuard{stream.get(), targetStream};
-  AEGP_StreamValue2 val;
-  std::memset(&val, 0, sizeof val);
-  AEGP_LayerParamStage stage = AEGP_LayerParamStage_SOURCE;
-  ck(stream->AEGP_GetStreamLayerParamAndStageValue(g_pluginId, targetStream, &val, &stage), "AEGP_GetStreamLayerParamAndStageValue(Target)");
-  const AEGP_LayerIDVal targetId = val.val.layer_id;
-  stream->AEGP_DisposeStreamValue(&val);
-  if (targetId == AEGP_LayerIDVal_NONE) refuse("no Target layer is chosen; pick the original Target layer in the Target parameter");
-  // The engine captures the Target through AEGP_NewFromLayer, which renders the layer's masks and all effects (SDK
-  // Layer Render Options Suite: "EffectsToRender to all"). The supported picker stage is therefore
-  // AEGP_LayerParamStage_ALL_EFFECTS: the only stage whose pixels equal what the engine captures and what the
-  // SmartFX Target checkout reproduces. Any other stage is refused with its fix; the picker value is never silently
-  // rewritten. Stages are compared by equality only - the negative sentinels carry no ordering.
-  if (stage != AEGP_LayerParamStage_ALL_EFFECTS)
-    refuse("the Target layer picker's stage must be \"All Effects\" (the stage popup of the Target layer parameter): "
-           "the Target is analysed through the layer's masks and all effects");
-  // The cycle-safe limit of the same picker stream (SDK: re-query before each use) must positively evidence that the
-  // supported ALL_EFFECTS stage is cycle-free before the Target layer is acquired or read; an ambiguous or
-  // insufficient limit refuses with the reason.
-  requireCycleSafeAllEffects(stream.get(), targetStream, "analysis");
+  SuiteRef<AEGP_StreamSuite7> stages(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  const auto readTarget = [&](const char* when) {
+    AEGP_StreamValue2 value{};
+    AEGP_LayerParamStage stage = AEGP_LayerParamStage_SOURCE;
+    if (stages) {
+      ck(stages->AEGP_GetStreamLayerParamAndStageValue(g_pluginId, targetStream, &value, &stage), "Read Target and stage");
+    } else {
+      A_Boolean varying = FALSE;
+      ck(stream->AEGP_IsStreamTimevarying(targetStream, &varying), "Check Target animation");
+      if (varying) refuse("Choose a fixed Target layer without animation or expressions.");
+      A_Time time{0, 1};
+      ck(stream->AEGP_GetNewStreamValue(g_pluginId, targetStream, AEGP_LTimeMode_LayerTime, &time, FALSE, &value), "Read Target");
+    }
+    const AEGP_LayerIDVal selected = value.val.layer_id;
+    stream->AEGP_DisposeStreamValue(&value);
+    if (selected == AEGP_LayerIDVal_NONE) refuse("Choose the original Target layer.");
+    if (stages) {
+      if (stage != AEGP_LayerParamStage_ALL_EFFECTS) refuse("Set the Target layer picker to Effects & Masks.");
+      requireCycleSafeAllEffects(stages.get(), targetStream, when);
+    } else {
+      AEGP_LayerH target = nullptr;
+      ck(lay->AEGP_GetLayerFromLayerID(re.comp, selected, &target), "Find Target");
+      if (!target) refuse("The chosen Target is missing.");
+      requirePlainTarget(in->pica_basicP, target);
+    }
+    return selected;
+  };
+  const AEGP_LayerIDVal targetId = readTarget("analysis");
   AEGP_LayerIDVal sourceId = 0;
   ck(lay->AEGP_GetLayerID(re.layer, &sourceId), "AEGP_GetLayerID(Source)");
   if (targetId == sourceId) refuse("the Target layer is the layer that carries this effect; choose a different layer");
@@ -2142,15 +2167,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // identical. The freshly resolved roles serve the publication reads below.
   const auto refreshRoles = [&] {
     checkProject();
-    AEGP_StreamValue2 val2;
-    std::memset(&val2, 0, sizeof val2);
-    AEGP_LayerParamStage stage2 = AEGP_LayerParamStage_SOURCE;
-    ck(stream->AEGP_GetStreamLayerParamAndStageValue(g_pluginId, targetStream, &val2, &stage2),
-       "AEGP_GetStreamLayerParamAndStageValue(Target, publication re-read)");
-    const AEGP_LayerIDVal targetId2 = val2.val.layer_id;
-    stream->AEGP_DisposeStreamValue(&val2);
-    requireCycleSafeAllEffects(stream.get(), targetStream, "publication");
-    if (targetId2 != targetId || stage2 != AEGP_LayerParamStage_ALL_EFFECTS)
+    const AEGP_LayerIDVal targetId2 = readTarget("publication");
+    if (targetId2 != targetId)
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
     AEGP_LayerH targetLayer2 = nullptr;
     if (lay->AEGP_GetLayerFromLayerID(re.comp, targetId2, &targetLayer2) != A_Err_NONE || !targetLayer2)
@@ -2204,17 +2222,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     ck(renderClock->AEGP_GetCurrentTimestamp(&now), "AEGP_GetCurrentTimestamp(publication)");
     if (std::memcmp(&capturedAt, &now, sizeof now) != 0)
       throw store::StoreError(store::Code::InputsChanged, "Project changed during Analyse. The previous result stays active.");
-    AEGP_StreamValue2 val3;
-    std::memset(&val3, 0, sizeof val3);
-    AEGP_LayerParamStage stage3 = AEGP_LayerParamStage_SOURCE;
-    ck(stream->AEGP_GetStreamLayerParamAndStageValue(g_pluginId, targetStream, &val3, &stage3),
-       "AEGP_GetStreamLayerParamAndStageValue(Target, dialog pump re-check)");
-    const AEGP_LayerIDVal targetId3 = val3.val.layer_id;
-    stream->AEGP_DisposeStreamValue(&val3);
-    AEGP_LayerParamStage limit3 = AEGP_LayerParamStage_SOURCE;
-    ck(stream->AEGP_GetStreamInputStageCycleSafeLimit(g_pluginId, targetStream, &limit3),
-       "AEGP_GetStreamInputStageCycleSafeLimit(Target, dialog pump re-check)");
-    if (targetId3 != targetId || stage3 != AEGP_LayerParamStage_ALL_EFFECTS || limit3 != AEGP_LayerParamStage_ALL_EFFECTS)
+    const AEGP_LayerIDVal targetId3 = readTarget("dialog pump");
+    if (targetId3 != targetId)
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
     const Options live = drawOptions(in);
     if (settingsOf(live) != snapshot.settings || !sameEdits(editsOf(live), snapshot.edits))

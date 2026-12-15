@@ -17,7 +17,7 @@ struct Suite {
   int v;
   const T* ptr = nullptr;
   Suite(const char* n, int version) : name(n), v(version) {
-    if (host->AcquireSuite(n, v, (const void**)&ptr) || !ptr) throw std::runtime_error(n);
+    if (host->AcquireSuite(n, v, (const void**)&ptr) || !ptr) throw std::runtime_error(std::string("After Effects could not provide ") + n + " (API " + std::to_string(v) + "). Update After Effects and restart.");
   }
   ~Suite() { host->ReleaseSuite(name, v); }
   const T* operator->() const { return ptr; }
@@ -60,7 +60,7 @@ void invoke() {
   Suite<AEGP_CompSuite13> comps(kAEGPCompSuite, kAEGPCompSuiteVersion13);
   Suite<AEGP_LayerSuite9> layers(kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
   Suite<AEGP_EffectSuite5> effects(kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
-  Suite<AEGP_StreamSuite7> streams(kAEGPStreamSuite, kAEGPStreamSuiteVersion7);
+  Suite<AEGP_StreamSuite6> streams(kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   AEGP_LayerH l = nullptr;
   AEGP_CompH c = nullptr;
   AEGP_ItemH item = nullptr;
