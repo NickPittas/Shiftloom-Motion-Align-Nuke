@@ -6,7 +6,7 @@
 - [x] AE Frame Repair dock added a marker at 50, generated one RIFE CUDA repair and displayed the saved decision. RIFE Retimer wrote a 12.5 key and plotted constant 50% speed with zero speed keys. See build/storage-live/ae23/dock27-{repair,rife}.png and dock26-rife-key.png.
 - [x] AE Motion Align restored Analysed after reverting Whole frames. Reanalysis produced 64 direct, 36 interpolated and no uncertain frames. See build/storage-live/ae23/dock27-{whole-off,ma-final}.png.
 - [ ] Verify RIFE Retimer dock donor span editing and source fps changes separately.
-- [ ] AE thumbnail checkout on reopen requested 113x64, resulting in error 516 for the 1920x1088 Target.
+- [ ] AE reopen error 516 at 1/17 scale. Built and installed Motion Align 2 on Kamino-3 (057FAE86). Thumbnail-sized requests use the mapped live donor. Full playback retains native verification. Awaiting live reopen.
 - [x] AE exported 100 keys from reopened aligned Source. Timing graph visible. Preview 50–66 stopped cleanly, PID 23880 sampled six times. Active cancellation still needs observation.
 - [x] AE Extend Source to Target verified in Kamino-3 AE 2026 with Follow Face RIFE CUDA. Saved manifest confirmed 89 Source frames at 24 fps, 100 Target frames and 100 outputs. Viewer frame 99 displayed at Full. See build/storage-live/ae23/short-31972-counts.txt.
 - [ ] Verify a manually time-remapped inner layer separately. The verified precomp preserved native timing.

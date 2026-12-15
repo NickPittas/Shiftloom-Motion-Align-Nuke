@@ -2278,6 +2278,7 @@ struct DonorPlan {
   ma::FrameMeta meta;
 };
 struct RenderPlan {
+  PF_LRect thumbnail{};  // reduced host icon, never a full-resolution verification input
   bool sourceFormat = false;
   store::Manifest active;                 // the parsed active snapshot (immutable)
   store::OutputRecord row;                // the matched Target row
@@ -2374,7 +2375,19 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
   const PF_LRect rq = x->input->output_request.rect;
   if (match && !plan->donors.empty())
     plan->sourceFormat = std::string(match->recipe.begin(),match->recipe.end()).find("\nsource-format=1\n")!=std::string::npos;
-  const PF_LRect full = match ? nativeRect(plan->sourceFormat ? plan->donors.front().meta : targetMeta) : PF_LRect{0, 0, in->width, in->height};
+  PF_LRect full = match ? nativeRect(plan->sourceFormat ? plan->donors.front().meta : targetMeta) : PF_LRect{0, 0, in->width, in->height};
+  // AE requests tiny project previews independently of the Viewer resolution.
+  // Classify by the scaled whole frame, never by a small tile of a full render.
+  const auto iconAxis = [](A_long size, const PF_RationalScale& scale) -> A_long {
+    if (scale.num <= 0 || scale.den <= 8LL * scale.num) return 0;
+    const auto pixels = (std::int64_t(size) * scale.num + scale.den - 1) / scale.den;
+    return pixels > 0 && pixels <= 128 ? static_cast<A_long>(pixels) : 0;
+  };
+  if (match && !plan->donors.empty()) {
+    const auto w = iconAxis(full.right, in->downsample_x);
+    const auto h = iconAxis(full.bottom, in->downsample_y);
+    if (w && h) full = plan->thumbnail = PF_LRect{0, 0, w, h};
+  }
   PF_LRect res;
   res.left = std::max<A_long>(rq.left, full.left);
   res.top = std::max<A_long>(rq.top, full.top);
@@ -2392,6 +2405,17 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
     std::memset(&cr, 0, sizeof cr);
     const PF_Err e = x->cb->checkout_layer(in->effect_ref, ma2::kParamInput, 4, &req, in->current_time, in->time_step, in->time_scale, &cr);
     if (e != PF_Err_NONE) refuse("the Source frame could not be requested (host error " + std::to_string(static_cast<int>(e)) + ")");
+  } else if (plan->thumbnail.right) {
+    // Use the mapped live donor for the icon. A downsampled checkout cannot
+    // authenticate native pixel digests or authorize reuse of a saved sample.
+    const auto& donor = plan->donors.front();
+    const CoTime ct = makeCoTime(donor.layerTime, donor.frameDuration);
+    PF_RenderRequest req = x->input->output_request;
+    req.rect = nativeRect(donor.meta);
+    req.channel_mask = PF_ChannelMask_ARGB;
+    PF_CheckoutResult cr{};
+    const PF_Err e = x->cb->checkout_layer(in->effect_ref, ma2::kParamInput, 2, &req, ct.time, ct.step, ct.scale, &cr);
+    if (e != PF_Err_NONE) return e;
   } else {
     plan->row = *match;
     plan->targetMeta = targetMeta;
@@ -2553,6 +2577,26 @@ PF_Err smartRender(PF_InData* in, PF_OutData* out, PF_SmartRenderExtra* x) {
     src.get();
     perf::Picture pic = pictureOf(in->pica_basicP, src.w);
     writeOutput(in->pica_basicP, x->cb, in, pic);
+    return PF_Err_NONE;
+  }
+
+  if (plan->thumbnail.right) {
+    LayerPix donor(in, x->cb, 2);
+    donor.get();
+    const auto src = pictureOf(in->pica_basicP, donor.w);
+    perf::Picture icon;
+    icon.width = icon.formatWidth = plan->thumbnail.right;
+    icon.height = icon.formatHeight = plan->thumbnail.bottom;
+    icon.rgba.resize(icon.width * icon.height * 4);
+    for (std::uint32_t y = 0; y < icon.height; ++y) {
+      const auto sy = (2 * y + 1) * src.height / (2 * icon.height);
+      for (std::uint32_t col = 0; col < icon.width; ++col) {
+        const auto sx = (2 * col + 1) * src.width / (2 * icon.width);
+        std::copy_n(src.rgba.data() + (sy * src.width + sx) * 4, 4,
+                    icon.rgba.data() + (y * icon.width + col) * 4);
+      }
+    }
+    writeOutput(in->pica_basicP, x->cb, in, icon, true);
     return PF_Err_NONE;
   }
 
