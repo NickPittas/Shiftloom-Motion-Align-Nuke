@@ -109,6 +109,68 @@ struct Checkpoints {
   }
 };
 
+// A flat section of the solved curve repeats pixels, even with linear AE keys.
+// Keep one exact match and distribute the remaining rows towards the next
+// sample (backwards at the tail). Never move a manual match or a Hold After.
+void spreadRepeats(const Inputs& inputs, const std::vector<Shot>& shots,
+                   std::vector<ResolvedSample>& rows, const std::vector<bool>& pinned, bool nativePhase) {
+  const auto& native = inputs.coverage.native;
+  for (const auto& shot : shots) {
+    for (std::size_t begin = shot.targetBegin, end; begin < shot.targetEnd; begin = end) {
+      end = begin + 1;
+      const auto& sample = rows[begin];
+      if (sample.op.kind == SampleOpKind::Hold) break;
+      const double centre = sample.phase;
+      while (end < shot.targetEnd && rows[end].op.kind != SampleOpKind::Hold &&
+             rows[end].phase == centre) ++end;
+      if (end == begin + 1) continue;
+
+      // Fast phases use table indices. Follow phases use native frame numbers,
+      // which can start at a nonzero ordinal on a trimmed layer.
+      const auto donor = sample.op.a;
+      const bool fractional = sample.op.kind == SampleOpKind::Between;
+      const double base = nativePhase ? static_cast<double>(native[donor]) : donor;
+      const auto allowed = [&](std::uint32_t hi) {
+        return hi > shot.sourceBegin && hi < shot.sourceEnd && !inputs.sourceVeto[hi] &&
+               native[hi] - native[hi - 1] == 1;
+      };
+      const bool right = end < shot.targetEnd && rows[end].op.kind != SampleOpKind::Hold &&
+                         rows[end].phase > centre && allowed(donor + 1);
+      const bool left = begin > shot.targetBegin && rows[begin - 1].phase < centre &&
+                        allowed(fractional ? donor + 1 : donor);
+      if (!left && !right) continue;
+      std::size_t first = right ? begin : end - 1, last = first;
+      bool locked = false;
+      for (auto k = begin; k < end; ++k) {
+        if (!pinned[k]) continue;
+        if (!locked) first = k;
+        last = k;
+        locked = true;
+      }
+      auto between = [&](std::size_t k, std::uint32_t lo, double phase, double origin) {
+        const double f = phase - origin;
+        if (!(f > 0 && f < 1)) return;
+        auto& row = rows[k];
+        row.phase = phase;
+        row.op = {SampleOpKind::Between, lo, lo + 1, f};
+        row.reason = SampleReason::Refined;
+        row.protect = Protect::None;
+      };
+      if (left) {
+        const double origin = fractional ? base : base - 1;
+        const double span = centre - std::max(origin, rows[begin - 1].phase);
+        for (auto k = begin; k < first; ++k)
+          between(k, fractional ? donor : donor - 1, centre - span * (first - k) / (first - begin + 1), origin);
+      }
+      if (right) {
+        const double span = std::min(base + 1, rows[end].phase) - centre;
+        for (auto k = last + 1; k < end; ++k)
+          between(k, donor, centre + span * (k - last) / (end - last), base);
+      }
+    }
+  }
+}
+
 void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress,
                Checkpoints& cp) {
   const Timeline &target = request.target, &source = request.source;
@@ -277,52 +339,10 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       }
     }
   }
-  // Fast can match several Target frames to one integer Source frame even
-  // when every match is confident. Keep one exact copy and distribute the
-  // others over the adjacent interval. At the tail, keep the final copy.
   if (request.settings.performance.sampling == Sampling::RifeCuda) {
-    for (const auto& shot : out.shots) {
-      for (std::size_t begin = shot.targetBegin, end; begin < shot.targetEnd; begin = end) {
-        end = begin + 1;
-        if (resolved[begin].op.kind != SampleOpKind::Direct) continue;
-        const auto donor = resolved[begin].op.a;
-        while (end < shot.targetEnd && resolved[end].op.kind == SampleOpKind::Direct &&
-               resolved[end].op.a == donor) ++end;
-        if (end == begin + 1) continue;
-
-        const bool right = end < shot.targetEnd && resolved[end].phase > donor &&
-                           donor + 1 < shot.sourceEnd && !inputs.sourceVeto[donor + 1];
-        const bool left = begin > shot.targetBegin && resolved[begin - 1].phase < donor &&
-                          donor > shot.sourceBegin && !inputs.sourceVeto[donor];
-        if (!left && !right) continue;
-        std::size_t first = right ? begin : end - 1, last = first;
-        bool manual = false;
-        for (auto k = begin; k < end; ++k) {
-          if (!pinned[k]) continue;
-          if (!manual) first = k;
-          last = k;
-          manual = true;
-        }
-        // Never move a pin or invent motion between identical manual pins.
-        auto between = [&](std::size_t k, std::uint32_t lo, double fraction) {
-          auto& row = resolved[k];
-          row.phase = lo + fraction;
-          row.op = {SampleOpKind::Between, lo, lo + 1, fraction};
-          row.reason = SampleReason::Refined;
-          out.recipes[k].held = false;
-        };
-        if (left) {
-          const double span = std::min(1.0, donor - resolved[begin - 1].phase);
-          for (auto k = begin; k < first; ++k)
-            between(k, donor - 1, 1.0 - span * (first - k) / (first - begin + 1));
-        }
-        if (right) {
-          const double span = std::min(1.0, resolved[end].phase - donor);
-          for (auto k = last + 1; k < end; ++k)
-            between(k, donor, span * (k - last) / (end - last));
-        }
-      }
-    }
+    spreadRepeats(inputs, out.shots, resolved, pinned, false);
+    for (std::size_t i = 0; i < nT; ++i)
+      if (resolved[i].op.kind == SampleOpKind::Between) out.recipes[i].held = false;
   }
   cp.tick();
   cp.rethrow();
@@ -372,6 +392,13 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   cp.tick();
   cp.rethrow();
   if (fractional) {
+    if (options.sampling == Sampling::RifeCuda) {
+      std::vector<bool> pinned(decisions.size());
+      for (std::size_t i = 0; i < decisions.size(); ++i)
+        pinned[i] = decisions[i].anchor || decisions[i].status == RowStatus::Manual ||
+                    (options.holdAfter && decisions[i].graph == *options.holdAfter);
+      spreadRepeats(inputs, inputs.shots, resolved, pinned, true);
+    }
     out.samples = stageSamples(inputs, resolved, sampleBackend(options.sampling),
                                hooks.rife, *hooks.reader, *hooks.identity, *hooks.slots, cancel,
                                [&](float f) { progress(Stage::Solving, solve + (0.99f - solve) * f); });

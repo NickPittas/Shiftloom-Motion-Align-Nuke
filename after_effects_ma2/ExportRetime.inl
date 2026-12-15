@@ -69,6 +69,8 @@ void exportRetime(PF_InData *in, const UiIdentity &ui) {
   var r=fx.addProperty(name);added=r.propertyIndex;
   r(1).setValue(2);r(4).setValue(rate);r(3).setValuesAtTimes(t,v);
   if(r(3).numKeys!==t.length)throw Error("Incomplete Source timing");
+  var timing=r(3),linear=KeyframeInterpolationType.LINEAR;
+  for(var k=1;k<=timing.numKeys;k++)timing.setInterpolationTypeAtKey(k,linear,linear);
   r.moveTo(idx);added=idx;
   fx(idx+1).enabled=false;
  }catch(e){if(added)fx(added).remove();throw e;}finally{app.endUndoGroup();}

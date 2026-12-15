@@ -189,11 +189,13 @@
         finish:function(error){
             if(!job)return;
             var old=job;
+            // ScriptUI must enable the tab strip before switching away from Motion Align.
+            busy(false);cancel.enabled=false;
             try{
-                if(!error&&old.id===3){var l=owner();tabs.selection=retime;readTiming(l,effect(l,rt));}
+                if(!error&&old.id===3){var l=owner();tabs.selection=2;readTiming(l,effect(l,rt));}
                 status.text=error||old.result||(old.id===3?"Retimer created":"Ready");
             }catch(e){status.text=e.toString();}
-            job=null;busy(false);cancel.enabled=false;meter.value=error?0:100;repaint();
+            job=null;meter.value=error?0:100;repaint();
         }
     };
     var targetList,targetOwner,graphLayer,repairLayer,repairRows;
