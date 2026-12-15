@@ -106,7 +106,15 @@
         if(!job||l.id!==job.layer||l.containingComp.id!==job.comp)throw Error("Layer selection changed. Read settings again.");
         return l;
     }
+    // No effect calls or frame reads here. A completed native action changes
+    // the project revision even when the selection and playhead stay put.
+    function stamp(){
+        var c=app.project.activeItem;
+        if(!(c instanceof CompItem)||c.selectedLayers.length!==1)return "none";
+        return c.id+":"+c.selectedLayers[0].id+":"+app.project.revision;
+    }
     var bridge=$.global.shiftloomDock={
+        stamp:function(){return job?"busy":stamp();},
         request:function(){
             if(!job||job.started)return "";
             try{owner();}catch(e){return "error:"+e.toString();}job.started=true;
@@ -139,7 +147,7 @@
                 state.message=job.result||(job.id===3?"Retimer created":"Ready");
             }catch(e){state.error=e.toString();}
             try{if(job.file.exists)job.file.remove();}catch(ignored){}
-            job=null;state.busy=false;state.cancelPath=null;notify(-1);
+            job=null;state.busy=false;state.cancelPath=null;state.stamp=stamp();notify(-1);
         },
         poll:function(){return encode(state);},
         call:function(action,tab,data){
@@ -150,7 +158,7 @@
                 var inspect=action==="inspect";
                 if(inspect)action="read";
                 var read=action==="read"||action==="connect";
-                if(read)state={tab:tab,rows:[]};
+                if(read)state={tab:tab,rows:[],stamp:stamp()};
                 if(inspect){
                     var comp=app.project.activeItem;
                     if(!(comp instanceof CompItem)||comp.selectedLayers.length!==1){
@@ -186,7 +194,7 @@
                 else if(action==="deleteKey")removeKey(l);
                 else throw Error("Unknown Shiftloom command.");
             }catch(e){state.error=e.toString();}
-            finally{if(undo)app.endUndoGroup();}
+            finally{if(undo)app.endUndoGroup();if(action!=="seek")state.stamp=stamp();}
             return encode(state);
         }
     };

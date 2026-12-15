@@ -3,6 +3,7 @@
 const $ = id => document.getElementById(id);
 const host = window.__adobe_cep__;
 const palette = ["#50dcca", "#79b4ff", "#ffb947", "#ff7587"];
+let checking = false, editing = false;
 let tab = 0, state = {}, points = [], start = 0, end = 1, locked = false;
 function message(text, error = false) {
   $("status").textContent = text;
@@ -158,6 +159,8 @@ function invoke(action,time){
         setTimeout(()=>host.evalScript(bridge+".poll()",reply),300);
         return;
       }
+      if (!data.error && action!=="seek" && action!=="storage")
+        editing=false;
       render(data,action);
     }catch(e){message("After Effects could not return the action result. "+String(raw).slice(0,160),true);}
     $("monitor").hidden=true;$("controls").disabled=false;$("cancel").disabled=false;locked=false;
@@ -169,7 +172,8 @@ document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.
 document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
   selectTab(Number(el.dataset.tab));invoke("inspect");
 });
-$("controls").onchange=visibility;
+$("controls").oninput=()=>{editing=true;};
+$("controls").onchange=()=>{editing=true;visibility();};
 $("cancel").onclick=()=>{
   if(!state.cancelPath||!window.cep||!window.cep.fs||window.cep.fs.writeFile(state.cancelPath,"cancel").err)
     return message("Press Escape in After Effects to cancel.",true);
@@ -196,5 +200,16 @@ if(host) {
     if(locked&&Number(e.data)>=0)progress(Number(e.data));
   });
   invoke("inspect");
+  const readyToRefresh=()=>!locked&&!editing&&!document.hidden&&state.stamp&&
+    !document.activeElement.matches("input,select");
+  setInterval(()=>{
+    if(checking||!readyToRefresh())return;
+    checking=true;
+    host.evalScript("$.global.shiftloomDock.stamp()",stamp=>{
+      checking=false;
+      if(readyToRefresh() && stamp!==state.stamp && /^(none|[0-9]+:[0-9]+:[0-9]+)$/.test(stamp))
+        invoke("inspect");
+    });
+  },1500);
 }
 })();
