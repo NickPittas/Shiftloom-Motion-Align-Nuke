@@ -1,8 +1,11 @@
 # Plug-in issues
 
 - [x] AE Motion Align dock read 100 saved frame decisions including 36 interpolated. Whole frames changed through Apply settings without toggling Effect Controls. Dock Analyse ran Follow Face with RIFE CUDA and produced a new generation. See build/storage-live/ae23/dock26-{read,apply,result}.png.
-- [ ] Verify the compact AE dock progress and cancellation in the changed build. First bridge run completed with a Windows unresponsive indication and progress below the panel edge.
-- [ ] Verify Frame Repair dock marker analysis, generation and saved decisions. Check RIFE donor spans, rate and evaluated timing through the dock.
+- [x] Motion Align in AE 2026 stayed responsive at 0, 2, 4 and 10 percent. A single dock Cancel click stopped analysis. Saved graph pixels matched before and after, 100 solved. See build/storage-live/ae23/dock28-{before,progress,cancelled}.png.
+- [ ] Frame Repair completed Generate with a brief unresponsive period before the queued-input fix. Check cancellation specifically in Frame Repair and check keyboard Escape separately.
+- [x] AE Frame Repair dock added a marker at 50, generated one RIFE CUDA repair and displayed the saved decision. RIFE Retimer wrote a 12.5 key and plotted constant 50% speed with zero speed keys. See build/storage-live/ae23/dock27-{repair,rife}.png and dock26-rife-key.png.
+- [x] AE Motion Align restored Analysed after reverting Whole frames. Reanalysis produced 64 direct, 36 interpolated and no uncertain frames. See build/storage-live/ae23/dock27-{whole-off,ma-final}.png.
+- [ ] Verify RIFE Retimer dock donor span editing and source fps changes separately.
 - [ ] AE thumbnail checkout on reopen requested 113x64, resulting in error 516 for the 1920x1088 Target.
 - [x] AE exported 100 keys from reopened aligned Source. Timing graph visible. Preview 50–66 stopped cleanly, PID 23880 sampled six times. Active cancellation still needs observation.
 - [x] AE Extend Source to Target verified in Kamino-3 AE 2026 with Follow Face RIFE CUDA. Saved manifest confirmed 89 Source frames at 24 fps, 100 Target frames and 100 outputs. Viewer frame 99 displayed at Full. See build/storage-live/ae23/short-31972-counts.txt.

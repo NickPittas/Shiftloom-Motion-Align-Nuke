@@ -31,11 +31,23 @@ bool progress(std::uint64_t done, std::uint64_t total) {
   if (now < nextUpdate) return false;
   nextUpdate = now + std::chrono::milliseconds(120);
   percent = std::max(percent, int(100.0 * std::min(done, total) / std::max<std::uint64_t>(1, total)));
-  const bool cancelled =
-      storage::script(context, "$.global.shiftloomDock.progress(" + std::to_string(percent) + ")") != "ok";
-  // A docked ScriptUI Panel lacks Window.update(). Only service pending
-  // paints here. Never dispatch project edits or arbitrary menu commands.
+  // An exclusively WM_PAINT-filtered peek leaves Win32's pending input
+  // unobserved, which can ghost AE during a long synchronous operation.
   MSG msg{};
+  PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE);
+  bool escape = false;
+  if (PeekMessageW(&msg, nullptr, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) &&
+      msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+    escape = PeekMessageW(&msg, nullptr, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE) != FALSE;
+  }
+  std::string args = std::to_string(percent);
+  // Hit-test Cancel in the dock without dispatching arbitrary project edits.
+  const bool click = PeekMessageW(&msg, nullptr, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_NOREMOVE) &&
+                     msg.message == WM_LBUTTONDOWN;
+  if (click) args += "," + std::to_string(msg.pt.x) + "," + std::to_string(msg.pt.y);
+  const bool cancelled = storage::script(context, "$.global.shiftloomDock.progress(" + args + ")") != "ok";
+  if (click && cancelled) PeekMessageW(&msg, nullptr, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE);
+  // Service repaints only. AE owns all other messages.
   for (int i = 0; i < 32 && PeekMessageW(&msg, nullptr, WM_PAINT, WM_PAINT, PM_REMOVE); ++i) {
     if (msg.message == WM_QUIT) {
       PostQuitMessage(static_cast<int>(msg.wParam));
@@ -45,7 +57,7 @@ bool progress(std::uint64_t done, std::uint64_t total) {
   }
   DWORD pid = 0;
   GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-  return cancelled || (pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_ESCAPE) & 0x8000));
+  return escape || cancelled || (pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_ESCAPE) & 0x8000));
 }
 template <class F>
 auto read(int index, F extract) {

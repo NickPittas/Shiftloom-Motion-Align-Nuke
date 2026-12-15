@@ -34,7 +34,12 @@
     }
     function btn(p,title,fn,primary){
         var b=p.add("button",undefined,title);b.preferredSize.height=25;
-        b.onClick=function(){run(fn);};
+        b.addEventListener("mousedown",function(e){
+            // Origin of the dock in the same screen units as the pointer.
+            var bounds=b.windowBounds;
+            if(bounds)origin=[e.screenX-e.clientX-bounds.left,e.screenY-e.clientY-bounds.top];
+        });
+        b.onClick=function(){try{run(fn);}finally{origin=null;}};
         b.onDraw=function(){
             var g=this.graphics,x=this.size.width,y=this.size.height,s=g.measureString(title,g.font);
             g.newPath();g.moveTo(4,0);g.lineTo(x-4,0);g.lineTo(x,4);g.lineTo(x,y-4);
@@ -114,7 +119,7 @@
         return found;
     }
     var head=w.add("group");head.orientation="stack";head.alignChildren=["fill","center"];
-    var job=null,serial=0,sourceName=label(head,"Selected layer",accent);
+    var origin=null,job=null,serial=0,sourceName=label(head,"Selected layer",accent);
     sourceName.alignment=["fill","top"];
     var monitor=line(head),meter=monitor.add("progressbar",undefined,0,100),cancel=monitor.add("button",undefined,"Cancel");
     meter.preferredSize=[200,10];cancel.enabled=false;
@@ -130,7 +135,7 @@
         if(job)throw Error("Another action is running.");
         var cmd=app.findMenuCommandId("Shiftloom Panel Action");
         if(!cmd)throw Error("Install Shiftloom Controls and restart After Effects.");
-        job={serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,index:f.propertyIndex,target:targetId||0,started:false,cancelled:false};
+        job={origin:origin,serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,index:f.propertyIndex,target:targetId||0,started:false,cancelled:false};
         busy(true);meter.value=0;cancel.enabled=id===2||id===5||id===6;
         status.text=id===6?"Generating repairs…":id===2||id===5?"Analysing…":"Loading…";
         try{app.executeCommand(cmd);app.scheduleTask("if($.global.shiftloomDock)$.global.shiftloomDock.timeout("+serial+")",4000,false);}
@@ -148,10 +153,15 @@
             return [job.id,job.comp,job.layer,job.index,job.target].join(",");
         },
         timeout:function(n){if(job&&job.serial===n&&!job.started)this.finish("AE did not receive the panel command.");},
-        progress:function(n){
+        progress:function(n,x,y){
+            if(job&&job.origin&&x!==undefined){
+                var r=cancel.windowBounds;
+                x-=job.origin[0];y-=job.origin[1];
+                if(r&&x>=r.left&&x<r.right&&y>=r.top&&y<r.bottom)job.cancelled=true;
+            }
             if(!job)return "cancel";
             meter.value=n;
-            status.text=(job.id===6?"Generating":"Analysing")+"   "+n+"%    ·    Esc to cancel";
+            status.text=job.cancelled?"Cancelling…":(job.id===6?"Generating":"Analysing")+"   "+n+"%    ·    Esc to cancel";
             repaint();
             return job.cancelled||ScriptUI.environment.keyboardState.keyName==="Escape"?"cancel":"ok";
         },
