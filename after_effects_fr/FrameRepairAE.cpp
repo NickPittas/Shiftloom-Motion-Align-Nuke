@@ -489,8 +489,7 @@ Transient readTransient(const PF_HandleSuite1* hs, PF_Handle h) {
   std::memcpy(&t, p, sizeof t);
   if (t.magic != kTransientMagic || t.valid == 0) {
     refuse(
-        "Frame Repair: the instance identity has not been captured yet. Open the Effect Controls panel so the Status row draws, "
-        "then press the button again.");
+        "Frame Repair could not identify this instance. Select its layer in the timeline.");
   }
   return t;
 }

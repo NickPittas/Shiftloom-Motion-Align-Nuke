@@ -13,7 +13,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
       exportRetime(in, ui);
       return;
     }
-    if (job.action == 2) {
+    if (job.action == 2 || job.action == 9) {
       SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
       SuiteRef<AEGP_LayerSuite9> layers(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
       SuiteRef<AEGP_EffectSuite5> effects(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
@@ -39,7 +39,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         requirePlainTarget(in->pica_basicP, target);
         ck(streams->AEGP_SetStreamValue(g_pluginId, st, &v), "Set Target layer");
       }
-      analyseNow(in, nullptr, ui);
+      analyseNow(in, nullptr, ui, job.action == 9);
     } else if (job.action != 1)
       refuse("Unknown Motion Align action.");
     auto text = stateTextForDraw(in);

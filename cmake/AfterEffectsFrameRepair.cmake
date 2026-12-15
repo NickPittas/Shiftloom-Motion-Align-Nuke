@@ -103,6 +103,5 @@ include(${CMAKE_CURRENT_LIST_DIR}/AfterEffectsResources.cmake)
 shiftloom_ae_set_output_dirs(ShiftloomFrameRepairAE "${_fr_ae_staging_dir}")
 shiftloom_ae_set_output_dirs(ShiftloomRetimeAE "${_fr_ae_staging_dir}")
 shiftloom_ae_stage_tools(ShiftloomFrameRepairAE "${_fr_ae_staging_dir}" rife_worker.py)
-configure_file("${PROJECT_SOURCE_DIR}/after_effects/Shiftloom.jsx"
-  "${CMAKE_BINARY_DIR}/staging/ScriptUI Panels/Shiftloom.jsx" COPYONLY)
+# The signed CEP extension is packaged separately from native modules.
 unset(_fr_ae_staging_dir)

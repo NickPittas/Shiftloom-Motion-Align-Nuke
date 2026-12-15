@@ -437,7 +437,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       }
     }
   }
-  if (request.settings.performance.sampling == Sampling::RifeCuda) {
+  {  // Timing correction is independent of the interpolation backend.
     spreadRepeats(inputs, out.shots, resolved, pinned, false);
     limitFastStalls(inputs, out.shots, targetQ, targetMask, cancel, resolved, pinned);
     for (std::size_t i = 0; i < nT; ++i)
@@ -491,7 +491,7 @@ void solvePerformance(const Request& request, Hooks& hooks, Analysis& out, const
   cp.tick();
   cp.rethrow();
   if (fractional) {
-    if (options.sampling == Sampling::RifeCuda) {
+    {  // Preserve the same protected and pinned rows on every backend.
       std::vector<bool> pinned(decisions.size());
       for (std::size_t i = 0; i < decisions.size(); ++i)
         pinned[i] = decisions[i].anchor || decisions[i].status == RowStatus::Manual ||

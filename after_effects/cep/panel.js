@@ -1,0 +1,196 @@
+"use strict";
+const $ = id => document.getElementById(id);
+const cep = window.__adobe_cep__;
+const palette = ["#50dcca", "#79b4ff", "#ffb947", "#ff7587"];
+let tab = 0, state = {}, points = [], start = 0, end = 1, locked = false;
+function message(text, error = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", error);
+}
+function options(id, entries, value) {
+  const box = $(id);
+  box.length = 0;
+  entries.forEach(([key, title]) => box.add(new Option(title, key)));
+  box.value = value;
+}
+function visibility() {
+  const follow = $("follow").checked;
+  $("priority").disabled = $("hold").disabled = !follow;
+  $("at").disabled = !follow || !$("hold").checked;
+  $("engine").disabled = tab === 0 && $("whole").checked;
+}
+function selectTab(index) {
+  tab = index;
+  document.querySelectorAll("[data-tabs]").forEach(el => el.hidden = !el.dataset.tabs.includes(String(tab)));
+  document.querySelectorAll("[data-tab]").forEach(el => el.setAttribute("aria-pressed", Number(el.dataset.tab) === tab));
+  const engines = tab === 0 ? ["Automatic","RIFE CPU","RIFE CUDA","Whole frames","FFmpeg"] : ["FFmpeg","RIFE CPU","RIFE CUDA"];
+  options("engine", engines.map((name,i) => [i+1,name]),3);
+  $("cutsLabel").textContent = tab === 0 ? "Detect cuts" : "Protect cuts";
+  $("title").textContent = ["Mapping","Repair markers","Timing"][tab];
+  $("legend").textContent = "";
+  const labels = [["Direct","Interpolated","Manual","Uncertain"],["Repaired","", "Marker","Unresolved"],["Direct","Interpolated","Repair"]];
+  labels[tab].forEach(text => {
+    const span = document.createElement("span");
+    span.textContent = text;
+    span.hidden = !text;
+    $("legend").appendChild(span);
+  });
+  visibility();
+}
+function draw() {
+  const canvas = $("graph"), w = canvas.clientWidth, h = canvas.clientHeight;
+  const dpi = window.devicePixelRatio || 1;
+  canvas.width = w*dpi; canvas.height = h*dpi;
+  const g = canvas.getContext("2d");
+  g.scale(dpi,dpi);
+  let min = Infinity, max = -Infinity;
+  start = state.start || 0; end = state.end || 1;
+  for (const [t,v] of points) {
+    min = Math.min(min,v); max = Math.max(max,v);
+    start = Math.min(t,start); end = Math.max(t,end);
+  }
+  const x = t => 6+(w-12)*(t-start)/Math.max(1e-8,end-start);
+  const y = v => 8+(h-54)*(max-v)/Math.max(1,max-min);
+  g.fillStyle = "#273139";
+  for (let k=0;k<5;k++) g.fillRect(6,8+k*(h-54)/4,w-12,1);
+  if (!state.fd) return;
+  g.font = "11px Segoe UI";g.fillStyle = "#a3b2be";
+  for(let i=0;i<5;i++){
+    const t=start+(end-start)*i/4;
+    g.textAlign=i===0?"left":i===4?"right":"center";
+    g.fillText(Math.round(t/state.fd), x(t),h-3);
+  }
+  let last;
+  for (const point of points) {
+    const [t,v,kind] = point;
+    g.fillStyle = g.strokeStyle = palette[kind];
+    if (last && tab!==1) {
+      g.lineWidth=1.6;g.beginPath();g.moveTo(x(last[0]),y(last[1]));g.lineTo(x(t),y(v));g.stroke();
+    }
+    const size = tab===1?6:3;
+    g.fillRect(x(t)-size/2,y(v)-size/2,size,size);
+    g.fillRect(x(t)-1,h-34,2,14);
+    last = point;
+  }
+  if(state.time>=start && state.time<=end){
+    const u=x(state.time);
+    g.fillStyle="#eff8ff";g.fillRect(u,2,1,h-19);
+    g.beginPath();g.moveTo(u-5,0);g.lineTo(u+5,0);g.lineTo(u,7);g.fill();
+  }
+}
+function sample(t, commit) {
+  if(!state.fd)return;
+  const nearest=points.reduce((best,p)=>!best||Math.abs(p[0]-t)<Math.abs(best[0]-t)?p:best,null);
+  let text="Frame "+Math.round(t/state.fd);
+  if(nearest&&Math.abs(nearest[0]-t)<=state.fd){
+    const [,v,kind,target]=nearest;
+    if(tab===1) text+="   ·   "+["Repaired","","Marker","Unresolved"][kind];
+    else {
+      text+=(target!==undefined?"   ·   Target "+target:"")+"   →   Source "+Number(v.toFixed(4));
+      if(commit&&tab===0){$("pinTarget").value=target;$("pinSource").value=Math.round(v);}
+      if(commit&&tab===2)$("position").value=Number(v.toFixed(6));
+    }
+  }
+  $("sample").textContent=text;
+}
+function render(data,action) {
+  state=data;
+  if(data.tab!==undefined&&data.tab!==tab)selectTab(data.tab);
+  $("layer").textContent=data.name||"Select a footage layer";
+  if(action!=="seek" && data.name) {
+    if(data.targets) options("target",[[0,"Choose Target"],...data.targets],data.target);
+    for(const id of ["engine","priority","at","speed","position","fps","left","right"])
+      if(data[id]!==undefined)$(id).value=data[id];
+    for(const id of ["cuts","whole","follow","hold"])$(id).checked=!!data[id];
+    $("pins").textContent=(data.pins||[]).map(([a,b])=>a+" → "+b).join("    ·    ")||"No manual matches";
+    visibility();
+  }
+  points=data.rows||[];
+  if(tab===1){
+    const markers=data.markers||[];
+    $("count").textContent=markers.length+" marked · "+points.length+" saved";
+    points=markers.map(t=>[t,0,2]).concat(points.map(([t,ok])=>[t,1,ok?0:3]));
+  }else if(tab===0){
+    $("count").textContent=points.length+" saved · "+points.filter(p=>p[2]===1).length+" interpolated";
+  }else $("count").textContent=data.mode?["Speed","Source frame","Repair spans"][data.mode-1]+" · "+data.keys+" keys":"";
+  draw();
+  $("sample").textContent="Read settings to load frames";
+  sample(data.time,action==="seek");
+  message(data.error||data.message||"Ready",!!data.error);
+}
+function number(id){
+  const field=$(id);
+  if(!field.value.trim()||!Number.isFinite(Number(field.value))||Math.abs(Number(field.value))>1000000)
+    throw Error("Enter a valid number for "+field.parentElement.textContent.trim()+".");
+  return Number(field.value);
+}
+function progress(n){
+  $("monitor").hidden=false;
+  $("percent").textContent=n+"%";
+  $("monitor").querySelector("progress").value=n;
+}
+function invoke(action,time){
+  if(locked)return;
+  if(!cep)return message("Open Shiftloom in After Effects.",true);
+  const input={time};
+  try{
+    if(["analyse","retime","apply","generate","extend"].includes(action)){
+      input.target=number("target"); input.engine=number("engine");input.priority=number("priority");
+      for(const id of ["follow","cuts","whole","hold"])input[id]=$(id).checked;
+      if(tab===0&&input.follow&&input.hold)input.at=number("at");
+    }
+    if(action==="pin"||action==="unpin"){
+      input.pinTarget=number("pinTarget");
+      if(action==="pin")input.pinSource=number("pinSource");
+    }
+    if(action==="span"){input.left=number("left");input.right=number("right");}
+    if(["speed","fps","key"].includes(action))input.value=number(action==="key"?"position":action);
+  }catch(e){return message(e.message,true);}
+  locked=true;$("controls").disabled=true;
+  const bridge="$.global.shiftloomDock";
+  function reply(raw){
+    try{
+      const data=JSON.parse(raw);
+      if(data.busy){
+        state.cancelPath=data.cancelPath;
+        progress(data.percent);message(data.message+"   ·   Esc to cancel");
+        setTimeout(()=>cep.evalScript(bridge+".poll()",reply),300);
+        return;
+      }
+      render(data,action);
+    }catch(e){message("After Effects could not return the action result. "+String(raw).slice(0,160),true);}
+    $("monitor").hidden=true;$("controls").disabled=false;$("cancel").disabled=false;locked=false;
+  }
+  // All arguments are fixed command names, bounded numbers and booleans.
+  cep.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);
+}
+document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.dataset.action));
+document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
+  selectTab(Number(el.dataset.tab));invoke("read");
+});
+$("controls").onchange=visibility;
+$("cancel").onclick=()=>{
+  if(!state.cancelPath||!window.cep||!window.cep.fs||window.cep.fs.writeFile(state.cancelPath,"cancel").err)
+    return message("Press Escape in After Effects to cancel.",true);
+  $("cancel").disabled=true;message("Cancelling…");
+};
+const graph=$("graph");
+function graphTime(event){
+  const rect=graph.getBoundingClientRect();
+  return start+(end-start)*Math.max(0,Math.min(1,(event.clientX-rect.left-6)/(rect.width-12)));
+}
+graph.onmousemove=e=>sample(graphTime(e),false);
+graph.onmouseleave=()=>sample(state.time,false);
+graph.onclick=e=>{if(state.fd)invoke("seek",graphTime(e));};
+graph.onkeydown=e=>{
+  if(!state.fd||!["ArrowLeft","ArrowRight"].includes(e.key))return;
+  e.preventDefault();invoke("seek",state.time+(e.key==="ArrowLeft"?-state.fd:state.fd));
+};
+window.onresize=draw;
+selectTab(0);draw();
+if(cep) {
+  cep.addEventListener("com.shiftloom.ae.progress",e=>{
+    if(locked&&Number(e.data)>=0)progress(Number(e.data));
+  });
+  invoke("read");
+}

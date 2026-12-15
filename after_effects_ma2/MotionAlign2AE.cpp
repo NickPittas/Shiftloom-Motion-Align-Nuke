@@ -736,6 +736,23 @@ store::Edits editsOf(const Options& o) {
   return e;
 }
 
+bool engineOnly(const store::Manifest& m, const Options& o) {
+  if (m.kind != store::Kind::MotionAlign || o.keepWhole) return false;
+  const auto fractional = [](A_long id) {
+    return id == ma2::kSamplingRifeCpu || id == ma2::kSamplingRifeCuda || id == ma2::kSamplingFfmpeg;
+  };
+  if (!fractional(o.sampling)) return false;
+  for (const auto& setting : m.snapshot.settings) {
+    if (setting.first != "sampling" || setting.second.size() != 1) continue;
+    Options prior = o;
+    prior.sampling = setting.second[0] - '0';
+    if (!fractional(prior.sampling) || prior.sampling == o.sampling) return false;
+    const auto pending = store::pendingChanges(m, settingsOf(prior), editsOf(o));
+    return !pending.settings && !pending.edits;
+  }
+  return false;
+}
+
 // ======================================================================================================================
 // C2. Drawn Status and Results folder rows (read-only custom UI, Effect Controls window). Drawn only in
 //     PF_Cmd_EVENT / PF_Event_DRAW, following the FrameRepairAE.cpp M2 pattern (SDK 27, Windows compile-passing).
@@ -872,7 +889,8 @@ SurfaceText surfaceText(PF_InData* in) {
     }
     const Options o = drawOptions(in);
     const store::Pending p = store::pendingChanges(m, settingsOf(o), editsOf(o));
-    if (p.edits || p.settings) detail += ". Changed since Analyse: Analyse again";
+    if (engineOnly(m, o)) r.status = "Engine changed. Use Render timing in the dock or Analyse here to reuse timing";
+    else if (p.edits || p.settings) detail += ". Changed since Analyse: Analyse again";
     r.status += ". " + detail;
   } catch (const store::StoreError& e) {
     r.status = e.what();  // a named store error (damaged or newer manifest) replaces the state label
@@ -1819,7 +1837,7 @@ struct AnalyseOutcome {
   bool uncertain = false;
 };
 
-AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity& ui) {
+AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity& ui, bool timingOnly = false) {
   const Options opt = params ? readOptions(params) : drawOptions(in);
   if (in->downsample_x.num != in->downsample_x.den || in->downsample_y.num != in->downsample_y.den)
     refuse("the composition is not at Full resolution; set Resolution to Full before Analyse (the analysis needs native pixels)");
@@ -2043,11 +2061,121 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   hooks.callerCheckpoint = pollCancel;
 
   perf::Analysis analysis;
-  perf::Failure failure;
-  const perf::Status status = perf::analyse(request, hooks, analysis, failure);
-  if (failure.workerExitUnconfirmed) refuse(failure.message);
-  if (cancelFlag.load() || status == perf::Status::Cancelled) throw Aborted();
-  if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the analysis failed") : failure.message);
+  // Load the verified timing payload before writing any new slots. A missing or
+  // stale generation must still be recoverable through a fresh Analyse.
+  const auto reusableTiming = [&]() -> bool {
+    if (!request.sampleFast) return false;
+    const auto text = stateTextForDraw(in);
+    if (text.empty()) return false;
+    try {
+      const auto m = store::parseManifest(text);
+      if (!engineOnly(m, opt) || m.inputs.size() != targetT.rows.size() + sourceT.rows.size()) return false;
+      for (const auto& ir : m.inputs) {
+        const auto& k = ir.key;
+        if (k.view != "main" || (k.role != store::Role::Target && k.role != store::Role::Source)) return false;
+        const auto& rt = k.role == store::Role::Target ? tg : sg;
+        if (k.frame < rt.k0 || k.frame >= rt.k0 + rt.n || !identity.expected.emplace(k, ir.digest).second)
+          return false;
+        identity.metas.emplace(k, frameMeta(rt, k.frame));
+      }
+      const auto saved = store::verifyForRender(m, tg.k0, "main", false,
+        [&](const store::InputKey& k, store::FrameConsumer& c) {
+          perf::Picture pic;
+          std::string err;
+          const auto role = k.role == store::Role::Target ? perf::Role::Target : perf::Role::Source;
+          if (!reader.read(role, k.frame, pic, err)) {
+            if (cancelFlag.load()) throw Aborted();
+            refuse(err);
+          }
+          c.image(identity.metas.at(k));
+          feedPicture(c, pic);
+        });
+      std::string err;
+      if (saved.files.empty() ||
+          !perf::parseAnalysis(std::string(saved.files[0].begin(), saved.files[0].end()), analysis, err) ||
+          !analysis.sampled || analysis.targetStart != tg.k0 || analysis.targetFps != targetT.fps ||
+          analysis.sourceRate != sourceT.fps || analysis.targetWidth != targetT.formatWidth ||
+          analysis.targetHeight != targetT.formatHeight || analysis.sourceWidth != sourceT.formatWidth ||
+          analysis.sourceHeight != sourceT.formatHeight || analysis.recipes.size() != targetT.rows.size() ||
+          analysis.donorFrames.size() != sourceT.rows.size() ||
+          analysis.donorNative.size() != analysis.donorFrames.size() ||
+          analysis.samples.veto.size() != analysis.donorFrames.size() ||
+          analysis.samples.rows.size() != analysis.recipes.size()) return false;
+      for (std::size_t i=0; i<analysis.donorFrames.size(); ++i)
+        if (analysis.donorFrames[i] != sourceT.rows[i].ordinal) return false;
+      for (std::size_t i=0; i<analysis.recipes.size(); ++i)
+        if (analysis.recipes[i].targetFrame != targetT.rows[i].ordinal) return false;
+    } catch (const store::StoreError&) {
+      if (cancelFlag.load()) throw Aborted();
+      return false;
+    }
+    // Validate every input, including frames that aren't interpolation donors.
+    // Publication independently checks the same digests again before activation.
+    for (const auto& item : identity.expected) {
+      pollCancel();
+      if (cancelFlag.load()) throw Aborted();
+      const auto& k = item.first;
+      const auto role = k.role == store::Role::Target ? perf::Role::Target : perf::Role::Source;
+      perf::Picture pic;
+      std::string err;
+      if (!reader.read(role, k.frame, pic, err)) {
+        if (cancelFlag.load()) throw Aborted();
+        refuse(err);
+      }
+      if (!identity.verify(role, k.frame, pic)) return false;
+    }
+    return true;
+  };
+
+  if (reusableTiming()) {
+    if (direct) request.verifyDirectSource();
+    perf::Inputs inputs;
+    inputs.targetCount = analysis.recipes.size();
+    inputs.coverage.frames = analysis.donorFrames;
+    inputs.coverage.native = analysis.donorNative;
+    inputs.coverage.rate = analysis.sourceRate;
+    inputs.sourceVeto = analysis.samples.veto;
+    std::vector<perf::ResolvedSample> rows;
+    for (const auto& row : analysis.samples.rows) {
+      perf::ResolvedSample sample;
+      std::memcpy(&sample.phase, &row.phaseBits, sizeof sample.phase);
+      sample.reason = row.reason;
+      sample.protect = row.protect;
+      sample.constrained = row.constrained;
+      sample.op.kind = row.op;
+      sample.op.a = row.index;
+      if (row.op == perf::SampleOpKind::Between) {
+        const auto& slot = analysis.samples.slots.at(row.index);
+        sample.op.a = slot.lo;
+        sample.op.b = slot.hi;
+        std::memcpy(&sample.op.fraction, &slot.fractionBits, sizeof sample.op.fraction);
+      }
+      rows.push_back(sample);
+    }
+    const auto mode = request.settings.performance.sampling;
+    analysis.settings.performance.sampling = mode;
+    try {
+      analysis.samples = perf::stageSamples(inputs, rows, perf::sampleBackend(mode), hooks.rife,
+        reader, identity, slots, hooks.cancelled, [&](float f) {
+          hooks.progress(perf::Stage::Solving, f);
+          pollCancel();
+        });
+    } catch (const perf::Error& e) {
+      if (e.status == perf::Status::Cancelled) throw Aborted();
+      refuse(e.what());
+    }
+    if (direct) request.verifyDirectSource();
+  } else {
+    if (timingOnly) refuse("Choose another interpolation engine with the same footage and timing settings. If timing changed, use Analyse.");
+    identity.expected.clear();
+    identity.metas.clear();
+    analysis = perf::Analysis{};
+    perf::Failure failure;
+    const perf::Status status = perf::analyse(request, hooks, analysis, failure);
+    if (failure.workerExitUnconfirmed) refuse(failure.message);
+    if (cancelFlag.load() || status == perf::Status::Cancelled) throw Aborted();
+    if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the analysis failed") : failure.message);
+  }
   // The engine ran synchronously on this thread; refresh cancellation before serialization and any publication
   // work start. A user cancellation caches and returns normally; a genuine dialog failure throws by name.
   pollCancel();

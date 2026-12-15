@@ -1,5 +1,9 @@
 # Plug-in issues
 
+- [ ] Verify Motion Align engine changes in AE. Compare all exported keys after Render timing with Fast and Follow. Confirm a changed input prevents timing-only regeneration and cancellation retains the prior mapping.
+- [ ] Verify the signed CEP dock and native Analyse and Generate with the dock closed in AE. Kamino-3 focus failure prevented interactive verification. Private session and temporary registration cleaned up.
+- [ ] Verify the Windows GUI installer, standalone checker, upgrade from ScriptUI and rollback on a clean Windows desktop. Bundled FFmpeg ran the interpolation filter on Windows with only System32 on PATH.
+
 - [ ] AE 26.3 Analyse returned “AEGP Stream Suite”. Switched common actions to Suite 6 and kept Suite 7 optional for Motion Align Target stage checks. Windows build and installer payload verified. Confirm Frame Repair and plain Target Motion Align in AE 26.3.
 
 - [x] Windows installer discovery. Local Mono checks passed for 26.x and 27.x executable metadata, explicit custom folders, version selection and cancel, unsupported version rejection and missing-installation browse. Native Windows setup and AE analysis with this build remain unverified.

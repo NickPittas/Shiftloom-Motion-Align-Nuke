@@ -6,6 +6,12 @@
 #include <cmath>
 #include <string>
 #include <thread>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "framerepair/Process.h"
 
@@ -28,13 +34,32 @@ float unit(float v) { return std::fmin(std::fmax(v, 0.0f), 1.0f); }  // NaN -> 0
 Error engine(const std::string& message) { return Error(ErrorKind::Engine, message); }
 Error cancelledError() { return Error(ErrorKind::Cancelled, "cancelled"); }
 
+std::filesystem::path executable() {
+#ifdef _WIN32
+  // Resolve beside the loaded plug-in, independent of AE's inherited PATH.
+  HMODULE module = nullptr;
+  if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&executable), &module)) {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+    if (n && n < path.size()) {
+      path.resize(n);
+      const auto bundled = std::filesystem::path(path).parent_path() / L"tools" / L"ffmpeg.exe";
+      std::error_code ec;
+      if (bundled.is_absolute() && std::filesystem::is_regular_file(bundled, ec)) return bundled;
+    }
+  }
+#endif
+  return "ffmpeg";
+}
+
 std::unique_ptr<ChildProcess> start(const std::vector<std::string>& args, bool wantInput) {
   ChildProcess::Options options;
   options.wantStdin = wantInput;
   try {
-    return ChildProcess::spawn("ffmpeg", args, options);
+    return ChildProcess::spawn(executable(), args, options);
   } catch (const SpawnError& e) {
-    if (e.notFound()) throw engine("FFmpeg was not found on this system's PATH; install FFmpeg to repair duplicates");
+    if (e.notFound()) throw engine("FFmpeg is missing. Reinstall Shiftloom or add FFmpeg to PATH and restart the host.");
     throw engine(std::string("FFmpeg could not be started: ") + e.what());
   }
 }

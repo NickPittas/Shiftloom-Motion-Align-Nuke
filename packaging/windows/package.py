@@ -33,15 +33,26 @@ def pack(group):
 if __name__ == '__main__':
     p = argparse.ArgumentParser()
     p.add_argument('output', type=Path)
+    p.add_argument('--extension', type=Path, required=True)
+    p.add_argument('--ffmpeg-build', type=Path, required=True)
     p.add_argument('--support', type=Path, required=True)
     p.add_argument('--data', type=Path, required=True)
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     plugins = args.support / 'Plug-ins/Shiftloom'
     app = [(plugins / n, 'plugins/'+n) for n in ('ShiftloomControls.aex','ShiftloomFrameRepairAE.aex','ShiftloomMotionAlign2AE.aex','ShiftloomRetimeAE.aex','rife_worker.py')]
-    app.append((args.support / 'Scripts/ScriptUI Panels/Shiftloom.jsx','Shiftloom.jsx'))
+    with zipfile.ZipFile(args.extension) as panel:
+        for entry in ['CSXS/manifest.xml','META-INF/signatures.xml','index.html','host/bridge.jsx','panel.js','panel.css']:
+            panel.getinfo(entry)
+    app.append((args.extension,'Shiftloom.zxp'))
     for sub in ('tools','runtime'):
         app.extend(files(plugins/sub, 'plugins/'+sub))
+    app = [(path, key) for path,key in app if key != 'plugins/tools/ffmpeg.exe' and not key.startswith('plugins/tools/ffmpeg-source/')]
+    root = args.ffmpeg_build
+    app.extend([(root/'ffmpeg-8.0.1/ffmpeg.exe', 'plugins/tools/ffmpeg.exe'),
+                (root/'ffmpeg-8.0.1/COPYING.LGPLv2.1', 'plugins/tools/ffmpeg-source/COPYING.LGPLv2.1'),
+                (root/'ffmpeg-8.0.1.tar.xz', 'plugins/tools/ffmpeg-source/ffmpeg-8.0.1.tar.xz'),
+                (Path(__file__).with_name('build-ffmpeg.sh'), 'plugins/tools/ffmpeg-source/build-ffmpeg.sh')])
     groups = [('ae2026-effects.zip', app)]
     runtime = args.data / 'runtime'
     items = list(files(args.data/'cpython/cpython-3.12.9-windows-x86_64-none','runtime/cpython'))

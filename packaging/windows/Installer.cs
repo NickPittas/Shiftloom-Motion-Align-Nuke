@@ -102,6 +102,9 @@ class Installer {
     static readonly string id = DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,8);
     static string mirror, stage, backup;
     static bool quiet;
+    static Wizard wizard;
+    static readonly string panel = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFilesX86),
+        "Adobe","CEP","extensions","com.shiftloom.ae");
     static readonly Stack<Action> undo = new Stack<Action>();
     static void CheckClosed() {
         foreach (var name in new[]{"AfterFX","aerender","aerendercore"})
@@ -112,13 +115,13 @@ class Installer {
     static void Report(string format,params object[] args) {
         string line=args.Length==0?format:String.Format(format,args);
         lock(logLock) {
-            try { Console.WriteLine(line); } catch(IOException) {}
+
             if(log!=null) try { File.AppendAllText(log,line+Environment.NewLine); }
             catch(IOException) { log=null; }
             catch(UnauthorizedAccessException) { log=null; }
         }
     }
-    static void Step(string text) { step=text; Report(text); }
+    static void Step(string text) { step=text; Report(text); if(wizard!=null) wizard.UpdateStep(text,-1); }
     static void Run(string program,string args,string cwd) {
         var info = new ProcessStartInfo(program,args){UseShellExecute=false,WorkingDirectory=cwd,
             RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
@@ -144,7 +147,10 @@ class Installer {
         foreach(var name in new[]{"ShiftloomControls.aex","ShiftloomFrameRepairAE.aex","ShiftloomMotionAlign2AE.aex",
             "ShiftloomRetimeAE.aex","rife_worker.py","tools/rife_worker.py","tools/motion_align_face.py","tools/motion-align-face-lock.txt"})
             Require(Path.Combine(plugins,name));
-        Require(Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx"));
+        foreach(var name in new[]{"CSXS/manifest.xml","META-INF/signatures.xml","index.html","panel.css","panel.js","host/bridge.jsx"})
+            Require(Path.Combine(panel,name));
+        Step("Checking bundled FFmpeg interpolation");
+        Run(Path.Combine(plugins,"tools","ffmpeg.exe"),"-hide_banner -loglevel error -h filter=minterpolate",plugins);
         if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("SHIFTLOOM_PLUGIN_RUNTIME")))
             throw new Exception("A custom SHIFTLOOM_PLUGIN_RUNTIME overrides the installed runtime.");
         var runtime=Path.Combine(root,"runtime");
@@ -202,7 +208,24 @@ class Installer {
         ServicePointManager.SecurityProtocol=SecurityProtocolType.SystemDefault;
         using(var client=new WebClient()) {
             client.Headers[HttpRequestHeader.UserAgent]="Shiftloom-Installer";
-            try {client.DownloadFile(url+name,tmp);}
+            try {
+                using(var input=client.OpenRead(url+name))
+                using(var output=File.Create(tmp)) {
+                    var buffer=new byte[131072];
+                    int n,last=-1; long received=0;
+                    while((n=input.Read(buffer,0,buffer.Length))>0) {
+                        output.Write(buffer,0,n);
+                        received+=n;
+                        if(received>bytes) throw new InvalidDataException("Unexpected download size for "+name);
+                        int percent=(int)(100*received/bytes);
+                        if(wizard!=null && last!=percent) {
+                            last=percent;
+                            wizard.UpdateStep("Downloading "+name+"   "+percent+"%"+Environment.NewLine+
+                                (received/1048576)+" of "+(bytes/1048576)+" MB",percent);
+                        }
+                    }
+                }
+            }
             catch(WebException e) {
                 string curl=Path.Combine(Environment.SystemDirectory,"curl.exe");
                 if(mirror!=null || !File.Exists(curl))
@@ -280,7 +303,22 @@ class Installer {
         CheckClosed();
         Step("Installing effects and panel. Previous files go to "+appBackup);
         Swap("plugins",Path.Combine(support,"Plug-ins","Shiftloom"),appBackup,appStage);
-        Swap("Shiftloom.jsx",Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx"),appBackup,appStage);
+        var oldPanel=Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx");
+        if(File.Exists(oldPanel)) Move(oldPanel,Path.Combine(appBackup,"Shiftloom.jsx"));
+        Step("Installing the signed Shiftloom extension");
+        var cepBackup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFilesX86),"Shiftloom","Backups",id);
+        var cepStage=Path.Combine(cepBackup,"staging");
+        Directory.CreateDirectory(cepStage);
+        try {
+            var extension=Path.Combine(cepStage,"extension");
+            System.IO.Compression.ZipFile.ExtractToDirectory(Path.Combine(appStage,"Shiftloom.zxp"),extension);
+            Require(Path.Combine(extension,"META-INF","signatures.xml"));
+            Require(Path.Combine(extension,"CSXS","manifest.xml"));
+            Swap("extension",panel,cepBackup,cepStage);
+            File.Delete(Path.Combine(appStage,"Shiftloom.zxp"));
+        } finally {
+            try {Directory.Delete(cepStage,true);} catch(Exception) {Report("Retained staging folder: "+cepStage);}
+        }
         Verify();
         undo.Clear();
     }
@@ -290,6 +328,7 @@ class Installer {
 #else
         bool checkOnly=false;
 #endif
+        Application.EnableVisualStyles();
         log=Path.Combine(Path.GetTempPath(),"Shiftloom-AE-"+id+".log");
         Report("Windows account: "+Environment.UserName+"  Runtime: "+root+"  Release: "+Tag);
         Report("Log: "+log);
@@ -308,6 +347,8 @@ class Installer {
             Step("Locating After Effects");
             if(!SelectHost(requested)) return 2;
             Report("After Effects "+version+" folder: "+support);
+            Action perform=delegate {
+                try {
             bool first;
             using(var m=new Mutex(true,@"Global\Shiftloom-AE2026-Setup",out first)) {
                 if(!first) throw new Exception("Another Shiftloom installer is running.");
@@ -324,9 +365,18 @@ class Installer {
             if(appStage!=null && appStage!=stage) try { Directory.Delete(appStage); } catch(Exception) { Report("Staging folder retained at "+appStage); }
             if(stage!=null) try { Directory.Delete(stage,true); } catch(Exception) { Report("Empty staging folders retained at "+stage); }
             string done="After Effects "+version+"\n"+support+"\n\n"+(checkOnly?"Installation checks passed.":"Installation complete.")+
-                "\n\nEffects and panel files found.\nBundled Python 3.12.9 and Face model loaded.\nRIFE CUDA interpolated a frame.\n\nOpen Window > Shiftloom.jsx in After Effects. Analysis inside AE has not been tested by Setup.";
-            if(!quiet) MessageBox.Show(done+"\n\nLog: "+log,Title,MessageBoxButtons.OK,MessageBoxIcon.Information);
+                "\n\nEffects and panel files found.\nBundled Python 3.12.9 and Face model loaded.\nRIFE CUDA interpolated a frame.\n\nOpen Window > Extensions > Shiftloom in After Effects. Analysis inside AE has not been tested by Setup.";
+
             Report(done);
+                } catch(Exception e) {
+                    Report(step+" - "+e.Message);
+                    throw new Exception(step+Environment.NewLine+e.Message,e);
+                }
+            };
+            if(!quiet) {
+                using(wizard=new Wizard(checkOnly,version,support,log,perform))return wizard.RunWizard();
+            }
+            perform();
             return 0;
         } catch(Exception e) {
             Report(e.Message);

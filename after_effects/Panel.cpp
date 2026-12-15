@@ -54,7 +54,7 @@ void invoke() {
   ShiftloomAction job;
   if (std::sscanf(request.c_str(), "%d,%d,%d,%d,%d", &job.action, &job.comp, &job.layer, &job.index, &job.target) !=
           5 ||
-      job.index < 1 || job.action < 1 || job.action > 8)
+      job.index < 1 || job.action < 1 || job.action > 9)
     throw std::runtime_error("Select one Shiftloom layer.");
   Suite<AEGP_ItemSuite9> items(kAEGPItemSuite, kAEGPItemSuiteVersion9);
   Suite<AEGP_CompSuite13> comps(kAEGPCompSuite, kAEGPCompSuiteVersion13);
@@ -100,7 +100,7 @@ void invoke() {
   char name[AEGP_MAX_EFFECT_MATCH_NAME_SIZE]{};
   check(effects->AEGP_GetInstalledKeyFromLayerEffect(job.effect, &key));
   check(effects->AEGP_GetEffectMatchName(key, name));
-  bool repair = job.action >= 5;
+  bool repair = job.action >= 5 && job.action <= 8;
   if (std::strcmp(name, repair ? "Shiftloom Frame Repair" : "Shiftloom Motion Align 2"))
     throw std::runtime_error("The selected effect has changed.");
   AEGP_StreamRefH st = nullptr;

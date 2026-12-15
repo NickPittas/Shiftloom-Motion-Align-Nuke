@@ -23,7 +23,30 @@ ShiftloomAction buttonOwner(PF_InData* in, const char* match, int parameter) {
   if (!layers || !comps || !items || !effects || !streams) refuse("AE effect services unavailable.");
   AEGP_LayerH layer=nullptr;
   ck(layers->AEGP_GetActiveLayer(&layer),"Find active Source");
-  if (!layer) refuse("Select just the Source layer in the timeline and try again.");
+  // Effect Controls may have focus before a draw and without an active
+  // timeline layer. Resolve the comp selection, then verify the exact effect
+  // via its sequence handle below. Never choose the first of several layers.
+  if (!layer) {
+    SuiteRef<AEGP_CollectionSuite2> selection(in->pica_basicP, kAEGPCollectionSuite, kAEGPCollectionSuiteVersion2);
+    AEGP_ItemH activeItem = nullptr;
+    AEGP_CompH activeComp = nullptr;
+    ck(items->AEGP_GetActiveItem(&activeItem), "Find active composition");
+    if (!selection || !activeItem || comps->AEGP_GetCompFromItem(activeItem, &activeComp) || !activeComp)
+      refuse("Select the layer containing this effect in the timeline.");
+    AEGP_Collection2H selected = nullptr;
+    ck(comps->AEGP_GetNewCollectionFromCompSelection(g_pluginId, activeComp, &selected), "Read timeline selection");
+    Defer disposeSelection([&] { selection->AEGP_DisposeCollection(selected); });
+    A_u_long size = 0;
+    ck(selection->AEGP_GetCollectionNumItems(selected, &size), "Count selected items");
+    for (A_u_long i = 0; i < size; ++i) {
+      AEGP_CollectionItemV2 entry{};
+      ck(selection->AEGP_GetCollectionItemByIndex(selected, i, &entry), "Read selected item");
+      if (entry.type != AEGP_CollectionItemType_LAYER) continue;
+      if (layer && layer != entry.u.layer.layerH) refuse("Select one Source layer.");
+      layer = entry.u.layer.layerH;
+    }
+    if (!layer) refuse("Select the layer containing this effect in the timeline.");
+  }
   AEGP_CompH comp=nullptr;
   AEGP_ItemH item=nullptr;
   A_long cid=0, count=0;
