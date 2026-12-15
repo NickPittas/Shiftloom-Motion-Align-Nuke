@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [ ] AE Frame Repair on offset, trimmed layers. Layer 65 of the 25 fps Novibet edit reported 35 repeats from 36 samples and added no markers. Verify the layer-time checkout with a nonzero start and a trimmed interval before release. See build/shot9/current45-after.png.
+
 - [x] AE Frame Repair composition repeats and off-marker Generate on shots 7 and 9 (24 fps in 25 fps). Kamino-3 AE 2026, b9ac8da4, Frame Repair 1EF3739A, Controls 337CB86C, JSX 975D44FC. Shot 7 detected 4 repeats in 93 ticks. Shot 9 detected 5 in 102 ticks, one detection only. Both generated at unmarked frame 10 with RIFE CUDA and read back 4 repaired, 0 unresolved each. See build/shot9/cadence44-shot{7,9}-{markers,unmarked,read}.png.
 - [ ] Verify remaining AE mixed-rate combinations including 25 to 30 and dropped-frame controls. No duplicate should be inferred solely from frame rates.
 

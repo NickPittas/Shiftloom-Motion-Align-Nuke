@@ -594,7 +594,7 @@ Instance reacquireInstance(Suites& s, const Transient& t) {
 
 // ======================================================================================================================
 // F. Evaluate the parent composition grid. SmartFX and layer markers use layer time,
-// while AEGP render requests use composition time. Saved v2 jobs retain source timing.
+// as do upstream effect render requests. Saved v2 jobs retain source timing.
 struct Timing {
   Q inPoint, outPoint, frameDur, par;
   Q offset{0,1}, sourceStep{0,1};
@@ -896,7 +896,9 @@ class UpstreamSource final : public fr::Source {
       if (opts) s_.lro->AEGP_Dispose(opts);
     });
     const std::int64_t native = tm_.k0 + static_cast<std::int64_t>(ordinal);
-    ck(s_.lro->AEGP_SetTime(opts, toATime(qAdd(captureTime(tm_, native), tm_.offset))), "AEGP_SetTime");
+    // readTiming already translated the first visible comp tick to layer time.
+    // Adding the layer offset here would seek past the clip on later edits.
+    ck(s_.lro->AEGP_SetTime(opts, toATime(captureTime(tm_, native))), "AEGP_SetTime");
     ck(s_.lro->AEGP_SetTimeStep(opts, toATime(tm_.frameDur)), "AEGP_SetTimeStep");
     ck(s_.lro->AEGP_SetDownsampleFactor(opts, 1, 1), "AEGP_SetDownsampleFactor");
     ck(s_.lro->AEGP_SetWorldType(opts, precision_), "AEGP_SetWorldType");
