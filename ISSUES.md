@@ -1,6 +1,6 @@
 # Plug-in issues
 
-- [ ] AE RIFE Retimer. Replaced 10-second idle teardown with an AE-owned warm session. Interrupted previews discard stale results without spending the worker. Windows Retimer and Linux Nuke built. Pending live AE cold/warm timing, PID across idle and edits, and exit.
+- [x] AE RIFE Retimer 4eb08b50 on Kamino-3. One CUDA worker persisted across edits and 42.633 s idle. Full worker replies at 822, 402 and 379 ms after edits. Undo restored 49.375 while the obsolete reply completed. Both processes exited within 781 ms. See build/warm50/warm50-events.txt and warm50-io.csv. Cold readiness and Viewer redraw latency were not measured.
 - [x] Fast RIFE CUDA near-hold on shot 46. Motion-weighted timing adjustment for sustained slowdowns. Target indices 39–55 advanced 6.10 Source frames in AE 2026 and 6.125 in Nuke 17.1v1, up from 1.0 in AE. All 17 Nuke float RGB renders distinct. Quiet Target, pin, veto and hold controls passed. See build/speed49/{compare.txt,motion.txt,renders.txt,controls.txt}.
 - [x] AE 2026 Fast RIFE CUDA on Kamino-3, Motion Align 53270410. Follow Performance, Whole frames and Hold after off. 100 solved from 89 Source, 51 direct, 49 interpolated, no manual pins. All 99 adjacent key pairs increase. Target 39–55 advances only from Source 52 to 53. Full Viewer frames 50, 97 and 99 differed. See build/ae-curve/curve48-keys.txt.
 - [x] AE Follow CUDA exported 100 strictly increasing positions after reanalysis, 64 direct and 36 interpolated. See build/ae-curve/curve47-keys.txt.
