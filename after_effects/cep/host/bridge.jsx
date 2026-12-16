@@ -229,7 +229,14 @@
                     }
                 }
                 var l=selected();
-                if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
+                if(action==="retime"){
+                    // AE can reload the scripting context independently of the dock.
+                    // Bind the visible result to the current selection before any write.
+                    if(tab!==0||input.sourceLayer!==l.id||input.sourceComp!==l.containingComp.id)
+                        throw Error("Select the Source layer shown in Motion Align to render its timing.");
+                    if(state.tab!==0||state.layer!==l.id||state.comp!==l.containingComp.id)
+                        state={tab:0,rows:[]};
+                }else if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
                     throw Error("Selection changed. Read settings for this layer.");
                 snapshot(l);state.error="";state.message="";state.applied=false;
                 if(action!=="read"){app.beginUndoGroup("Shiftloom");undo=true;}
@@ -242,7 +249,17 @@
                 else if(action==="apply"||action==="retime"||action==="analyse"||action==="generate"){
                     if(tab===0&&(action==="analyse"||action==="retime"))targetIndex(l);
                     var exported=action==="retime"?exportedRetimer(l,f):null;
-                    apply(l,f);state.applied=true;state.message="Settings applied";
+                    if(action==="retime"){
+                        settings(l,f);
+                        if(state.target!==input.target || state.whole!==input.whole ||
+                           state.cuts!==input.cuts || state.follow!==input.follow ||
+                           (state.follow && (state.priority!==input.priority || state.hold!==input.hold ||
+                            (state.hold && state.at!==input.at))))
+                            throw Error("Timing controls changed. Restore them or use Analyse.");
+                        if(f(9).value!==input.engine)f(9).setValue(input.engine);
+                        state.engine=f(9).value;
+                    }else apply(l,f);
+                    state.applied=true;state.message="Settings applied";
                     if(action==="retime"){
                         var pair=null;
                         try{

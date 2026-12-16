@@ -135,6 +135,13 @@ function invoke(action,time){
   if(locked||seeking||pointer!==null)return;
   if(!host)return message("Open Shiftloom in After Effects.",true);
   const input={time};
+  // Identify the mapping the user actually sees, independently of JSX globals.
+  if(action==="retime"){
+    if(tab!==0 || !state.layer || !state.comp || !points.length)
+      return message("Select the analysed Source layer before rendering timing.",true);
+    input.sourceLayer=state.layer;
+    input.sourceComp=state.comp;
+  }
   try{
     if(["analyse","retime","apply","generate","extend"].includes(action)){
       input.target=number("target"); input.engine=number("engine");input.priority=number("priority");

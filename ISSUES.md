@@ -1,5 +1,8 @@
 # Plug-in issues
 
+- [ ] After Effects 1.0.11. FFmpeg Analyse followed by RIFE CUDA Render timing reported “Selection changed. Read settings for this layer.” The opposite direction passed. The 1.0.12 panel checks the displayed comp and Source against live selection before writing the engine. Reverse-direction host verification pending.
+- [ ] After Effects RIFE CUDA failure reported on a 10 GB RTX 3080. Need the failing effect, exact error, frame dimensions and free VRAM during failure. The separate 12 GB 3080 Ti setup check does not verify this machine.
+
 - [ ] AE 1.0.7. Render timing reported “The selected effect has changed.” Verify the updated native effect lookup on a single Motion Align layer and a layer with RIFE Retimer above it. Verify drag scrubbing moves the playhead continuously and settles at release on all three graphs.
 
 - [ ] Verify Motion Align engine changes in AE. Compare all exported keys after Render timing with Fast and Follow. Confirm a changed input prevents timing-only regeneration and cancellation retains the prior mapping.
