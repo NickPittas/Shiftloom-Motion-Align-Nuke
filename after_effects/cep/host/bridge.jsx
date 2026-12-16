@@ -45,6 +45,26 @@
         return found;
     }
 
+    // A user-initiated read can restore selection after AE drops focus.
+    // Background inspection and render commands must never choose a layer.
+    function recoverSelection(tab){
+        var c=app.project.activeItem;
+        if(!(c instanceof CompItem)||c.selectedLayers.length)return;
+        var match=[ma,fr,rt][tab],candidate=null;
+        for(var i=1;i<=c.numLayers;i++){
+            var l=c.layer(i);
+            if(!l.source||!l.hasVideo||!l.property("ADBE Effect Parade"))continue;
+            if(!effect(l,match,false,true))continue;
+            if(candidate)throw Error("Multiple layers use "+match+". Select one Source layer.");
+            candidate=l;
+        }
+        if(!candidate)return;
+        if(candidate.locked)throw Error("Unlock "+candidate.name+" to select it.");
+        candidate.selected=true;
+        if(c.selectedLayers.length!==1||c.selectedLayers[0].id!==candidate.id)
+            throw Error("Select "+candidate.name+" in the timeline.");
+    }
+
     function snapshot(l){
         var c=l.containingComp;
         state.layer=l.id;state.comp=c.id;state.name=l.name;
@@ -218,13 +238,14 @@
             var undo=false;
             try{
                 var inspect=action==="inspect";
+                if(action==="read")recoverSelection(tab);
                 if(inspect)action="read";
                 var read=action==="read"||action==="connect";
                 if(read)state={tab:tab,rows:[],stamp:stamp()};
                 if(inspect){
                     var comp=app.project.activeItem;
                     if(!(comp instanceof CompItem)||comp.selectedLayers.length!==1){
-                        state.message="Select a footage layer, then click Add / Connect or Read settings.";
+                        state.message="Select a footage layer, or use Read settings to select the only matching layer.";
                         return encode(state);
                     }
                 }

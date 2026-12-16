@@ -3,9 +3,9 @@
 // fractional sampling (T13). No fallback of any kind.
 //
 // Every open re-reads <data dir>/rife-profiles/<cpu|cuda>.json and re-verifies
-// the digests. Free memory is sampled before spawn, after ready, before each
-// request and after each reply; these samples refuse, they do not guarantee
-// memory stays free during inference. At most one session per process (per
+// the digests. CUDA checks its full memory reserve once before spawn. The
+// worker reports allocation failures during inference. CPU checks available
+// RAM before spawn, after ready and around each request. At most one session per process (per
 // linked binary).
 #pragma once
 

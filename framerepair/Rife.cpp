@@ -373,6 +373,13 @@ RifeProfile parseProfile(const std::string& bytes, Backend backend) {
   p.openDeadlineSecs = deadline("open_deadline_secs");
   p.requestDeadlineSecs = deadline("request_deadline_secs");
   p.cleanupDeadlineSecs = deadline("cleanup_deadline_secs");
+  // Profiles measured on a fast GPU can give just one second for a full
+  // frame, including both pipe transfers. Keep bounded, cancellable waits
+  // for cold CUDA initialization and slower or busy GPUs.
+  if (backend == Backend::Cuda) {
+    p.openDeadlineSecs = std::max(p.openDeadlineSecs, 60.0);
+    p.requestDeadlineSecs = std::max(p.requestDeadlineSecs, 15.0);
+  }
   if (!r.at("approved").asBool()) throw std::runtime_error("awaiting user approval of measured values");
   return p;
 }
@@ -820,7 +827,9 @@ struct RifeSession::Impl {
     if (pw * ph > profile.maxPaddedGrid)
       throw engine("the padded grid " + std::to_string(pw) + "x" + std::to_string(ph) +
                    " exceeds the qualified maximum of " + std::to_string(profile.maxPaddedGrid) + " px");
-    requireReserve(profile);  // R3: nothing has been sent
+    // The CUDA reserve includes the model and reusable PyTorch allocations.
+    // Once admitted, the worker reports actual allocation failures itself.
+    if (profile.backend == Backend::Cpu) requireReserve(profile);
 
     // Length prefix, 'F', >IId, then both donors as HWC little-endian RGB
     // (every supported host is little-endian).
@@ -897,7 +906,7 @@ struct RifeSession::Impl {
       image.data[i][3] = 0.0f;
     }
     worker->endWrite();
-    requireReserve(profile);  // R4: the picture is discarded on failure
+    if (profile.backend == Backend::Cpu) requireReserve(profile);
     if (cancel()) throw cancelledError();
     ++nextSeq;
     return image;
@@ -1145,7 +1154,7 @@ std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config
   if (!phaseDeadline(impl->profile.openDeadlineSecs, openDeadline))
     throw engine("the RIFE open deadline is not representable from now");
   impl->verifyReady(config.workerScript, scriptSha, openId, cancel, openDeadline);
-  requireReserve(impl->profile);  // R2
+  if (backend == Backend::Cpu) requireReserve(impl->profile);
   return std::unique_ptr<RifeSession>(new RifeSession(std::move(impl)));
 }
 
