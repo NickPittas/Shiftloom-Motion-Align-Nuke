@@ -1132,7 +1132,7 @@ struct RoleTime {
   Q fd, par, inPt, dur, rate;
   std::int64_t k0 = 0, n = 0;
   std::vector<Q> te;             // layer-local time of each native frame k0..k0+n-1
-  std::vector<A_Time> compTime;  // the same frames in comp time (host render times)
+  std::vector<A_Time> compTime;  // composition placement for mapping and export
 };
 
 Q captureTime(const RoleTime& r, std::int64_t i) {
@@ -1608,7 +1608,10 @@ class AeFrameReader : public perf::FrameReader {
         }
       } optsGuard{opts.get(), options};
 
-      ck(opts->AEGP_SetTime(options, r.compTime[static_cast<std::size_t>(i)]), "AEGP_SetTime");
+      // Both layer render options use layer time. For a trimmed Target the
+      // composition tick can precede the actual sample by many frames.
+      ck(opts->AEGP_SetTime(options, qToTime(r.te[static_cast<std::size_t>(i)])), "AEGP_SetTime");
+      ck(opts->AEGP_SetTimeStep(options, qToTime(r.fd)), "AEGP_SetTimeStep");
       ck(opts->AEGP_SetWorldType(options, precision_), "AEGP_SetWorldType");
       ck(opts->AEGP_SetDownsampleFactor(options, 1, 1), "AEGP_SetDownsampleFactor");
 
@@ -2245,6 +2248,10 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     recipe << "fraction=" << fraction << "\n";
     if (analysis.sampled) recipe << "source-format=1\n";
     recipe << "end=" << endQ.n << "/" << endQ.d << "\n";
+    // SmartFX current_time is relative to the effect layer. Preserve comp
+    // times for the dock and exported keys, even when Source starts elsewhere.
+    const Q sourceOffset = qSub(qFromTime(sg.compTime.front()), sg.te.front());
+    recipe << "effect-start=" << qStr(qSub(qFromTime(cs), sourceOffset)) << "\n";
     recipe << "target=" << encodeMeta(frameMeta(tg, r.targetFrame)) << "\n";
     for (const std::int64_t ordinal : donorOrdinals) {
       const std::int64_t si = frameIndex(sg, ordinal);
@@ -2425,12 +2432,13 @@ struct RenderPlan {
 };
 
 // Parses the recipe text of a row into its comp-time interval, Target metadata and donor records.
-void parseRecipe(const store::OutputRecord& rec, Q& start, Q& end, ma::FrameMeta& targetMeta, std::vector<DonorPlan>& donors) {
+void parseRecipe(const store::OutputRecord& rec, Q& start, Q& end, ma::FrameMeta& targetMeta, std::vector<DonorPlan>& donors, Q* effectStart = nullptr) {
   const std::string text(rec.recipe.begin(), rec.recipe.end());
   for (const std::string& line : split(text, '\n')) {
     if (line.empty()) continue;
     if (line.rfind("start=", 0) == 0) start = qParse(line.substr(6));
     else if (line.rfind("end=", 0) == 0) end = qParse(line.substr(4));
+    else if (effectStart && line.rfind("effect-start=", 0) == 0) *effectStart = qParse(line.substr(13));
     else if (line.rfind("target=", 0) == 0) targetMeta = decodeMeta(line.substr(7));
     else if (line.rfind("donor=", 0) == 0) {
       const std::vector<std::string> f = split(line.substr(6), ';');
@@ -2493,15 +2501,21 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
   if (in->time_scale == 0) refuse("the host reported time scale 0");
   const Q now = qMake(in->current_time, in->time_scale);
 
-  // The analysed row whose recorded comp-time interval holds the current time. Outside every row the Source passes through.
+  // Legacy recipes use the original zero-offset interpretation.
+  Q targetStart{}, targetStep{};
   const store::OutputRecord* match = nullptr;
   ma::FrameMeta targetMeta;
   for (const store::OutputRecord& rec : plan->active.snapshot.outputs) {
     Q s = Q{}, e = Q{};
     ma::FrameMeta tm;
     std::vector<DonorPlan> ds;
-    parseRecipe(rec, s, e, tm, ds);
-    if (!qLess(now, s) && qLess(now, e)) {
+    Q effectStart{0, 0};
+    parseRecipe(rec, s, e, tm, ds, &effectStart);
+    if (!effectStart.d) effectStart = s;
+    const Q duration = qSub(e, s);
+    if (!qLess(now, effectStart) && qLess(now, qAdd(effectStart, duration))) {
+      targetStart = effectStart;
+      targetStep = duration;
       match = &rec;
       targetMeta = tm;
       plan->donors = ds;
@@ -2558,13 +2572,14 @@ PF_Err smartPreRender(PF_InData* in, PF_OutData* out, PF_PreRenderExtra* x) {
     plan->targetMeta = targetMeta;
     // Every solved row declares at least one donor; an empty donor list is a corrupt recipe, refused before checkout.
     if (plan->donors.empty() || plan->donors.size() > 2) refuse("the saved result has a corrupt donor record");
-    // Current Target at the current time (checkout id 1), then every solved donor at its layer time (ids 2 and 3).
+    // Verify the exact analysed tick, including when a subframe request falls inside the row.
     PF_RenderRequest treq = x->input->output_request;
     treq.rect = nativeRect(targetMeta);
     treq.channel_mask = PF_ChannelMask_ARGB;
     PF_CheckoutResult tr;
     std::memset(&tr, 0, sizeof tr);
-    const PF_Err te = x->cb->checkout_layer(in->effect_ref, ma2::kParamTarget, 1, &treq, in->current_time, in->time_step, in->time_scale, &tr);
+    const CoTime tick = makeCoTime(targetStart, targetStep);
+    const PF_Err te = x->cb->checkout_layer(in->effect_ref, ma2::kParamTarget, 1, &treq, tick.time, tick.step, tick.scale, &tr);
     if (te != PF_Err_NONE) refuse("the Target layer could not be requested (host error " + std::to_string(static_cast<int>(te)) + ")");
     for (std::size_t d = 0; d < plan->donors.size() && d < 2; ++d) {
       const CoTime ct = makeCoTime(plan->donors[d].layerTime, plan->donors[d].frameDuration);

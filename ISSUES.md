@@ -1,5 +1,7 @@
 # Plug-in issues
 
+- [x] AE Motion Align 2 on trimmed layers (shot 28, error 516). Request native layer times during analysis and record the effect-layer time for playback separately from composition timing. Fresh RIFE CUDA analysis in an isolated AE 2026 copy solved 51 frames, 11 interpolated. Full-resolution composition frame 10 now displays Target 29 → Source 10 without the mismatch. Existing offset analyses need one fresh Analyse.
+
 - [x] AE 1.0.13 on Kamino-3. FFmpeg Analyse → RIFE CUDA Render timing passed on the first click without reselection or a second analysis. 100 frames rendered, 60 interpolated. Samples 39 → 48.3051 and 55 → 54.4051 unchanged.
 - [x] RIFE CUDA. Check the memory reserve once before launch and allow 60 seconds for startup and 15 seconds per frame at minimum. 1080p native interpolation passed on a 10 GB Linux RTX 3080 with 5228 MiB initially free and on a Windows RTX 4090. AE 26.5.4 rendered the full mapping on the 4090.
 - [ ] Verify AE on the affected Windows 10 GB RTX 3080. The original failure cause remains unconfirmed on that machine.
