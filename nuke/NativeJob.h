@@ -48,9 +48,10 @@ public:
   }
 };
 
-inline std::uint64_t analysisAllowance() {
+inline std::uint64_t analysisAllowance(std::uint64_t ceiling) {
   using DD::Image::Memory;
   const std::uint64_t cap = Memory::max_usage(), used = Memory::current_usage();
-  return std::min<std::uint64_t>({Memory::total_ram_64() / 8, 1ULL << 30, cap > used ? (cap - used) / 2 : 0});
+  return std::min<std::uint64_t>({Memory::total_ram_64() / 8, ceiling, cap > used ? (cap - used) / 2 : 0});
 }
+inline std::uint64_t analysisAllowance() { return analysisAllowance(1ULL << 30); }
 } // namespace shiftloom::ma::nuke

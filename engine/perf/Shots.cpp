@@ -98,7 +98,7 @@ Inputs collectShots(const Timeline& target, const Timeline& source, bool mask, b
                     const std::function<void(float)>& progress) {
   const auto ram=fr::availableRam();
   if (!ram.measured || !budget) refuse("Follow requires a measured memory budget");
-  const auto kBudget=std::min<std::uint64_t>({1ull<<30,ram.bytes/4,budget});
+  const auto kBudget=std::min<std::uint64_t>({2ull<<30,ram.bytes/4,budget});
   Inputs in;
   in.coverage = performanceTable(source);
   const auto rows = targetRows(target);

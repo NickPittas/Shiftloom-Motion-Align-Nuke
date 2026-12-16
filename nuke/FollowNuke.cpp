@@ -94,7 +94,7 @@ std::uint64_t FollowCapture::budget() const {
   // External MediaPipe process, including interpreter, RGB uploads and inference.
   const auto worker = (512ull << 20) + 32 * pixels;
   require(ram.measured && ram.bytes > worker, "Follow cannot reserve memory for the Face worker.");
-  auto cap = std::min<std::uint64_t>(analysisAllowance(), (ram.bytes - worker) / 4);
+  auto cap = std::min<std::uint64_t>(analysisAllowance(2ULL << 30), (ram.bytes - worker) / 4);
   const auto native = (128ull << 20) + 4096 * rows + 4 * pixels + 64 * std::max(geometry[0].width, geometry[1].width);
   require(cap >= native + 65536 * rows + (64ull << 20) + 96 * pixels,
           "Insufficient memory for Follow. Reduce the input range or format.");

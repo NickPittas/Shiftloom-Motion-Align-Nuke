@@ -269,6 +269,163 @@ void limitFastStalls(const Inputs& inputs, const std::vector<Shot>& shots,
   }
 }
 
+// Refine a coarse Fast match only where both clips show the same moving
+// subject. Compare changes from each shot's own background so a different
+// set, crowd or lighting does not dominate the match.
+void refineMotion(const Inputs& inputs, const std::vector<Shot>& shots, const std::vector<std::uint8_t>& target,
+                  const std::vector<std::uint8_t>& source, const Timeline& timelineT, const Timeline& timelineS,
+                  const CancelFn& cancel, std::vector<ResolvedSample>& rows, const std::vector<bool>& pinned) {
+  constexpr int w = kProxyWidth / 4, h = kProxyHeight / 4, cells = w * h;
+  // Work in the smaller clip's framing. A larger open-gate plate may have
+  // been cropped or letterboxed by the generator. Compare both placements
+  // using motion, keeping the complete plate unless the crop wins clearly.
+  const double taRatio = double(timelineT.formatWidth) / timelineT.formatHeight;
+  const double saRatio = double(timelineS.formatWidth) / timelineS.formatHeight;
+  const bool largeTarget = std::uint64_t(timelineT.formatWidth) * timelineT.formatHeight >
+                           std::uint64_t(timelineS.formatWidth) * timelineS.formatHeight;
+  const double canvas = largeTarget ? saRatio : taRatio;
+  bool fill = false;
+  const auto plane = [&](const std::vector<std::uint8_t>& q, int frame, double aspect, float* dst) {
+    const auto p = q.data() + frame * kQ;
+    const double ratio = aspect / canvas;
+    const double sy = fill ? std::min(1., ratio) : std::max(1., ratio);
+    const double sx = sy / ratio;
+    for (int y = 0; y < h; ++y) {
+      const int top = int(std::round((kProxyHeight - 4) * .5 + (4 * y + 2 - kProxyHeight * .5) * sy));
+      for (int x = 0; x < w; ++x) {
+        const int left = int(std::round((kProxyWidth - 4) * .5 + (4 * x + 2 - kProxyWidth * .5) * sx));
+        int sum = 0;
+        if (top >= 0 && top <= kProxyHeight - 4 && left >= 0 && left <= kProxyWidth - 4) {
+          for (int j = 0; j < 4; ++j) {
+            const auto r = p + (top + j) * kProxyWidth + left;
+            sum += r[0] + r[1] + r[2] + r[3];
+          }
+        }
+        dst[y * w + x] = sum / 16.f;
+      }
+    }
+  };
+  const auto background = [&](const auto& q, int first, int end, double aspect) {
+    constexpr int count = 9;
+    std::vector<float> samples(count * cells), median(cells);
+    for (int i = 0; i < count; ++i) {
+      checkCancel(cancel);
+      plane(q, first + i * (end - first - 1) / (count - 1), aspect, samples.data() + i * cells);
+    }
+    for (int j = 0; j < cells; ++j) {
+      float vals[count];
+      for (int i = 0; i < count; ++i) vals[i] = samples[i * cells + j];
+      std::nth_element(vals, vals + count / 2, vals + count);
+      median[j] = vals[count / 2];
+    }
+    return median;
+  };
+  const auto feature = [&](const auto& q, int frame, double aspect, const auto& bg, auto& dst) {
+    plane(q, frame, aspect, dst.data());
+    double energy = 0;
+    for (int j = 0; j < cells; ++j) {
+      float v = dst[j] - bg[j];
+      dst[j] = std::copysign(std::clamp(std::abs(v) - 5.f, 0.f, 75.f), v);
+      energy += dst[j] * dst[j];
+    }
+    return std::sqrt(energy);
+  };
+  std::vector<float> a(cells), b(cells);
+  for (const auto& shot : shots) {
+    const int first = shot.targetBegin, end = shot.targetEnd;
+    if (end - first < 9 || shot.sourceEnd - shot.sourceBegin < 9) continue;
+    fill = false;
+    const auto alignment = [&]() {
+      const auto tb = background(target, first, end, taRatio);
+      const auto sb = background(source, shot.sourceBegin, shot.sourceEnd, saRatio);
+      double score = 0;
+      for (int k = 0; k < 9; ++k) {
+        checkCancel(cancel);
+        int i = first + k * (end - first - 1) / 8;
+        double norm = feature(target, i, taRatio, tb, a) * feature(source, rows[i].op.a, saRatio, sb, b);
+        if (norm < 4 * cells) continue;
+        double dot = 0;
+        for (int j = 0; j < cells; ++j) dot += a[j] * b[j];
+        score += dot / norm;
+      }
+      return score / 9;
+    };
+    if (std::abs(taRatio / saRatio - 1.) > .01) {
+      const double fitScore = alignment();
+      fill = true;
+      fill = alignment() > fitScore + .05;
+    }
+    const auto tb = background(target, first, end, taRatio);
+    const auto sb = background(source, shot.sourceBegin, shot.sourceEnd, saRatio);
+    std::vector<double> phases(end - first);
+    int supported = 0;
+    for (int i = first; i < end; ++i) {
+      checkCancel(cancel);
+      auto& phase = phases[i - first];
+      phase = rows[i].phase;
+      if (i == first || i + 1 == end || pinned[i] || rows[i].op.kind == SampleOpKind::Hold) continue;
+      const double ta = feature(target, i, taRatio, tb, a);
+      if (ta < 2 * std::sqrt(double(cells))) continue;
+      const auto adjacent = [&](int j) {
+        return !inputs.sourceVeto[j] && inputs.coverage.native[j] == inputs.coverage.native[j - 1] + 1;
+      };
+      const int center = static_cast<int>(std::round(phase));
+      int lo = center, hi = center;
+      while (lo > int(shot.sourceBegin) && lo > center - 4 && adjacent(lo)) --lo;
+      while (hi + 1 < int(shot.sourceEnd) && hi < center + 4 && adjacent(hi + 1)) ++hi;
+      double scores[9]{};
+      for (int j = lo; j <= hi; ++j) {
+        const double norm = feature(source, j, saRatio, sb, b);
+        if (norm < 2 * std::sqrt(double(cells))) continue;
+        double dot = 0;
+        for (int k = 0; k < cells; ++k) dot += a[k] * b[k];
+        scores[j - lo] = dot / (ta * norm);
+      }
+      const int peak = int(std::max_element(scores, scores + hi - lo + 1) - scores);
+      const double best = scores[peak];
+      double other = 0;
+      for (int j = 0; j <= hi - lo; ++j)
+        if (std::abs(peak - j) > 1) other = std::max(other, scores[j]);
+      // Background changes lower absolute similarity. Require both a
+      // distinct local peak and agreement across at least half the shot.
+      if (best < .32 || best - other < .035) continue;
+      ++supported;
+      double match = lo + peak;
+      if (peak > 0 && lo + peak < hi && best < .995) {
+        const double l = best - scores[peak - 1], r = best - scores[peak + 1];
+        if (l + r > .02) match += .5 * (l - r) / (l + r);
+      }
+      if (std::abs(match - phase) > .08) phase = match;
+    }
+    // A few accidental correlations do not justify changing the shot. Leave
+    // endpoints, pins, and any conflicting or backwards edits intact.
+    if (supported * 2 < end - first) continue;
+    // Reject a conflicting run as a unit. Falling back one row at a
+    // time can otherwise introduce a reversal at the next unchanged row.
+    for (int i = first + 1; i < end - 1;) {
+      const int begin = i;
+      bool ordered = true;
+      while (i < end - 1 && phases[i - first] != rows[i].phase) {
+        ordered &= phases[i - first] > phases[i - first - 1];
+        ++i;
+      }
+      if (!ordered || phases[i - first - 1] >= phases[i - first])
+        for (int k = begin; k < i; ++k) phases[k - first] = rows[k].phase;
+      ++i;
+    }
+    for (int i = first + 1; i < end - 1; ++i) {
+      auto& row = rows[i];
+      const double phase = phases[i - first];
+      if (phase == row.phase) continue;
+      const auto lo = static_cast<std::uint32_t>(phase);
+      row.phase = phase;
+      row.op =
+          phase == lo ? SampleOp{SampleOpKind::Direct, lo} : SampleOp{SampleOpKind::Between, lo, lo + 1, phase - lo};
+      row.reason = SampleReason::Refined;
+    }
+  }
+}
+
 void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::function<void(Stage, float)>& progress,
                Checkpoints& cp) {
   const Timeline &target = request.target, &source = request.source;
@@ -440,6 +597,8 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   {  // Timing correction is independent of the interpolation backend.
     spreadRepeats(inputs, out.shots, resolved, pinned, false);
     limitFastStalls(inputs, out.shots, targetQ, targetMask, cancel, resolved, pinned);
+    if (!mask && options.maxResidentBytes >= (1u << 20))
+      refineMotion(inputs, out.shots, targetQ, sourceQ, target, source, cancel, resolved, pinned);
     for (std::size_t i = 0; i < nT; ++i)
       if (resolved[i].op.kind == SampleOpKind::Between) out.recipes[i].held = false;
   }

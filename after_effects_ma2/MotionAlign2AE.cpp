@@ -1957,7 +1957,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     MEMORYSTATUSEX available{};
     available.dwLength = sizeof available;
     if (!GlobalMemoryStatusEx(&available)) refuse("Cannot determine available memory for analysis.");
-    request.followBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 1ULL << 30);
+    request.followBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
     request.fastBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
   }
   request.settings.detectCuts = opt.detectCuts;

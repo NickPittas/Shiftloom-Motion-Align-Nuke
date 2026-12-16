@@ -1,5 +1,8 @@
 # Plug-in issues
 
+- [x] Shot 28 ball drop, Fast mode with RIFE CUDA. Both hosts now compare foreground motion in the smaller clip's framing. Against the 50 supplied keys, mean absolute error over frames 25–34 fell from 0.96 source frames to 0.20 in Nuke and 0.22 in AE. The AE composition includes one additional frame, 50 → 44. Reanalyse to replace an older mapping.
+- [ ] Shot 28 residual timing differences at 44–46. The manual curve repeats Source 40 and accelerates. The automatic curves still differ by up to 1.5 frames. Nuke Follow Face detected no face in either clip and retained its previous result.
+
 - [x] AE Motion Align 2 on trimmed layers (shot 28, error 516). Request native layer times during analysis and record the effect-layer time for playback separately from composition timing. Fresh RIFE CUDA analysis in an isolated AE 2026 copy solved 51 frames, 11 interpolated. Full-resolution composition frame 10 now displays Target 29 → Source 10 without the mismatch. Existing offset analyses need one fresh Analyse.
 
 - [x] AE 1.0.13 on Kamino-3. FFmpeg Analyse → RIFE CUDA Render timing passed on the first click without reselection or a second analysis. 100 frames rendered, 60 interpolated. Samples 39 → 48.3051 and 55 → 54.4051 unchanged.
