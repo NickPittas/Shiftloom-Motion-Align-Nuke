@@ -150,19 +150,30 @@ function invoke(action,time){
   }catch(e){return message(e.message,true);}
   locked=true;$("controls").disabled=true;
   const bridge="$.global.shiftloomDock";
+  let monitor=null;
   function reply(raw){
     try{
       const data=JSON.parse(raw);
       if(data.busy){
         state.cancelPath=data.cancelPath;
+        if(!monitor && data.cancelPath && window.cep && window.cep.fs){
+          monitor=setInterval(()=>{
+            const result=window.cep.fs.readFile(data.cancelPath+".progress");
+            if(!result.err && /^\d{1,3}$/.test(result.data.trim())){
+              const n=Number(result.data.trim());
+              if(n<=100 && n>$("monitor").querySelector("progress").value)progress(n);
+            }
+          },250);
+        }
         progress(data.percent);message(data.message+"   ·   Esc to cancel");
         setTimeout(()=>host.evalScript(bridge+".poll()",reply),300);
         return;
       }
-      if (!data.error && action!=="storage")
+      if ((!data.error || data.applied) && action!=="storage")
         editing=false;
       render(data,action);
     }catch(e){message("After Effects could not return the action result. "+String(raw).slice(0,160),true);}
+    clearInterval(monitor);
     $("monitor").hidden=true;$("controls").disabled=false;$("cancel").disabled=false;locked=false;
   }
   // All arguments are fixed command names, bounded numbers and booleans.

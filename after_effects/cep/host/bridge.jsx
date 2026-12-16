@@ -91,13 +91,44 @@
         }
         settings(l,f);
     }
-    function queue(l,f,id,targetId){
+    // ExportRetime places the keyed effect directly above Motion Align and
+    // disables Motion Align. Only switch back for an intact exported curve.
+    function exportedRetimer(l,f){
+        if(f.enabled||f.propertyIndex<2)return null;
+        var r=l.property("ADBE Effect Parade")(f.propertyIndex-1);
+        if(r.matchName!==rt||!r.enabled)return null;
+        var keys=r(3),rows=state.rows,linear=KeyframeInterpolationType.LINEAR;
+        if(!rows.length||r(1).value!==2||r(1).numKeys||r(1).expressionEnabled||
+           keys.expressionEnabled||keys.numKeys!==rows.length||r(4).numKeys||r(4).expressionEnabled||
+           Math.abs(r(4).value*l.source.frameDuration-1)>0.0001)
+            throw Error("Check the active RIFE Retimer. Bypass it and enable Motion Align to render saved timing.");
+        for(var i=1;i<=keys.numKeys;i++){
+            if(Math.abs(keys.keyTime(i)-rows[i-1][0])>0.00001||
+               Math.abs(keys.keyValue(i)-rows[i-1][1])>0.0001||
+               keys.keyInInterpolationType(i)!==linear||keys.keyOutInterpolationType(i)!==linear)
+                throw Error("RIFE Retimer keys differ from saved timing. Bypass it and enable Motion Align to switch engines.");
+        }
+        return r;
+    }
+    function restoreExport(pair){
+        if(!pair)return;
+        if(pair.ma.enabled)pair.ma.enabled=false;
+        if(!pair.rt.enabled)pair.rt.enabled=true;
+    }
+    function queue(l,f,id,targetId,pair){
+        // Native actions 5–8 belong to Frame Repair. Render timing (9)
+        // always belongs to Motion Align, even when FFmpeg is selected.
+        var expected=ma;
+        if(id>=5 && id<=8)expected=fr;
+        if(f.matchName!==expected)throw Error("Invalid Shiftloom action "+id+" for "+f.matchName+".");
         var cmd=app.findMenuCommandId("Shiftloom Panel Action");
         if(!cmd)throw Error("Install Shiftloom Controls and restart After Effects.");
         var file=new File(Folder.temp.fsName+"/shiftloom-"+new Date().getTime()+"-"+Math.floor(Math.random()*1e9)+".cancel");
-        job={serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,match:f.matchName,index:f.propertyIndex,target:targetId||0,file:file};
+        job={pair:pair,serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,match:f.matchName,index:f.propertyIndex,target:targetId||0,file:file};
+        job.progressFile=new File(file.fsName+".progress");
         state.busy=true;state.cancelPath=file.fsName;state.percent=0;
         state.message=id===6?"Generating repairs…":id===2||id===5?"Analysing…":"Loading…";
+        if(id===9)state.message="Rendering saved timing…";
         try{app.executeCommand(cmd);app.scheduleTask("if($.global.shiftloomDock)$.global.shiftloomDock.timeout("+serial+")",5000,false);}
         catch(e){job=null;state.busy=false;throw e;}
     }
@@ -129,7 +160,17 @@
         running:function(){return !!job;},
         progress:function(n){
             if(!job||job.file.exists)return "cancel";
-            state.percent=n;notify(n);return "ok";
+            // CEP events can be held until AE returns from the native command.
+            // Publish only changed percentages alongside the per-job cancel flag.
+            if(state.percent!==n){
+                state.percent=n;notify(n);
+                var out=job.progressFile;
+                try{
+                    out.encoding="UTF-8";
+                    if(out.open("w"))try{out.write(String(n));}finally{out.close();}
+                }catch(ignored){}
+            }
+            return "ok";
         },
         mapping:function(rows){owner();state.rows=rows;job.result=rows.length?rows.length+(job.id===9?" frames rendered from saved timing":" Target frames solved"):"Choose Target and press Analyse.";},
         summary:function(text){if(job)job.result=text;},
@@ -149,8 +190,15 @@
                 var l=owner();
                 if(job.id===3){state.tab=2;readTiming(l,effect(l,rt));}
                 state.message=job.result||(job.id===3?"Retimer created":"Ready");
-            }catch(e){state.error=e.toString();}
+            }catch(e){
+                state.error=e.toString();
+                if(error && job.pair){
+                    try{restoreExport(job.pair);}
+                    catch(ex){state.error+=" Check the effect switches. "+ex.toString();}
+                }
+            }
             try{if(job.file.exists)job.file.remove();}catch(ignored){}
+            try{if(job.progressFile.exists)job.progressFile.remove();}catch(ignored){}
             job=null;state.busy=false;state.cancelPath=null;state.stamp=stamp();notify(-1);
         },
         poll:function(){return encode(state);},
@@ -183,7 +231,7 @@
                 var l=selected();
                 if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
                     throw Error("Selection changed. Read settings for this layer.");
-                snapshot(l);state.error="";state.message="";
+                snapshot(l);state.error="";state.message="";state.applied=false;
                 if(action!=="read"){app.beginUndoGroup("Shiftloom");undo=true;}
                 var f=effect(l,[ma,fr,rt][tab],action==="connect",inspect);
                 if(!f){state.message="Click Add / Connect to apply "+[ma,fr,rt][tab]+".";return encode(state);}
@@ -193,8 +241,24 @@
                 }else if(action==="storage")queue(l,f,tab===0?4:7);
                 else if(action==="apply"||action==="retime"||action==="analyse"||action==="generate"){
                     if(tab===0&&(action==="analyse"||action==="retime"))targetIndex(l);
-                    apply(l,f);state.message="Settings applied";
-                    if(action!=="apply")queue(l,f,tab===0?(action==="retime"?9:2):action==="generate"?6:5,input.target);
+                    var exported=action==="retime"?exportedRetimer(l,f):null;
+                    apply(l,f);state.applied=true;state.message="Settings applied";
+                    if(action==="retime"){
+                        var pair=null;
+                        try{
+                            if(exported){
+                                pair={ma:f,rt:exported};
+                                exported.enabled=false;
+                                f.enabled=true;
+                            }
+                            queue(l,f,9,input.target,pair);
+                        }catch(ex){restoreExport(pair);throw ex;}
+                    }
+                    else if(action==="generate")queue(l,f,6);
+                    else if(action==="analyse"){
+                        if(tab===0)queue(l,f,2,input.target);
+                        else queue(l,f,5);
+                    }
                 }else if(action==="extend"){extend(l);snapshot(l);}
                 else if(action==="export"){if(tab===0)queue(l,f,3);else exportRepairs(l);}
                 else if(action==="pin"||action==="unpin"){pin(l,action==="unpin");settings(l,f);}
