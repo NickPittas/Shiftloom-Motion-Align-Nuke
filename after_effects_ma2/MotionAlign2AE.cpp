@@ -81,7 +81,7 @@ namespace ma2 = shiftloom::ma2::ae;
 static_assert(ma2::kEffectVersion == 525825, "PiPL version");
 static_assert(ma2::kOutFlags == (PF_OutFlag_DEEP_COLOR_AWARE | PF_OutFlag_SEND_UPDATE_PARAMS_UI | PF_OutFlag_NON_PARAM_VARY | PF_OutFlag_WIDE_TIME_INPUT | PF_OutFlag_CUSTOM_UI),
               "out flags");
-static_assert(ma2::kOutFlags2 == (PF_OutFlag2_SUPPORTS_THREADED_RENDERING | PF_OutFlag2_AUTOMATIC_WIDE_TIME_INPUT |
+static_assert(ma2::kOutFlags2 == (PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG | PF_OutFlag2_SUPPORTS_THREADED_RENDERING | PF_OutFlag2_AUTOMATIC_WIDE_TIME_INPUT |
                                   PF_OutFlag2_FLOAT_COLOR_AWARE | PF_OutFlag2_SUPPORTS_SMART_RENDER),
               "out flags 2");
 
@@ -588,16 +588,10 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   checkbox("Follow Performance", ma2::kParamFollow, true);
   popup("Priority", "Face|Lips", ma2::kParamPriority, ma2::kPriorityFace, false, false, false, true);
   popup("Engine", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames|FFmpeg", ma2::kParamSampling, ma2::kSamplingRifeCuda, false, false);
-  for (int i = 0; i < ma2::kPairCount; ++i) {
-    const std::string n = std::to_string(i + 1);
-    checkbox("Pair " + n + " enabled", ma2::pairEnableIndex(i));
-    slider(("Pair " + n + " Target frame").c_str(), ma2::pairTargetIndex(i));
-    slider(("Pair " + n + " Source frame").c_str(), ma2::pairSourceIndex(i));
-  }
   checkbox("Hold after frame", ma2::kParamHoldEnable);
   slider("Hold Target frame", ma2::kParamHoldFrame);
 
-  // 36: the hidden, persistent, undoable manifest of the active snapshot. An empty value means "no result yet".
+  // 12: the hidden, persistent, undoable manifest of the active snapshot. An empty value means "no result yet".
   {
     SuiteRef<PF_HandleSuite1> hs(in->pica_basicP, kPFHandleSuite, kPFHandleSuiteVersion1);
     if (!hs) refuse("the PF Handle Suite is unavailable");
@@ -623,6 +617,13 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.u.button_d.u.namesptr="Create RIFE Retimer";
   def.flags=PF_ParamFlag_SUPERVISE;
   add(def,ma2::kParamExport);
+  // 14: Reset to analysis (supervised button, same form as Create RIFE Retimer; its behaviour is wired separately).
+  std::memset(&def,0,sizeof def);
+  def.param_type=PF_Param_BUTTON;
+  std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Reset to analysis");
+  def.u.button_d.u.namesptr="Reset to analysis";
+  def.flags=PF_ParamFlag_SUPERVISE;
+  add(def,ma2::kParamReset);
   std::memset(&def,0,sizeof def);
   def.param_type=PF_Param_BUTTON;
   std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Storage");
@@ -630,7 +631,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.flags=PF_ParamFlag_SUPERVISE;
   add(def,ma2::kParamStorage);
 
-  // 39: Analysis. An older project has no saved flag, so it loads as "Use saved settings" (value 1) through
+  // 16: Analysis. An older project has no saved flag, so it loads as "Use saved settings" (value 1) through
   // PF_ParamFlag_USE_VALUE_FOR_OLD_PROJECTS; a new or reset effect starts at General (dephault). Nothing writes it on load.
   std::memset(&def, 0, sizeof def);
   def.param_type = PF_Param_POPUP;
@@ -641,16 +642,16 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.u.pd.num_choices = 6;
   def.flags = PF_ParamFlag_CANNOT_TIME_VARY | PF_ParamFlag_SUPERVISE | PF_ParamFlag_USE_VALUE_FOR_OLD_PROJECTS;
   add(def, ma2::kParamAnalysis);
-  // 40: the Custom Mask layer, the same picker form as Target (no PF_ParamFlag_USE_VALUE_FOR_OLD_PROJECTS on a layer).
+  // 17: the Custom Mask layer, the same picker form as Target (no PF_ParamFlag_USE_VALUE_FOR_OLD_PROJECTS on a layer).
   std::memset(&def, 0, sizeof def);
   def.param_type = PF_Param_LAYER;
   std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Mask layer");
   def.u.ld.dephault = PF_LayerDefault_NONE;
   def.flags = PF_ParamFlag_SUPERVISE | PF_ParamFlag_CANNOT_TIME_VARY;
   add(def, ma2::kParamMaskLayer);
-  // 41: Alpha or Luma of the mask layer, used in Custom Mask only.
+  // 18: Alpha or Luma of the mask layer, used in Custom Mask only.
   popup("Mask channel", "Alpha|Luma", ma2::kParamMaskChannel, ma2::kMaskAlpha, false, true);
-  // 42: hidden. Its value is false on an older project and its dephault is true for a new or reset effect.
+  // 19: hidden. Its value is false on an older project and its dephault is true for a new or reset effect.
   std::memset(&def, 0, sizeof def);
   def.param_type = PF_Param_CHECKBOX;
   std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Analysis mode chosen");
@@ -660,6 +661,23 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.flags = PF_ParamFlag_CANNOT_TIME_VARY | PF_ParamFlag_USE_VALUE_FOR_OLD_PROJECTS;
   def.ui_flags = PF_PUI_INVISIBLE;
   add(def, ma2::kParamAnalysisSet);
+
+  // 20..45: the Pairs in one topic group that starts collapsed (PF_OutFlag2_PARAM_GROUP_START_COLLAPSED_FLAG in
+  // out_flags2). The group start and end markers each occupy a parameter index.
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_GROUP_START;
+  std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Manual matches (Pairs)");
+  def.flags = PF_ParamFlag_START_COLLAPSED;
+  add(def, ma2::kParamPairGroupStart);
+  for (int i = 0; i < ma2::kPairCount; ++i) {
+    const std::string n = std::to_string(i + 1);
+    checkbox("Pair " + n + " enabled", ma2::pairEnableIndex(i));
+    slider(("Pair " + n + " Target frame").c_str(), ma2::pairTargetIndex(i));
+    slider(("Pair " + n + " Source frame").c_str(), ma2::pairSourceIndex(i));
+  }
+  std::memset(&def, 0, sizeof def);
+  def.param_type = PF_Param_GROUP_END;
+  add(def, ma2::kParamPairGroupEnd);
 
   // Custom UI for the drawn Status and Results rows (PF_PUI_CONTROL): Effect Controls window only. The PF_Cmd_EVENT /
   // PF_Event_DRAW handler captures the applied instance identity from the draw, which supervised Analyse uses to identify the effect.
@@ -770,7 +788,7 @@ struct Options {
   bool holdEnabled = false;
   std::int64_t holdFrame = 0;
   std::vector<std::pair<std::int64_t, std::int64_t>> pairs;  // enabled (target, source)
-  // Analysis (params 39 and 41; the mask layer id is read by fillMaskLayer). Not explicit only for "Use saved settings".
+  // Analysis (params 16 and 18; the mask layer id is read by fillMaskLayer). Not explicit only for "Use saved settings".
   A_long analysisChoice = ma2::kAnalysisGeneral, maskChannel = ma2::kMaskAlpha;
   bool analysisExplicit = true;
   AEGP_LayerIDVal maskLayerId = AEGP_LayerIDVal_NONE;
@@ -875,7 +893,7 @@ void setPopupValue(PF_ParamDef* params[], int index, A_long v) {
   params[index]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
 }
 
-// A deliberate Analysis edit (PF_Cmd_USER_CHANGED_PARAM on parameter 39). An explicit choice sets the saved flag (42) and
+// A deliberate Analysis edit (PF_Cmd_USER_CHANGED_PARAM on parameter 16). An explicit choice sets the saved flag (19) and
 // mirrors the legacy fields: Face and Lips turn Follow on with that priority; General, People and Custom Mask turn Follow
 // off and leave priority alone. "Use saved settings" after an explicit choice reverts to the legacy mode (the previous
 // explicit value is not kept); on an older project it is a no-op.
@@ -1062,10 +1080,12 @@ std::string stateTextForDraw(PF_InData* in) {
   return readHandleText(hs.get(), def.u.arb_d.value);
 }
 
-// The current settings and edits for the pending comparison, read read-only from the contiguous parameters 5..35.
-// Also the fresh balanced read behind the publication's final settings/edits comparison.
+// The current settings and edits for the pending comparison, read read-only from two contiguous parameter runs:
+// Detect cuts..Hold frame and the 24 Pair parameters. Also the fresh balanced read behind the publication's final
+// settings/edits comparison.
 Options drawOptions(PF_InData* in) {
   constexpr int kCount = ma2::kParamHoldFrame - ma2::kParamDetectCuts + 1;
+  constexpr int kPairParams = 3 * ma2::kPairCount;
   PF_ParamDef defs[kCount];
   std::memset(defs, 0, sizeof defs);
   DrawCheckout g(in, defs);
@@ -1074,9 +1094,7 @@ Options drawOptions(PF_InData* in) {
       const int index = ma2::kParamDetectCuts + i;
       const int value = dock::number(index);
       if (index == ma2::kParamPriority || index == ma2::kParamSampling) defs[i].u.pd.value = value;
-      else if (index <= ma2::kParamFollow || index == ma2::kParamHoldEnable ||
-               (index < ma2::kParamHoldEnable && (index - ma2::pairEnableIndex(0)) % 3 == 0))
-        defs[i].u.bd.value = value != 0;
+      else if (index <= ma2::kParamFollow || index == ma2::kParamHoldEnable) defs[i].u.bd.value = value != 0;
       else defs[i].u.sd.value = value;
       continue;
     }
@@ -1084,6 +1102,21 @@ Options drawOptions(PF_InData* in) {
     if (e != PF_Err_NONE)
       refuse("the current settings could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
     g.n = i + 1;
+  }
+  PF_ParamDef pdefs[kPairParams];
+  std::memset(pdefs, 0, sizeof pdefs);
+  DrawCheckout gp(in, pdefs);
+  for (int i = 0; i < kPairParams; ++i) {
+    if (dock::active) {
+      const int value = dock::number(ma2::kParamPairFirst + i);
+      if (i % 3 == 0) pdefs[i].u.bd.value = value != 0;
+      else pdefs[i].u.sd.value = value;
+      continue;
+    }
+    const PF_Err e = PF_CHECKOUT_PARAM(in, ma2::kParamPairFirst + i, in->current_time, in->time_step, in->time_scale, &pdefs[i]);
+    if (e != PF_Err_NONE)
+      refuse("the current settings could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
+    gp.n = i + 1;
   }
   // The Analysis popup and channel are read the same way; the mask layer id comes from its stream in fillMaskLayer.
   constexpr int kAnalysisCount = 2;
@@ -1103,6 +1136,7 @@ Options drawOptions(PF_InData* in) {
   }
   PF_ParamDef* ptrs[ma2::kParamCount] = {};
   for (int i = 0; i < kCount; ++i) ptrs[ma2::kParamDetectCuts + i] = &defs[i];
+  for (int i = 0; i < kPairParams; ++i) ptrs[ma2::kParamPairFirst + i] = &pdefs[i];
   ptrs[ma2::kParamAnalysis] = &adefs[0];
   ptrs[ma2::kParamMaskChannel] = &adefs[1];
   Options o = readOptions(ptrs);
@@ -2424,7 +2458,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   request.settings.performance.priority = opt.priority == ma2::kPriorityLips ? perf::Priority::Lips : perf::Priority::Face;
   applyAnalysisMode(request.settings, opt);
   // C11: the pin Target value is a Target layer native frame; it maps to the FIRST comp tick that shows it. None: the
-  // engine's existing refusal text. Hold (param 35) keeps its meaning and maps to the LAST tick showing that frame.
+  // engine's existing refusal text. Hold (param 11) keeps its meaning and maps to the LAST tick showing that frame.
   for (const auto& p : opt.pairs) {
     std::int64_t tick = 0;
     if (!tickOfNativeFrame(tgNative, tg, p.first, false, tick)) refuse("Manual match outside the input ranges");

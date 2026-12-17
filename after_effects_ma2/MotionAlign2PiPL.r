@@ -5,7 +5,7 @@
    Frozen values (must match MotionAlign2AE.h exactly):
      Effect version  = PF_VERSION(1, 0, 0, PF_Stage_RELEASE, 1) = 525825
      Out flags       = 0x06008006
-     Out flags 2     = 0x08021400
+     Out flags 2     = 0x08021408
      Name            = "Shiftloom Motion Align 2", match name "Shiftloom Motion Align 2", category "Shiftloom"
      Entry point     = EffectMain
      PiPL resource ID = 16200 */
@@ -51,7 +51,7 @@ resource 'PiPL' (16200) {
 			0x06008006
 		},
 		AE_Effect_Global_OutFlags_2 {
-			0x08021400
+			0x08021408
 		},
 		AE_Effect_Match_Name {
 			"Shiftloom Motion Align 2"

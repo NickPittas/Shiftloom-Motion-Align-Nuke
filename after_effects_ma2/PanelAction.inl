@@ -1,5 +1,5 @@
 // T14c/D6: the dock queues {targetId, maskLayerId, maskStage, channel, analysis} with the action and this file compares
-// them with the live parameters 39..41 before anything is used. The expected wire fields of ShiftloomAction (Panel.h, out
+// them with the live parameters 16..18 before anything is used. The expected wire fields of ShiftloomAction (Panel.h, out
 // of this task's scope - reported for T14d) are `int maskLayer, maskStage, maskChannel, analysis`, each -1 when the dock
 // did not supply them. Until the struct carries them the comparison is skipped and the live parameters alone are used.
 template <class J, class = void>
@@ -44,7 +44,7 @@ std::string dockJsString(const std::string& text) {
 // Dock Analysis edit (T14d/Fix-4). AE refuses ExtendScript setValue on hidden streams, so the dock sends the values it wants
 // (Analysis popup, mask layer/channel, Hold after frame) and this native action writes the streams with
 // AEGP_SetStreamValue, which succeeds on hidden streams, then refreshes the hidden flags. Each stream is written only when
-// its value differs from the live one. D3: Analysis (39), the analysis-set flag (42) and the mirrored Follow/Priority
+// its value differs from the live one. D3: Analysis (16), the analysis-set flag (19) and the mirrored Follow/Priority
 // (7, 8) are written only when the Analysis value changed; "Use saved settings" never writes and is refused once the
 // instance has an explicit mode (the dock cannot select it then).
 void dockSet(SuiteRef<AEGP_StreamSuite6>& streams, AEGP_EffectRefH effect, int index, int value, const char* what) {

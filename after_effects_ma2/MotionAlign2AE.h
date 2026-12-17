@@ -20,10 +20,10 @@ constexpr const char* kMatchName = "Shiftloom Motion Align 2";   // unique match
 constexpr const char* kCategory = "Shiftloom";
 constexpr A_u_long kEffectVersion = 525825;                   // PF_VERSION(1, 0, 0, PF_Stage_RELEASE, 1)
 constexpr A_long kOutFlags = 0x06008006;                      // DEEP_COLOR_AWARE | SEND_UPDATE_PARAMS_UI | CUSTOM_UI | NON_PARAM_VARY | WIDE_TIME_INPUT
-constexpr A_long kOutFlags2 = 0x08021400;                     // THREADED | AUTOMATIC_WIDE_TIME_INPUT | FLOAT_COLOR_AWARE | SMART_RENDER
+constexpr A_long kOutFlags2 = 0x08021408;                     // PARAM_GROUP_START_COLLAPSED | THREADED | AUTOMATIC_WIDE_TIME_INPUT | FLOAT_COLOR_AWARE | SMART_RENDER
 
-// Parameter order (index 0 is the effect's input layer, the generated Source). Indices are never renumbered: they are
-// also the stable disk ids (kDiskIdBase + index).
+// Parameter order (index 0 is the effect's input layer, the generated Source). An index is also the stable disk id
+// (kDiskIdBase + index); the Pairs sit last, inside one collapsed group, whose start and end markers each take an index.
 enum ParamIndex : int {
   kParamInput = 0,        // the Source layer (input 0)
   kParamTarget = 1,       // native PF_Param_LAYER: the original Target layer
@@ -35,17 +35,20 @@ enum ParamIndex : int {
   kParamFollow = 7,       // checkbox, default off (Follow Performance)
   kParamPriority = 8,     // popup Face / Lips (conditional on Follow Performance)
   kParamSampling = 9,     // popup Automatic / RIFE CPU / RIFE CUDA / Whole Frames
-  kParamPairFirst = 10,   // 8 pairs x (enable, Target frame, Source frame)
-  kParamHoldEnable = 34,  // checkbox, conditional
-  kParamHoldFrame = 35,   // Target frame for Hold after frame, conditional
-  kParamState = 36,       // hidden arbitrary manifest (persistent, undoable)
-  kParamExport = 37,
-  kParamStorage = 38,
-  kParamAnalysis = 39,     // popup: Use saved settings (older projects only) | General | People | Face | Lips | Custom Mask
-  kParamMaskLayer = 40,    // layer: the Custom Mask layer
-  kParamMaskChannel = 41,  // popup: Alpha | Luma (Custom Mask only)
-  kParamAnalysisSet = 42,  // hidden checkbox: an Analysis mode was chosen (false on older projects)
-  kParamCount = 43
+  kParamHoldEnable = 10,  // checkbox, conditional
+  kParamHoldFrame = 11,   // Target frame for Hold after frame, conditional
+  kParamState = 12,       // hidden arbitrary manifest (persistent, undoable)
+  kParamExport = 13,      // Create RIFE Retimer
+  kParamReset = 14,       // supervised button: Reset to analysis
+  kParamStorage = 15,
+  kParamAnalysis = 16,     // popup: Use saved settings (older projects only) | General | People | Face | Lips | Custom Mask
+  kParamMaskLayer = 17,    // layer: the Custom Mask layer
+  kParamMaskChannel = 18,  // popup: Alpha | Luma (Custom Mask only)
+  kParamAnalysisSet = 19,  // hidden checkbox: an Analysis mode was chosen (false on older projects)
+  kParamPairGroupStart = 20,  // topic group "Manual matches (Pairs)", starts collapsed
+  kParamPairFirst = 21,       // 8 pairs x (enable, Target frame, Source frame), 21..44
+  kParamPairGroupEnd = 45,    // end of the Pairs group
+  kParamCount = 46
 };
 
 constexpr int kPairCount = 8;
