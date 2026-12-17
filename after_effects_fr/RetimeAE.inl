@@ -3,7 +3,8 @@
 #include "framerepair/Retime.h"
 #include <mutex>
 namespace {
-constexpr char retimeName[] = "Shiftloom RIFE Retimer";
+constexpr char retimeName[] = "Shiftloom RIFE Retimer";  // match name: kept so saved projects load
+constexpr char retimeDisplayName[] = "Shiftloom Retimer";
 struct RetimeData {
   double t;
   double at = 0; // Source frame being interpolated, for the status file
@@ -31,7 +32,7 @@ void retimeLog(const std::string &msg) {
       std::filesystem::create_directories(file.parent_path(), ec);
       std::ofstream out(file, std::ios::app | std::ios::binary);
       if (out)
-        out << stamp << "[Shiftloom RIFE Retimer] " << msg << "\n";
+        out << stamp << "[Shiftloom Retimer] " << msg << "\n";
     }
   } catch (...) {
   }
@@ -306,7 +307,7 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err PluginDataEntryFunction2(
     PF_PluginDataPtr inPtr, PF_PluginDataCB2 inPluginDataCallBackPtr,
     SPBasicSuite *, const char *, const char *) {
   PF_Err result = PF_Err_INVALID_CALLBACK;
-  PF_REGISTER_EFFECT_EXT2(inPtr, inPluginDataCallBackPtr, retimeName,
+  PF_REGISTER_EFFECT_EXT2(inPtr, inPluginDataCallBackPtr, retimeDisplayName,
                           retimeName, ae::kCategory, AE_RESERVED_INFO,
                           "EffectMain", "https://shiftloom.invalid/retime");
   return result;
@@ -347,12 +348,12 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
     if (e.kind() == fr::ErrorKind::Cancelled)
       return PF_Interrupt_CANCEL;
     retimeLog(std::string("error: ") + e.what());
-    setMessage(out, std::string("Shiftloom RIFE Retimer: ") + e.what());
+    setMessage(out, std::string("Shiftloom Retimer: ") + e.what());
   } catch (const std::bad_alloc &) {
     return PF_Err_OUT_OF_MEMORY;
   } catch (const std::exception &e) {
     retimeLog(std::string("error: ") + e.what());
-    setMessage(out, std::string("Shiftloom RIFE Retimer: ") + e.what());
+    setMessage(out, std::string("Shiftloom Retimer: ") + e.what());
   } catch (...) {
     return PF_Err_INTERNAL_STRUCT_DAMAGED;
   }

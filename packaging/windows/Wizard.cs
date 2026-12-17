@@ -38,7 +38,7 @@ internal sealed class Wizard : Form {
         target.Text=folder;
         detail.SetBounds(28,181,545,96);
         detail.Text=check?"Check effects, the extension, FFmpeg and the bundled AI runtime.":
-            "Motion Align 2, Frame Repair, RIFE Retimer and the Shiftloom extension\n\nClose After Effects first. Setup includes FFmpeg and downloads up to 3.1 GB of AI tools. Allow 15 GB of free space.";
+            "Motion Align 2, Frame Repair, Shiftloom Retimer and the Shiftloom extension\n\nClose After Effects first. Setup includes FFmpeg and downloads up to 3.1 GB of AI tools. Allow 15 GB of free space.";
         bar.SetBounds(28,281,544,9);
         bar.Visible=false;
         next.SetBounds(332,320,118,35);

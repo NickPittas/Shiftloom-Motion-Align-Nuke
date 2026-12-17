@@ -42,7 +42,7 @@
     }
     // The Retimer the plug-ins make carries this instance name. A Retimer added by hand keeps AE's default name, is an
     // extra effect, and is never adopted, moved, keyed, enabled or disabled by the plug-ins or the panel.
-    var ownName="RIFE Retimer (Shiftloom)";
+    var ownName="Retimer (Shiftloom)";
     function scan(l,name){
         var g=l.property("ADBE Effect Parade"),a=[],i;
         for(i=1;i<=g.numProperties;i++)if(g(i).matchName===name)a.push(g(i));
@@ -376,7 +376,7 @@
                 }else if(action==="interp"&&tab===2){
                     var iv=input.value;
                     if(!(iv===1||iv===2||iv===3))throw Error("Choose an Interpolator.");
-                    if(f.numProperties<8)throw Error("Update the RIFE Retimer effect for the Interpolator choice.");
+                    if(f.numProperties<8)throw Error("Update the Retimer effect for the Interpolator choice.");
                     if(f(8).value!==iv)f(8).setValue(iv);
                     syncRetimer(l);
                 }else if(action==="apply"||action==="analyse"||action==="generate"){
@@ -495,7 +495,7 @@
             throw Error("Each repair needs a good frame on both sides.");
         var had=retimerOf(l,false);
         if(had&&had(1).value===2&&had(3).numKeys)
-            throw Error("This layer's RIFE Retimer already holds timing. Use it from the RIFE Retimer tab.");
+            throw Error("This layer's Retimer already holds timing. Use it from the Retimer tab.");
         var r=retimerOf(l,true);
         try{
             r(1).setValue(3);r(4).setValue(1/fd);
@@ -563,7 +563,7 @@
     }
     function setMix(l,r,auto){
         var p=mixProperty(r),c=l.containingComp,t=c.time,fd=c.frameDuration,v=auto?-1:input.value;
-        if(!p)throw Error("Update the RIFE Retimer effect for interpolation control.");
+        if(!p)throw Error("Update the Retimer effect for interpolation control.");
         if(!auto&&!(v>=0&&v<=100))throw Error("Enter a percentage from 0 to 100.");
         if(p.expressionEnabled)throw Error("Disable the interpolation expression first.");
         var frame=Math.floor((t-l.startTime)*(r(4).value||c.frameRate)+1e-7);

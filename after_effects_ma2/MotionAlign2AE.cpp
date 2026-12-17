@@ -614,10 +614,10 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   std::memset(&def,0,sizeof def);
   def.param_type=PF_Param_BUTTON;
   std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Retime");
-  def.u.button_d.u.namesptr="Create RIFE Retimer";
+  def.u.button_d.u.namesptr="Create Retimer";
   def.flags=PF_ParamFlag_SUPERVISE;
   add(def,ma2::kParamExport);
-  // 14: Reset to analysis (supervised button, same form as Create RIFE Retimer; its behaviour is wired separately).
+  // 14: Reset to analysis (supervised button, same form as Create Retimer; its behaviour is wired separately).
   std::memset(&def,0,sizeof def);
   def.param_type=PF_Param_BUTTON;
   std::snprintf(def.PF_DEF_NAME,sizeof def.PF_DEF_NAME,"Reset to analysis");
@@ -1392,7 +1392,7 @@ std::filesystem::path directMovie(SPBasicSuite* basic, AEGP_LayerH layer,
   ck(fot->AEGP_GetFootageNumFiles(fh,&count,&perFrame),"AEGP_GetFootageNumFiles");
   ck(masks->AEGP_GetLayerNumMasks(layer,&maskCount),"AEGP_GetLayerNumMasks");
   ck(effects->AEGP_GetLayerNumEffects(layer,&effectCount),"AEGP_GetLayerNumEffects");
-  // The only other effect allowed is the paired RIFE Retimer directly above Motion Align 2 while it is disabled
+  // The only other effect allowed is the paired Retimer directly above Motion Align 2 while it is disabled
   // (Analyse disables it for the capture).
   bool pairedRetimer=false;
   if (effectCount==2) {
@@ -2289,9 +2289,9 @@ struct AnalyseOutcome {
 
 // The AE effect instance name that marks the Retimer the plug-ins made (D1). A Retimer the user adds by hand keeps AE's
 // default name and is never read, written, moved or switched by the plug-ins.
-constexpr char kOwnRetimerName[] = "RIFE Retimer (Shiftloom)";
+constexpr char kOwnRetimerName[] = "Retimer (Shiftloom)";
 
-// Analyse reads the original Source: the enabled plug-in-made "Shiftloom RIFE Retimer" (found by name, anywhere on the layer) is
+// Analyse reads the original Source: the enabled plug-in-made "Retimer (Shiftloom)" (found by name, anywhere on the layer) is
 // switched off for the capture. Returns true when it changed the Retimer.
 bool setPairedRetimerEnabled(PF_InData* in, const UiIdentity& ui, A_long maAeIndex, bool enable) {
   if (maAeIndex < 0) return false;
@@ -2327,7 +2327,7 @@ bool setPairedRetimerEnabled(PF_InData* in, const UiIdentity& ui, A_long maAeInd
     }
     memory->AEGP_FreeMemHandle(result);
   }
-  if (failed) refuse("AE could not switch the RIFE Retimer. Check the installed effect and unlock Source.");
+  if (failed) refuse("AE could not switch the Retimer. Check the installed effect and unlock Source.");
   return changed;
 }
 
@@ -2366,7 +2366,7 @@ bool setPairedRetimerInterpolator(PF_InData* in, const UiIdentity& ui, int model
     }
     memory->AEGP_FreeMemHandle(result);
   }
-  if (failed) refuse("AE could not set the RIFE Retimer's Interpolator. Check the installed effect and unlock Source.");
+  if (failed) refuse("AE could not set the Retimer's Interpolator. Check the installed effect and unlock Source.");
   return changed;
 }
 

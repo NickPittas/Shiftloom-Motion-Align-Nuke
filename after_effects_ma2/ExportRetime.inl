@@ -77,10 +77,10 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
  var fx=l.property("ADBE Effect Parade"),name="Shiftloom RIFE Retimer",maName="Shiftloom Motion Align 2",own=")JS" << kOwnRetimerName << R"JS(";
  function findOwn(){for(var i=1;i<=fx.numProperties;i++){var e=fx(i);if(e.matchName===name&&e.name===own)return e;}return null;}
  function findMa(){for(var i=1;i<=fx.numProperties;i++){if(fx(i).matchName===maName)return fx(i);}return null;}
- if(fx(idx).matchName!==maName)throw Error("Missing RIFE Retimer");
+ if(fx(idx).matchName!==maName)throw Error("Missing Retimer");
  var existing=findOwn(),reuse=!!existing&&upd;
- if(!existing&&!fx.canAddProperty(name))throw Error("Missing RIFE Retimer");
- app.beginUndoGroup(reuse?"Update RIFE Retimer from analysis":existing?"Enable RIFE Retimer":"Create RIFE Retimer");
+ if(!existing&&!fx.canAddProperty(name))throw Error("Missing Retimer");
+ app.beginUndoGroup(reuse?"Update Retimer from analysis":existing?"Enable Retimer":"Create Retimer");
  var added=0;
  try{
   if(existing&&!upd){

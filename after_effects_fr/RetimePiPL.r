@@ -11,7 +11,7 @@ resource 'PiPL' (16300) {
 			AEEffect
 		},
 		Name {
-			"Shiftloom RIFE Retimer"
+			"Shiftloom Retimer"
 		},
 		Category {
 			"Shiftloom"

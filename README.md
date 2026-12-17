@@ -6,13 +6,13 @@
 
 ## Nuke 17.1
 
-The OpenFX builds are retired after reports of freezes and repeated errors during playback. Avoid using them in working projects. The [native Linux installer](docs/INSTALL.md) includes Motion Align, Frame Repair, RIFE Retimer and the Shiftloom dock.
+The OpenFX builds are retired after reports of freezes and repeated errors during playback. Avoid using them in working projects. The [native Linux installer](docs/INSTALL.md) includes Motion Align, Frame Repair, Shiftloom Retimer and the Shiftloom dock.
 
 If you installed an earlier version, follow the removal guide for [Linux](docs/INSTALL.md) or [Windows](docs/INSTALL-Nuke-Windows.md). Keep your original scripts and saved results.
 
 ## After Effects on Windows
 
-The [Windows installer for After Effects 2026](docs/INSTALL-AE-2026.md) includes Motion Align 2, Frame Repair, RIFE Retimer, the Shiftloom panel, Face and RIFE CUDA. The [earlier Motion Align guide](docs/INSTALL-AE.md) covers the original single effect.
+The [Windows installer for After Effects 2026](docs/INSTALL-AE-2026.md) includes Motion Align 2, Frame Repair, Shiftloom Retimer, the Shiftloom panel, Face and RIFE CUDA. The [earlier Motion Align guide](docs/INSTALL-AE.md) covers the original single effect.
 
 ## Releases
 

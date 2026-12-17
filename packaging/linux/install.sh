@@ -149,6 +149,6 @@ mv -- "$temp/$node" "$profile/"; placed+=("$profile/$node")
 if [[ -f $init ]]; then cp -p "$init" "$backup/init.py"; fi
 mv -f -- "$temp/init.py" "$init"
 if (( online )); then rm -f -- "${downloads[@]}" || echo "Could not clear $cache" >&2; fi
-echo "Installed Motion Align, Frame Repair and RIFE Retimer in $profile/$node"
+echo "Installed Motion Align, Frame Repair and Shiftloom Retimer in $profile/$node"
 exit 0
 __SHIFTLOOM_PAYLOAD__

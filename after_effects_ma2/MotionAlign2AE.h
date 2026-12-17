@@ -38,7 +38,7 @@ enum ParamIndex : int {
   kParamHoldEnable = 10,  // checkbox, conditional
   kParamHoldFrame = 11,   // Target frame for Hold after frame, conditional
   kParamState = 12,       // hidden arbitrary manifest (persistent, undoable)
-  kParamExport = 13,      // Create RIFE Retimer
+  kParamExport = 13,      // Create Retimer
   kParamReset = 14,       // supervised button: Reset to analysis
   kParamStorage = 15,
   kParamAnalysis = 16,     // popup: Use saved settings (older projects only) | General | People | Face | Lips | Custom Mask

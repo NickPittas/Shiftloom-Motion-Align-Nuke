@@ -222,7 +222,7 @@ def place_retimer(node, update, active_view=1):
         return None
     lo, hi, times = retimer_times(owner, mapping, source_range)
     with (nuke.toNode(owner.fullName().rsplit(".", 1)[0]) if "." in owner.fullName() else nuke.root()):
-        nuke.Undo.begin("Update RIFE Retimer from analysis" if update else "Create RIFE Retimer")
+        nuke.Undo.begin("Update Retimer from analysis" if update else "Create Retimer")
         try:
             node = None
             if update:
@@ -264,7 +264,7 @@ def auto_retimer(node_name):
         if node is not None:
             place_retimer(node, True)
     except Exception as error:
-        nuke.tprint("Motion Align: RIFE Retimer not updated: %s" % error)
+        nuke.tprint("Motion Align: Retimer not updated: %s" % error)
 
 
 class Dock(W.QScrollArea):
@@ -459,7 +459,7 @@ class Dock(W.QScrollArea):
             row(main, "Engine", engine, None, self.control("protectCuts", "Protect cuts"))
             row(main, self.command("Analyze", "analyse"), self.command("Generate", "generate", "main"))
         if node.knob("generate") or node.knob("follow_performance"):
-            main.addWidget(self.action("Create RIFE Retimer", self.create_retimer))
+            main.addWidget(self.action("Create Retimer", self.create_retimer))
         if self.motion and node.knob("follow_performance"):
             main.addWidget(self.action("Reset to analysis", self.reset_retimer))
         self.status = label(wrap=True)
@@ -545,7 +545,7 @@ class Dock(W.QScrollArea):
         if any(a <= source.firstFrame() or b >= source.lastFrame() for a, b in runs):
             raise ValueError("Each repair needs a good frame on both sides.")
         with (nuke.toNode(owner.fullName().rsplit(".", 1)[0]) if "." in owner.fullName() else nuke.root()):
-            nuke.Undo.begin("Create RIFE Retimer")
+            nuke.Undo.begin("Create Retimer")
             try:
                 node = nuke.nodes.ShiftloomRetime(inputs=[source], xpos=owner.xpos()+150, ypos=owner.ypos())
                 node["mode"].setValue(2)

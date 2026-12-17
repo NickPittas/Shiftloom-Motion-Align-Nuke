@@ -2469,7 +2469,7 @@ PF_Err sequenceSetdown(PF_InData* in, PF_OutData* /*out*/) {
 }
 
 // The AE effect instance name of the Retimer the plug-ins made; a Retimer added by hand keeps AE's default name and is never written.
-constexpr char kOwnRetimerName[] = "RIFE Retimer (Shiftloom)";
+constexpr char kOwnRetimerName[] = "Retimer (Shiftloom)";
 
 // Engine edited in Effect Controls: the plug-in-made Retimer's Interpolator follows (RIFE CUDA 1, GIMM-VFI 2, BiM-VFI 3;
 // FFmpeg and RIFE CPU leave it unchanged). No plug-in-made Retimer on the layer is not an error. Nothing else is changed.

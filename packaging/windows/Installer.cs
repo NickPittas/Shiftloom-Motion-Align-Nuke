@@ -346,7 +346,7 @@ class Installer {
         Report("Windows account: "+Environment.UserName+"  Runtime: "+root+"  Release: "+Tag);
         Report("Log: "+log);
         string requested=null;
-        Report(Title+"\nMotion Align 2   |   Frame Repair   |   RIFE Retimer   |   Shiftloom panel\n");
+        Report(Title+"\nMotion Align 2   |   Frame Repair   |   Shiftloom Retimer   |   Shiftloom panel\n");
         try {
             foreach(var arg in args) {
                 if(arg=="--quiet") quiet=true;
