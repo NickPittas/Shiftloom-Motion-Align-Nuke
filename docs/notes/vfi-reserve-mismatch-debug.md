@@ -1,0 +1,39 @@
+# Debug: GIMM-VFI / BiM-VFI refused by a flat reserve while the dock says they fit (RTX 3080 10 GB, 1080p)
+
+Diagnosis from existing evidence only (HEAD 80f3643). Nothing was run.
+
+## Cause (confidence: high, read from code)
+
+The engine pre-check is a flat, size-independent number; the dock warning is a size-based fit. They disagree by design of two different sources.
+
+1. **Where the check happens.** `framerepair/Rife.cpp:391-398` `requireReserve(profile, model)`: for the CUDA backend it reads free VRAM with `fr::freeVram()` (NVML, `framerepair/Memory.cpp:128-173`) and throws `insufficient VRAM for <model> cuda: reserve N B, available M B` when `free < profile.reserveBytes`. Called once per session open: `Rife.cpp:1182` ("R1: nothing is spawned on failure"), before the worker is even started. The per-frame call at `Rife.cpp:853` and the post-open call at `:1206` run only for the CPU backend (the comment at `:851` says: "Once admitted, the worker reports actual allocation failures itself"). `openExclusive` (`Rife.h:109`, `Rife.cpp:1133`) takes `RifeConfig{...worker, model}` and a backend only; it has no frame width or height, so the check cannot be size-based as written. Both Nuke and AE reach it through the same C++ (`RifeSession::open` -> `openExclusive`; AE via `perf::makeRifeFactory`, `engine/perf/RifeBinding.cpp`).
+2. **What it compares.** `reserve_bytes` from `<runtime>/rife-profiles/{gimm-cuda,bim-cuda}.json` (parsed `Rife.cpp:312,356`). Values are flat: GIMM 8589934592 (8 GiB), BiM 9663676416 (9 GiB). Free on this card was 8365146112 B (7.79 GiB), so GIMM (8.00 > 7.79) and BiM (9.00 > 7.79) are refused at any frame size, including 256x256.
+3. **Where the values came from.** Plan `docs/notes/vfi-engines-plan-r2.md:231` (T5): "`reserve_bytes` from P2b peak (GIMM: 5.1 GiB allocated at 1080p, reserved figure from P2b; BiM: 8.9 GiB at 1080p; at 4K GIMM 8.88 GiB reserved and BiM 20.78 GiB reserved) plus margin". They were measured on Kamino-3's 24 GB RTX 4090 (`docs/notes/vfi-gimm-memory-result.md`). GIMM 8 GiB is about the 4K reserved figure (8.88 GiB, ds 0.25) rounded; BiM 9 GiB is the 1080p untiled reserved figure (8.9 GiB) plus almost nothing. So the two profiles are inconsistent with each other (GIMM = 4K-ish, BiM = 1080p) and neither is the actual frame's need. GIMM 1080p real peak is 5.10 GiB allocated; the dock's own fit for it is 6.28 GiB. The flat 8 GiB over-reserves 1080p GIMM by ~1.7 GiB and under-reserves BiM 4K by 11.8 GiB (20.78 reserved). On a 24 GB card it never mattered; on 10 GB it blocks GIMM at every size.
+4. **BiM at 1080p is untiled** in the engine: `n = ceil(sqrt(padded_px / (1920*1152)))`, 1080p pads to 1920x1152 so `n = 1`, original untiled path (plan D5b, `vfi-engines-plan-r2.md:39`; worker `framerepair/vfi_worker.py` BIM tile rule). Measured need: 8.9 GiB peak reserved (bake-off; dock fit 3.92 x 2.21 Mpx = 8.67 GiB). So on a 7.79 GiB-free card BiM 1080p genuinely may not fit untiled (the dock correctly shows it red); a 10 GB card needs tiling at 1080p for BiM, which is not measured (plan: "a tiled warm 1080p frame was not timed"). The 9 GiB flat reserve happens to be right for BiM 1080p only.
+5. **The worker already caps memory, so the flat reserve is redundant as a safety.** `vfi_worker.py:53` `VFI_MEM_FRACTION = 0.896`, applied at `:173` `torch.cuda.set_per_process_memory_fraction(VFI_MEM_FRACTION, 0)`; a real out-of-memory raises and exits with code 3 (named OOM error). Caveat: the cap is a fraction of **total** VRAM (about 8.7 GiB on a 10 GB card), not of free memory, so with the desktop holding ~2 GiB the cap sits above the 7.79 GiB actually free. On Windows (WDDM) the allocator can then spill to shared system memory instead of raising (result note, uncapped BiM 4K: 22 s per frame, "finished only by going past physical VRAM"). That is a slowdown risk, not a refusal.
+6. **Dock side.** `nuke/Shiftloom/native.py:76-90` `need_gib` (GIMM `5.40 + 0.42*Mpx`, BiM untiled `3.92*Mpx`, tiled `0.73 + 2.40*Mpx`, Mpx on padded pixels) with red test `free < need * 1.05` (`vfi-memory-warning-plan-r2.md` D2/D2b); AE `panel.js` copy. For RIFE CUDA the dock reads `rife-profiles/cuda.json` `reserve_bytes` (`native.py:71`), i.e. the same number `requireReserve` uses. That is the only engine where the two sources already agree. For GIMM/BiM the dock never reads `gimm-cuda.json` / `bim-cuda.json`.
+
+Result at 1080p on 7.79 GiB free: dock GIMM 6.28 x 1.05 = 6.6 GiB, not red; engine refuses (8.00 GiB). Dock BiM 8.67 x 1.05 = 9.1 GiB, red; engine refuses (9.00 GiB): consistent only by coincidence.
+
+## What the approved spec says
+
+`docs/notes/vfi-memory-warning-spec.md:9`: "Red = block?: 'Allow, warn only'. You can still pick it; if it really runs out you get the out-of-memory error as now." Plan r2 line 12: "Picking is never blocked; a real out-of-memory still shows the existing error." Plan D6 lists "blocking a run" as out of scope on purpose. So a pre-check that refuses GIMM/BiM before any frame is tried is inconsistent with the approved decision: the engine should attempt the run and fail only on a real CUDA out-of-memory (worker exit code 3, named error).
+
+## Fix proposal
+
+Recommended (matches the spec, smallest, one place for both hosts): **drop the flat pre-check for the model engines on CUDA; the dock warning is the only size-based gate and the worker's real OOM is the only refusal.**
+
+- `framerepair/Rife.cpp:1182` `requireReserve(impl->profile, model);`
+  - old: always refuses when free < flat `reserve_bytes`.
+  - new: `if (impl->profile.backend != Backend::Cuda || model == Model::Rife) requireReserve(impl->profile, model);` i.e. skip for GIMM and BiM on CUDA. RIFE CUDA keeps it (it is the number the dock already shows, and a small, size-independent one, 2.32 GiB on Kamino-3); CPU keeps it (spec is about graphics memory only; the CPU RAM checks at `:853`, `:930`, `:1206` stay).
+- Profiles `gimm-cuda.json` / `bim-cuda.json` keep `reserve_bytes` (field is mandatory and positive, `Rife.cpp:352,356`), now unused for those two. No profile re-issue, no worker change, no digest change. Nuke and AE both pick it up from the one C++ change (rebuild both plugins); the docks stay as they are.
+- Behaviour after: on the 10 GB card GIMM 1080p runs (needs about 6.3 GiB, 7.79 free). BiM 1080p is red in the dock and, if the user picks it, runs and either fits or raises the named out-of-memory error (exit 3) from the worker.
+
+Optional hardening (separate small task, only if the user wants spill avoided on busy cards): in `vfi_worker.py:173` use `min(0.896, 0.97 * free_at_open / total)` from `torch.cuda.mem_get_info()` so a busy GPU raises OOM instead of spilling to shared memory. This changes the worker file, so `worker_sha256` in all `*-cuda.json` profiles and the embedded digest must be re-issued on both machines; do not bundle it with the fix above.
+
+Alternative (rejected as default): make the engine check size-based with the same formulas. It needs the frame size at open (`RifeConfig`/`openExclusive` change plus every caller at `Rife.cpp:1067,1083,1098` and the AE/Nuke bindings), and puts a third copy of the fit constants in C++ next to `native.py` and `panel.js`. It also contradicts "warn only, never block" unless it merely logs. If a single source of truth is wanted later, the fit table should move into the profile JSON (per-engine `base_gib`, `per_mpx_gib`) read by C++, `native.py` and `panel.js`; that is new scope.
+
+## Open facts not established here
+
+- Real allocated (not reserved) peak of BiM 1080p untiled on a 10 GB card is not measured; whether it fits under 7.79 GiB free is unknown (reserved 8.9 GiB on the 4090 includes allocator slack).
+- Whether the installer's 256x256 checks passing but 1080p failing matches this: yes, they run the worker directly, not through `requireReserve` (the pre-check is C++ only).
