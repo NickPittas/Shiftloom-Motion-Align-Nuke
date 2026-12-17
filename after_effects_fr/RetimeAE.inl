@@ -6,7 +6,34 @@ constexpr char retimeName[] = "Shiftloom RIFE Retimer";
 struct RetimeData {
   double t;
   fr::Model model;
+  std::string info; // mode/a/b/t and checkout rects, for the failure log
 };
+// One line per failed checkout, appended (UTC timestamped) to
+// %LOCALAPPDATA%\ShiftloomPlugins\logs\retimer-ae.log. Never throws.
+void retimeLog(const std::string &msg) {
+  try {
+    SYSTEMTIME st{};
+    GetSystemTime(&st);
+    char stamp[40];
+    std::snprintf(stamp, sizeof stamp, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ ",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
+                  st.wSecond, st.wMilliseconds);
+    if (const char *local = std::getenv("LOCALAPPDATA")) {
+      const auto file = std::filesystem::path(local) / "ShiftloomPlugins" /
+                        "logs" / "retimer-ae.log";
+      std::error_code ec;
+      std::filesystem::create_directories(file.parent_path(), ec);
+      std::ofstream out(file, std::ios::app | std::ios::binary);
+      if (out)
+        out << stamp << "[Shiftloom RIFE Retimer] " << msg << "\n";
+    }
+  } catch (...) {
+  }
+}
+std::string rectText(const PF_LRect &r) {
+  return "(" + std::to_string(r.left) + "," + std::to_string(r.top) + "," +
+         std::to_string(r.right) + "," + std::to_string(r.bottom) + ")";
+}
 PF_Err retimeParams(PF_InData *in, PF_OutData *out) {
   PF_ParamDef mode{};
   mode.param_type = PF_Param_POPUP;
@@ -88,6 +115,10 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
                 : choice == 3 ? fr::Model::Bim
                               : fr::Model::Rife;
   data->t = b > a ? (at - a) / (b - a) : 0;
+  data->info = "mode=" + std::to_string(mode) + " at=" + std::to_string(at) +
+               " a=" + std::to_string(a) + " b=" + std::to_string(b) +
+               " t=" + std::to_string(data->t) +
+               " fps=" + std::to_string(fps);
   auto intersect = [](PF_LRect a, PF_LRect b) {
     PF_LRect r{std::max(a.left, b.left), std::max(a.top, b.top),
                std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
@@ -109,8 +140,29 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
     PF_CheckoutResult r{};
     auto e = x->cb->checkout_layer(in->effect_ref, 0, k + 1, &req, time.time,
                                    time.step, time.scale, &r);
-    if (e)
+    data->info += " | layer" + std::to_string(k + 1) +
+                  " frame=" + std::to_string(frame) +
+                  " time=" + std::to_string(time.time) + "/" +
+                  std::to_string(time.scale) + " step=" +
+                  std::to_string(time.step) + " req=" + rectText(req.rect) +
+                  " result=" + rectText(r.result_rect) +
+                  " max=" + rectText(r.max_result_rect);
+    if (e) {
+      retimeLog("pre-render checkout_layer failed: param id " +
+                std::to_string(k + 1) + " host error " +
+                std::to_string(int(e)) + " | " + data->info);
       return e;
+    }
+    if (r.result_rect.right <= r.result_rect.left ||
+        r.result_rect.bottom <= r.result_rect.top) {
+      // Nothing to render at this time: an empty result, not an error.
+      retimeLog("pre-render empty result_rect: param id " +
+                std::to_string(k + 1) + " | " + data->info);
+      x->output->result_rect = PF_LRect{};
+      x->output->max_result_rect = r.max_result_rect;
+      x->output->solid = FALSE;
+      return PF_Err_NONE;
+    }
     // AE returns the actual downsampled layer bounds, including any crop.
     available = k ? intersect(available, r.result_rect) : r.result_rect;
     maximum = k ? intersect(maximum, r.max_result_rect) : r.max_result_rect;
@@ -131,10 +183,23 @@ PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
   if (!data || !ws)
     refuse("Missing RIFE render context");
   LayerPix a(in, x->cb, 1), b(in, x->cb, 2);
-  a.get();
+  // Host errors go back to After Effects unchanged (no message, no blank
+  // frame), so AE can retry the render itself.
+  auto grab = [&](LayerPix &p) {
+    const PF_Err ce = x->cb->checkout_layer_pixels(in->effect_ref, p.id, &p.w);
+    p.held = ce == PF_Err_NONE;
+    if (ce)
+      retimeLog("render checkout_layer_pixels failed: param id " +
+                std::to_string(p.id) + " host error " +
+                std::to_string(int(ce)) + " | " + data->info);
+    return ce;
+  };
+  if (const PF_Err ce = grab(a))
+    return ce;
   auto image = worldToImage(*a.w, worldFormat(ws.get(), a.w));
   if (data->t > 0) {
-    b.get();
+    if (const PF_Err ce = grab(b))
+      return ce;
     if (!b.w || b.w->origin_x != a.w->origin_x ||
         b.w->origin_y != a.w->origin_y)
       refuse("RIFE input origins differ.");
