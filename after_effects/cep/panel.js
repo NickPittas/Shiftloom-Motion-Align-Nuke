@@ -251,7 +251,43 @@ function number(id){
     throw Error("Enter a valid number for "+field.parentElement.textContent.trim()+".");
   return Number(field.value);
 }
+// Retimer status: one machine-wide file, "busy <engine> <frame>" or "idle", written by the Retimer around each frame it computes.
+let interpolating = false, savedText = "", savedError = false, shownText = "";
+function endInterpolating() {
+  if (!interpolating) return;
+  interpolating = false;
+  $("monitor").hidden = true;
+  $("cancel").hidden = false;
+  $("percent").hidden = false;
+  if ($("status").textContent === shownText) message(savedText, savedError);
+}
+function showInterpolating(engine, frame) {
+  const text = "Interpolating frame " + frame + " · " + engine;
+  if (!interpolating) {
+    interpolating = true;
+    savedText = $("status").textContent;
+    savedError = $("status").classList.contains("error");
+    $("monitor").hidden = false;
+    $("cancel").hidden = true;
+    $("percent").hidden = true;
+    $("monitor").querySelector("progress").removeAttribute("value");
+  }
+  shownText = text;
+  message(text);
+}
+function pollRetimerStatus() {
+  if (document.hidden || locked || !state.retimer || !state.retimerStatus || !window.cep || !window.cep.fs) return endInterpolating();
+  const result = window.cep.fs.readFile(state.retimerStatus);
+  if (result.err || !result.data) return;
+  const parts = result.data.trim().split(/\s+/);
+  if (parts[0] === "idle") return endInterpolating();
+  if (parts[0] !== "busy" || parts.length < 3 || !/^\d+(\.\d+)?$/.test(parts[parts.length - 1])) return;
+  showInterpolating(parts.slice(1, -1).join(" "), parts[parts.length - 1]);
+}
 function progress(n){
+  interpolating = false;
+  $("cancel").hidden = false;
+  $("percent").hidden = false;
   $("monitor").hidden=false;
   $("percent").textContent=n+"%";
   $("monitor").querySelector("progress").value=n;
@@ -413,6 +449,7 @@ if(host) {
     if(locked&&Number(e.data)>=0)progress(Number(e.data));
   });
   invoke("inspect");
+  setInterval(pollRetimerStatus, 400);
   const readyToRefresh=()=>!locked&&!seeking&&pointer===null&&applyTimer===null&&!document.hidden&&state.stamp&&
     !document.activeElement.matches("input,select");
   setInterval(()=>{

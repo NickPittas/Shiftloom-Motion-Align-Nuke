@@ -115,6 +115,8 @@
         state.width=l.source?l.source.width:0;state.height=l.source?l.source.height:0;
         state.smi=root?root+"\\System32\\nvidia-smi.exe":"";
         state.runtime=$.getenv("SHIFTLOOM_PLUGIN_RUNTIME")||(local?local+"\\ShiftloomPlugins\\runtime":"");
+        // The Retimer writes "busy <engine> <frame>" / "idle" here around each interpolated frame (one file per machine).
+        state.retimerStatus=local?local+"\\ShiftloomPlugins\\logs\\retimer-status.txt":"";
     }
     // Motion Align 2 manual-match pairs: pair parameter n (0..23) = enable, Target frame, Source frame of pair k=floor(n/3).
     // The pairs sit in the topic group at index 20. If ExtendScript exposes them nested under that group, use the group's
