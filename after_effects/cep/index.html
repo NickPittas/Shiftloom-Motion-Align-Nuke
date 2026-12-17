@@ -7,20 +7,21 @@
 <strong>Shiftloom</strong><span id="layer">Select a footage layer</span></header>
 <fieldset id="controls" hidden>
 <nav><button data-tab="0" aria-pressed="true">Motion Align</button><button data-tab="1">Frame Repair</button><button data-tab="2">RIFE Retimer</button></nav>
-<div class="row"><button data-action="connect">Add / Connect</button><button data-action="read">Read settings</button><button data-action="storage" data-tabs="01">Storage…</button></div>
+<div class="row"><button data-action="connect">Add / Connect</button><button data-action="storage" data-tabs="01">Storage…</button></div>
 <section data-tabs="01">
 <label data-tabs="0">Target<select id="target"><option value="0">Choose Target</option></select></label>
 <div class="row" data-tabs="0"><label>Analysis<select id="analysis"></select></label><small id="analysisSaved" hidden></small></div>
 <div class="row" id="maskRow" hidden><label>Mask layer<select id="maskLayer"></select></label><label>Mask channel<select id="maskChannel"></select></label></div>
-<label>Engine<select id="engine"></select></label>
+<label>Engine<select id="engine"></select></label><small id="retimerUses"></small>
 <div class="checks"><label><input id="cuts" type="checkbox"><span id="cutsLabel">Detect cuts</span></label>
 <label data-tabs="0"><input type="checkbox" id="whole">Whole frames</label></div>
 <div class="row" hidden><label class="check"><input type="checkbox" id="follow">Follow performance</label>
 <select id="priority" aria-label="Follow priority"><option value="1">Face</option><option value="2">Lips</option></select></div>
 <div class="row" id="holdRow" data-tabs="0"><label class="check"><input type="checkbox" id="hold">Hold after</label><label>Target frame<input type="number" id="at" value="0" min="0"></label></div>
-<div class="row"><button data-action="apply">Apply settings</button><button class="primary" data-action="analyse">Analyse</button><button data-tabs="1" class="primary" data-action="generate">Generate</button></div>
+<div class="row"><button class="primary" data-action="analyse">Analyse</button><button data-tabs="1" class="primary" data-action="generate">Generate</button></div>
 </section>
 <section data-tabs="2">
+<div class="row"><label>Interpolator<select id="interp"><option value="1">RIFE</option><option value="2">GIMM-VFI</option><option value="3">BiM-VFI</option></select></label></div>
 <div class="row"><label>Speed %<input id="speed" type="number" value="100" step="any"></label><button data-action="speed">Use speed</button></div>
 <div class="row"><label>Source frame<input id="position" type="number" step="any" value="0"></label><button class="primary" data-action="key">Set frame key</button></div>
 <div class="row"><label title="Zero follows the composition rate">Source fps<input id="fps" type="number" value="0" step="any"></label><button data-action="fps">Apply fps</button></div>
@@ -31,7 +32,7 @@
 <section class="chart">
 <div class="row"><strong id="title">Mapping</strong><small id="count"></small></div>
 <canvas id="graph" tabindex="0" aria-label="Frame graph. Click or drag to scrub, or use arrow keys"></canvas>
-<div id="legend"></div><output id="sample">Read settings to load frames</output>
+<div id="legend"></div><output id="sample">Select a footage layer with a Shiftloom effect</output>
 </section>
 <section data-tabs="0">
 <strong>Manual matches</strong><small id="pins">No manual matches</small>

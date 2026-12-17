@@ -3,7 +3,7 @@
 const $ = id => document.getElementById(id);
 const host = window.__adobe_cep__;
 const palette = ["#50dcca", "#79b4ff", "#ffb947", "#ff7587"];
-let checking = false, editing = false;
+let checking = false, applyTimer = null;
 let tab = 0, state = {}, points = [], start = 0, end = 1, locked = false;
 let kept = "";
 function message(text, error = false) {
@@ -208,8 +208,10 @@ function render(data,action) {
       options("maskChannel",[[1,"Alpha"],[2,"Luma"]],data.maskChannel);
       $("analysisSaved").textContent=data.savedLabel?"Saved: "+data.savedLabel:"";
     }
-    for(const id of ["engine","at","speed","position","fps","left","right"])
+    for(const id of ["engine","interp","at","speed","position","fps","left","right"])
       if(data[id]!==undefined)$(id).value=data[id];
+    // A plug-in-made Retimer follows the Engine choice; a Retimer added by hand does not.
+    $("retimerUses").textContent=data.retimerOwn?"Retimer: "+(["RIFE","GIMM-VFI","BiM-VFI"][data.interp-1]||""):"";
     for(const id of ["cuts","whole","hold"])$(id).checked=!!data[id];
     $("pins").textContent=(data.pins||[]).map(([a,b])=>a+" → "+b).join("    ·    ")||"No manual matches";
     visibility();
@@ -223,17 +225,18 @@ function render(data,action) {
     $("count").textContent=points.length+" saved · "+points.filter(p=>p[2]===1).length+" interpolated";
   }else $("count").textContent=data.mode?["Speed","Source frame","Repair spans"][data.mode-1]+" · "+data.keys+" keys":"";
   draw();
-  $("sample").textContent="Read settings to load frames";
+  $("sample").textContent="Select a footage layer with a Shiftloom effect";
   sample(data.time,false);
   // A failed action's error stays until the next action or a layer change; refresh renders keep it.
-  if(data.error&&action!=="inspect"&&action!=="read")kept=data.error;
+  if(data.error&&action!=="inspect")kept=data.error;
   else if(data.layer!==lastLayer)kept="";
-  if((action==="inspect"||action==="read")&&!data.error&&!data.notice&&kept)message(kept,true);
+  if(action==="inspect"&&!data.error&&!data.notice&&kept)message(kept,true);
   else message(data.error||data.notice||data.message||"Ready",!!data.error);
   paint();
   if(data.name){
     // An effect-menu pick on the same layer reaches the status line; errors, notices and finished actions stay.
-    if((action==="inspect"||action==="read")&&!data.error&&!data.notice&&data.layer===lastLayer&&data.tab===lastTab&&lastEngine!==undefined&&data.engine!==lastEngine){
+    if(action==="engine"&&!data.error&&!data.notice&&engineRed(engineName()))message(WARN+engineName()+".");
+    if(action==="inspect"&&!data.error&&!data.notice&&data.layer===lastLayer&&data.tab===lastTab&&lastEngine!==undefined&&data.engine!==lastEngine){
       const name=engineName();
       if(engineRed(name))message(WARN+name+".");
     }
@@ -253,9 +256,14 @@ function progress(n){
   $("percent").textContent=n+"%";
   $("monitor").querySelector("progress").value=n;
 }
+function cancelApply(){
+  clearTimeout(applyTimer);
+  applyTimer=null;
+}
 function invoke(action,time){
   if(locked||seeking||pointer!==null)return;
-  if(action!=="inspect"&&action!=="read")kept="";
+  cancelApply();
+  if(action!=="inspect")kept="";
   if(!host)return message("Open Shiftloom in After Effects.",true);
   const input={time};
   try{
@@ -266,7 +274,7 @@ function invoke(action,time){
       if(tab===0&&["analyse","apply"].includes(action)){
         // Analysis mode and mask picker; the bridge validates them against the live effect.
         const mode=Number($("analysis").value);
-        if(!(mode>=1&&mode<=6))throw Error("Read settings before choosing an Analysis mode.");
+        if(!(mode>=1&&mode<=6))throw Error("Select a layer with Motion Align 2 first.");
         input.analysis=mode;input.maskLayer=Number($("maskLayer").value);input.maskChannel=Number($("maskChannel").value);
       }
     }
@@ -274,6 +282,8 @@ function invoke(action,time){
       input.pinTarget=number("pinTarget");
       if(action==="pin")input.pinSource=number("pinSource");
     }
+    if(action==="engine")input.engine=number("engine");
+    if(action==="interp")input.value=number("interp");
     if(action==="mix")input.value=number("mix");
     if(action==="span"){input.left=number("left");input.right=number("right");}
     if(["speed","fps","key"].includes(action))input.value=number(action==="key"?"position":action);
@@ -299,8 +309,6 @@ function invoke(action,time){
         setTimeout(()=>host.evalScript(bridge+".poll()",reply),300);
         return;
       }
-      if ((!data.error || data.applied) && action!=="storage")
-        editing=false;
       render(data,action);
     }catch(e){message("After Effects could not return the action result. "+String(raw).slice(0,160),true);}
     clearInterval(monitor);
@@ -314,16 +322,26 @@ function invoke(action,time){
 document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.dataset.action));
 document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
   if(locked||seeking||pointer!==null)return;
+  cancelApply();
   selectTab(Number(el.dataset.tab));invoke("inspect");
 });
-$("controls").oninput=()=>{editing=true;};
+// Controls write to the effect as soon as they change: Engine and Interpolator at once, the rest after a short pause.
+const autoApply=["target","analysis","maskLayer","maskChannel","cuts","whole","hold","at"];
 $("controls").onchange=e=>{
-  editing=true;visibility();
-  if(e&&e.target&&e.target.id==="engine"){
+  visibility();
+  const id=e&&e.target&&e.target.id;
+  if(id==="engine"){
     const name=engineName();
     paint();
     if(engineRed(name))message(WARN+name+".");
     else if($("status").textContent.startsWith(WARN))message("Ready");
+    invoke("engine");
+  }else if(id==="interp")invoke("interp");
+  else if(autoApply.includes(id)){
+    cancelApply();
+    if(locked)return;
+    if(tab===0&&Number($("analysis").value)===6&&Number($("maskLayer").value)===0)return message("Choose a mask layer.");
+    applyTimer=setTimeout(()=>{applyTimer=null;invoke("apply");},400);
   }
 };
 // An Effect Controls pick only reaches the dock when no field here keeps focus.
@@ -395,7 +413,7 @@ if(host) {
     if(locked&&Number(e.data)>=0)progress(Number(e.data));
   });
   invoke("inspect");
-  const readyToRefresh=()=>!locked&&!seeking&&pointer===null&&!editing&&!document.hidden&&state.stamp&&
+  const readyToRefresh=()=>!locked&&!seeking&&pointer===null&&applyTimer===null&&!document.hidden&&state.stamp&&
     !document.activeElement.matches("input,select");
   setInterval(()=>{
     if(checking||!readyToRefresh())return;
