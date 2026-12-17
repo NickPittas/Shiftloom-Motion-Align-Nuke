@@ -6,6 +6,7 @@ namespace {
 constexpr char retimeName[] = "Shiftloom RIFE Retimer";
 struct RetimeData {
   double t;
+  double at = 0; // Source frame being interpolated, for the status file
   fr::Model model;
   std::string info; // mode/a/b/t and checkout rects, for the failure log
   bool empty = false; // pre-render declared an empty result: render writes nothing
@@ -35,6 +36,48 @@ void retimeLog(const std::string &msg) {
   } catch (...) {
   }
 }
+// One line, overwritten, in %LOCALAPPDATA%\ShiftloomPlugins\logs\retimer-status.txt: "busy <engine> <frame>" while any render
+// computes an interpolated frame, "idle" otherwise (the dock shows it as a progress line). Never throws; the mutex is held only
+// for the file write, never across a host callback or the worker call.
+std::mutex retimeStatusMutex;
+int retimeStatusActive = 0;
+void retimeStatusWrite(const std::string &line) {
+  try {
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
+    if (!local || !*local)
+      return;
+    const auto file = std::filesystem::path(std::wstring(local)) /
+                      "ShiftloomPlugins" / "logs" / "retimer-status.txt";
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    std::ofstream out(file, std::ios::trunc | std::ios::binary);
+    if (out)
+      out << line << "\n";
+  } catch (...) {
+  }
+}
+struct RetimeBusy {
+  RetimeBusy(const char *engine, double frame) {
+    try {
+      char text[96];
+      std::snprintf(text, sizeof text, "busy %s %.2f", engine, frame);
+      std::lock_guard<std::mutex> lock(retimeStatusMutex);
+      ++retimeStatusActive;
+      retimeStatusWrite(text);
+    } catch (...) {
+    }
+  }
+  ~RetimeBusy() {
+    try {
+      std::lock_guard<std::mutex> lock(retimeStatusMutex);
+      if (retimeStatusActive > 0 && --retimeStatusActive == 0)
+        retimeStatusWrite("idle");
+    } catch (...) {
+    }
+  }
+  RetimeBusy(const RetimeBusy &) = delete;
+  RetimeBusy &operator=(const RetimeBusy &) = delete;
+};
 std::string rectText(const PF_LRect &r) {
   return "(" + std::to_string(r.left) + "," + std::to_string(r.top) + "," +
          std::to_string(r.right) + "," + std::to_string(r.bottom) + ")";
@@ -120,6 +163,7 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
                 : choice == 3 ? fr::Model::Bim
                               : fr::Model::Rife;
   data->t = b > a ? (at - a) / (b - a) : 0;
+  data->at = at;
   data->info = "mode=" + std::to_string(mode) + " at=" + std::to_string(at) +
                " a=" + std::to_string(a) + " b=" + std::to_string(b) +
                " t=" + std::to_string(data->t) +
@@ -139,8 +183,9 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
       rate = qMake(std::llround(fps * 1000000), 1000000);
     auto fd = qDiv(Q{1, 1}, rate);
     const auto time = makeCoTime(qMul(Q{std::int64_t(frame), 1}, fd), fd);
+    // The host's own requested rectangle: a request for the whole layer when AE asked for less (or for a cropped layer) is
+    // answered with a host error.
     PF_RenderRequest req = x->input->output_request;
-    req.rect = {0, 0, in->width, in->height};
     req.preserve_rgb_of_zero_alpha = TRUE;
     PF_CheckoutResult r{};
     auto e = x->cb->checkout_layer(in->effect_ref, 0, k + 1, &req, time.time,
@@ -218,6 +263,10 @@ PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
     if (!b.w || b.w->origin_x != a.w->origin_x ||
         b.w->origin_y != a.w->origin_y)
       refuse("RIFE input origins differ.");
+    RetimeBusy busy(data->model == fr::Model::Gimm  ? "GIMM-VFI"
+                    : data->model == fr::Model::Bim ? "BiM-VFI"
+                                                    : "RIFE",
+                    data->at);
     image = fr::RifeSession::retimePreview(std::move(image),
                        worldToImage(*b.w, worldFormat(ws.get(), b.w)), data->t,
                        rifeWorkerPath(),
@@ -275,6 +324,11 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
       fr::RifeSession::stopRetime();
       break;
     case PF_Cmd_GLOBAL_SETUP:
+      {
+        std::lock_guard<std::mutex> lock(retimeStatusMutex);
+        retimeStatusActive = 0;
+        retimeStatusWrite("idle");
+      }
       out->my_version = ae::kEffectVersion;
       out->out_flags = 0x02000006;
       out->out_flags2 = 0x08021400;
@@ -292,10 +346,12 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
   } catch (const fr::Error &e) {
     if (e.kind() == fr::ErrorKind::Cancelled)
       return PF_Interrupt_CANCEL;
+    retimeLog(std::string("error: ") + e.what());
     setMessage(out, std::string("Shiftloom RIFE Retimer: ") + e.what());
   } catch (const std::bad_alloc &) {
     return PF_Err_OUT_OF_MEMORY;
   } catch (const std::exception &e) {
+    retimeLog(std::string("error: ") + e.what());
     setMessage(out, std::string("Shiftloom RIFE Retimer: ") + e.what());
   } catch (...) {
     return PF_Err_INTERNAL_STRUCT_DAMAGED;
