@@ -15,6 +15,93 @@ function options(id, entries, value) {
   entries.forEach(([key, title]) => box.add(new Option(title, key)));
   box.value = value;
 }
+// Engine memory warning. mem: free MiB of the NVIDIA card; null = unknown or ambiguous (nothing red); -1 = no card.
+const RED = "#ff6b6b", WARN = "Not enough graphics memory for ";
+let mem = null, rife, lastKey = "", lastLayer, lastTab, lastEngine;
+function freeMib(cb) {
+  let done = false, pid = -1, out = "", guard = null;
+  function settle(value) {
+    if (done) return;
+    done = true;
+    clearTimeout(guard);
+    cb(value);
+  }
+  function parse() {
+    const lines = out.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (lines.length !== 1 || !/^\d+$/.test(lines[0])) return null;
+    return Number(lines[0]);
+  }
+  try {
+    const proc = window.cep.process;
+    if (!state.smi) return settle(null);
+    const made = proc.createProcess(state.smi, "--query-gpu=memory.free", "--format=csv,noheader,nounits");
+    // A missing nvidia-smi.exe is the only way to see "no card": onquit carries no exit code.
+    if (made.err !== 0) return settle(made.err === 3 || made.err === 8 ? -1 : null);
+    pid = made.data;
+    guard = setTimeout(() => {
+      try { proc.terminate(pid); } catch (e) {}
+      settle(null);
+    }, 5000);
+    proc.stdout(pid, text => { out += text; });
+    proc.onquit(pid, () => setTimeout(() => settle(parse()), 150));
+  } catch (e) { settle(null); }
+}
+function rifeReserveGib() {
+  if (rife === undefined) {
+    rife = null;
+    try {
+      const file = window.cep.fs.readFile(state.runtime + "\\rife-profiles\\cuda.json");
+      if (!file.err) {
+        const bytes = Number(JSON.parse(file.data).reserve_bytes);
+        if (Number.isFinite(bytes)) rife = bytes / 1024 ** 3;
+      }
+    } catch (e) {}
+  }
+  return rife;
+}
+function needGib(name, w, h) {
+  // Fits through the measured peak-reserved points; same padding and tile rule as vfi_worker.py (identical to native.py).
+  if (name === "GIMM-VFI") {
+    const pad = 32;
+    return 5.40 + 0.42 * (Math.ceil(w / pad) * pad) * (Math.ceil(h / pad) * pad) / 1e6;
+  }
+  if (name === "BiM-VFI") {
+    const pad = 128, pw = Math.ceil(w / pad) * pad, ph = Math.ceil(h / pad) * pad;
+    let n = 1;
+    while (n * n * (1920 * 1152) < pw * ph) n++;
+    const mpx = pw * ph / 1e6;
+    return n === 1 ? 3.92 * mpx : 0.73 + 2.40 * mpx;
+  }
+  if (name === "RIFE CUDA") return rifeReserveGib();
+  return null;
+}
+function isRed(name, w, h, free) {
+  if (!["GIMM-VFI", "BiM-VFI", "RIFE CUDA"].includes(name)) return false;
+  if (free === null || free === undefined) return false;
+  if (free < 0) return true;
+  const need = w > 0 && h > 0 ? needGib(name, w, h) : name === "RIFE CUDA" ? rifeReserveGib() : null;
+  if (need === null) return false;
+  return free / 1024 < need * (name === "RIFE CUDA" ? 1.0 : 1.05);
+}
+function engineName() {
+  const option = $("engine").selectedOptions[0];
+  return option ? option.text : "";
+}
+function engineRed(name) { return isRed(name, state.width, state.height, mem); }
+function paint() {
+  let selected = false;
+  for (const option of $("engine").options) {
+    const red = engineRed(option.text);
+    option.style.color = red ? RED : "";
+    if (red && option.selected) selected = true;
+  }
+  $("engine").style.color = selected ? RED : "";
+}
+function measure(then) {
+  freeMib(value => {
+    try { mem = value; rife = undefined; paint(); } finally { if (then) then(); }
+  });
+}
 function visibility() {
   // Analysis (T14d): the saved entry names the mode it uses; the mask controls exist only for Custom Mask.
   const mode = Number($("analysis").value);
@@ -44,6 +131,7 @@ function selectTab(index) {
     $("legend").appendChild(span);
   });
   visibility();
+  paint();
 }
 function draw() {
   const canvas = $("graph"), w = canvas.clientWidth, h = canvas.clientHeight;
@@ -137,6 +225,17 @@ function render(data,action) {
   $("sample").textContent="Read settings to load frames";
   sample(data.time,false);
   message(data.error||data.notice||data.message||"Ready",!!data.error);
+  paint();
+  if(data.name){
+    // An effect-menu pick on the same layer reaches the status line; errors, notices and finished actions stay.
+    if(!data.error&&!data.notice&&!data.message&&data.layer===lastLayer&&data.tab===lastTab&&data.engine!==lastEngine){
+      const name=engineName();
+      if(engineRed(name))message(WARN+name+".");
+    }
+    lastLayer=data.layer;lastTab=data.tab;lastEngine=data.engine;
+    const key=data.layer+":"+data.width+"x"+data.height;
+    if(data.layer!==undefined&&key!==lastKey){lastKey=key;measure();}
+  }
 }
 function number(id){
   const field=$(id);
@@ -209,7 +308,9 @@ function invoke(action,time){
     $("monitor").hidden=true;$("controls").disabled=false;$("cancel").disabled=false;locked=false;
   }
   // All arguments are fixed command names, bounded numbers and booleans.
-  host.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);
+  const go=()=>host.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);
+  // Free memory is read right before these start; the run always continues, whatever the reading returns.
+  if(["analyse","retime","generate"].includes(action))measure(go);else go();
 }
 document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.dataset.action));
 document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
@@ -217,7 +318,16 @@ document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
   selectTab(Number(el.dataset.tab));invoke("inspect");
 });
 $("controls").oninput=()=>{editing=true;};
-$("controls").onchange=()=>{editing=true;visibility();};
+$("controls").onchange=e=>{
+  editing=true;visibility();
+  if(e&&e.target&&e.target.id==="engine"){
+    const name=engineName();
+    if(engineRed(name))message(WARN+name+".");
+    else if($("status").textContent.startsWith(WARN))message("Ready");
+  }
+};
+// An Effect Controls pick only reaches the dock when no field here keeps focus.
+window.onblur=()=>{const a=document.activeElement;if(a&&a.matches("input,select"))a.blur();};
 $("cancel").onclick=()=>{
   if(!state.cancelPath||!window.cep||!window.cep.fs||window.cep.fs.writeFile(state.cancelPath,"cancel").err)
     return message("Press Escape in After Effects to cancel.",true);

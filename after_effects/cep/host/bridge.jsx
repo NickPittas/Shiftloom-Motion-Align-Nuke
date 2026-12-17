@@ -71,6 +71,11 @@
         state.time=c.time;state.fd=c.frameDuration;
         state.start=Math.max(0,l.inPoint);
         state.end=Math.max(state.start+c.frameDuration,Math.min(l.outPoint,c.duration)-c.frameDuration);
+        // Engine memory warning: the Source size the engine interpolates, the nvidia-smi path and the plugin runtime folder.
+        var local=$.getenv("LOCALAPPDATA"),root=$.getenv("SystemRoot");
+        state.width=l.source?l.source.width:0;state.height=l.source?l.source.height:0;
+        state.smi=root?root+"\\System32\\nvidia-smi.exe":"";
+        state.runtime=$.getenv("SHIFTLOOM_PLUGIN_RUNTIME")||(local?local+"\\ShiftloomPlugins\\runtime":"");
     }
     // Motion Align 2 manual-match pairs: pair parameter n (0..23) = enable, Target frame, Source frame of pair k=floor(n/3).
     // The pairs sit in the topic group at index 20. If ExtendScript exposes them nested under that group, use the group's
