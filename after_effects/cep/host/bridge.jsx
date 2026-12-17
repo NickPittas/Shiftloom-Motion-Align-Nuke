@@ -24,6 +24,7 @@
         return "{"+a.join(",")+"}";
     }
     var ma = "Shiftloom Motion Align 2", fr = "Shiftloom Frame Repair", rt = "Shiftloom RIFE Retimer";
+    var rtLabel = "Shiftloom Retimer";
     function selected(){
         var c=app.project.activeItem;
         if(!(c instanceof CompItem)||c.selectedLayers.length!==1)throw Error("Select one Source layer.");
@@ -68,7 +69,7 @@
     }
     function needRetimer(l){
         var r=shownRetimer(l);
-        if(!r)throw Error("Use Add / Connect to apply "+rt+".");
+        if(!r)throw Error("Use Add / Connect to apply "+rtLabel+".");
         return r;
     }
     function pick(l,tab,create,optional){
@@ -80,7 +81,7 @@
                 var m=effect(l,ma,false,true);
                 if(m){r.moveTo(m.propertyIndex);r=retimerOf(l,false);r.enabled=true;effect(l,ma).enabled=false;}
             }
-            if(!r&&!optional)throw Error("Use Add / Connect to apply "+rt+".");
+            if(!r&&!optional)throw Error("Use Add / Connect to apply "+rtLabel+".");
             return r;
         }
         return effect(l,tab===0?ma:fr,create,optional);
@@ -360,7 +361,7 @@
                 }
                 var f=pick(l,tab,action==="connect",inspect);
                 if(read)syncRetimer(l);
-                if(!f){state.message="Click Add / Connect to apply "+[ma,fr,rt][tab]+".";return encode(state);}
+                if(!f){state.message="Click Add / Connect to apply "+[ma,fr,rtLabel][tab]+".";return encode(state);}
                 if(read){
                     if(tab===2)readTiming(l,f);
                     else{settings(l,f);queue(l,f,tab===0?1:8);}
