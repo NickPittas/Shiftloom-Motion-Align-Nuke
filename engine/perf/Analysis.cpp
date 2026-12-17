@@ -424,7 +424,7 @@ void validate(const Analysis& a) {
     double fraction = 0.0;
     std::memcpy(&fraction, &s.fractionBits, sizeof fraction);
     if (!std::isfinite(fraction) || fraction <= 0.0 || fraction >= 1.0) refuse("the slot has no interior fraction");
-    if (s.alpha > Alpha::Straight) refuse("the slot names an unknown alpha");
+    if (s.alpha > Alpha::Premultiplied) refuse("the slot names an unknown alpha");
   }
   std::int64_t previous = -1;
   for (const DonorProof& d : a.samples.donors) {

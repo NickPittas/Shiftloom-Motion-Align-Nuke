@@ -241,17 +241,11 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
     if (image.width != width || image.height != height || image.rgba.size() != pixels * 4)
       broke(at + "the synthesized picture has another size");
     // The worker returns RGB only, so alpha is blended from the two donors at the fraction. Donors without an alpha
-    // channel give opaque output. Premultiplied donors give premultiplied RGB, stored un-premultiplied because the slot is Straight.
+    // channel give opaque output; premultiplied donors give premultiplied RGB and the slot keeps the donors' label.
     const bool hasAlpha = a->picture.alpha != Alpha::None;
-    const bool premultiplied = a->picture.alpha == Alpha::Premultiplied;
-    for (std::size_t i = 3; i < image.rgba.size(); i += 4) {
-      const float al = hasAlpha ? static_cast<float>((1.0 - fraction) * a->picture.rgba[i] + fraction * b->picture.rgba[i])
-                                : 1.0f;
-      image.rgba[i] = al;
-      if (premultiplied) {
-        for (std::size_t c = i - 3; c < i; ++c) image.rgba[c] = al > 0.0f ? image.rgba[c] / al : 0.0f;
-      }
-    }
+    for (std::size_t i = 3; i < image.rgba.size(); i += 4)
+      image.rgba[i] = hasAlpha ? static_cast<float>((1.0 - fraction) * a->picture.rgba[i] + fraction * b->picture.rgba[i])
+                               : 1.0f;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(image.rgba.data());
     const std::size_t size = image.rgba.size() * sizeof(float);
     Slot s;
@@ -262,7 +256,7 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
     s.height = height;
     s.originX = a->proof.originX;
     s.originY = a->proof.originY;
-    s.alpha = a->picture.alpha == Alpha::None ? Alpha::None : Alpha::Straight;
+    s.alpha = a->picture.alpha;
     s.lo = want.lo;
     s.hi = want.hi;
     s.fractionBits = want.bits;
