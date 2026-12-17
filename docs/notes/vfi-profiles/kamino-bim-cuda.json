@@ -1,0 +1,18 @@
+{
+ "schema": "shiftloom-rife-profile-2",
+ "protocol": "shiftloom-rife-1",
+ "adapter": "shiftloom-rife-worker-1",
+ "backend": "cuda",
+ "worker_sha256": "e43cc9a920c2aeb541a54b786f8aaf5ab45806a36b4c8c1753c50f2b99d7b86f",
+ "source_tree_sha256": "0b857211ee097096dc8c163cc2237212474bd65c1f5920467c1db8ea70185f4f",
+ "flownet_sha256": "510cbcb07a7f8fcb17b4da241bbee2a6e20a8eb9bb423cf4df4815b7cd6d1cc0",
+ "runtime_lock_sha256": "9e456fae423b7920dd303fbb6c6fe9878eb838a70e9ca28102c2b3186aae799b",
+ "manifest_sha256": "ee074c71194493031b8f005598cfb60d3fec984b0456499d5d6fb897be1fff8b",
+ "max_padded_grid": 268435456,
+ "open_deadline_secs": 60,
+ "request_deadline_secs": 30,
+ "cleanup_deadline_secs": 5,
+ "reserve_bytes": 11811160064,
+ "transport": "f32-extended-1",
+ "approved": true
+}
