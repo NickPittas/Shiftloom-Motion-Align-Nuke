@@ -28,8 +28,8 @@ function freeMib(cb) {
   }
   function parse() {
     const lines = out.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    if (lines.length !== 1 || !/^\d+$/.test(lines[0])) return null;
-    return Number(lines[0]);
+    if (!lines.length || !lines.every(line => /^\d+$/.test(line))) return -1;
+    return lines.length === 1 ? Number(lines[0]) : null;
   }
   try {
     const proc = window.cep.process;
@@ -92,7 +92,7 @@ function paint() {
   let selected = false;
   for (const option of $("engine").options) {
     const red = engineRed(option.text);
-    option.style.color = red ? RED : "";
+    option.style.color = red ? RED : "#e3eaf0";
     if (red && option.selected) selected = true;
   }
   $("engine").style.color = selected ? RED : "";
@@ -228,7 +228,7 @@ function render(data,action) {
   paint();
   if(data.name){
     // An effect-menu pick on the same layer reaches the status line; errors, notices and finished actions stay.
-    if(!data.error&&!data.notice&&!data.message&&data.layer===lastLayer&&data.tab===lastTab&&data.engine!==lastEngine){
+    if((action==="inspect"||action==="read")&&!data.error&&!data.notice&&data.layer===lastLayer&&data.tab===lastTab&&lastEngine!==undefined&&data.engine!==lastEngine){
       const name=engineName();
       if(engineRed(name))message(WARN+name+".");
     }
@@ -322,6 +322,7 @@ $("controls").onchange=e=>{
   editing=true;visibility();
   if(e&&e.target&&e.target.id==="engine"){
     const name=engineName();
+    paint();
     if(engineRed(name))message(WARN+name+".");
     else if($("status").textContent.startsWith(WARN))message("Ready");
   }

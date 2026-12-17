@@ -22,7 +22,7 @@ $panel = Join-Path $RepoPath 'after_effects\cep\panel.js'
 # Worker scripts live in <plug-in folder>\tools (staged there by CMake; vfi_worker.py may not exist yet).
 $tools = @()
 foreach ($n in 'rife_worker.py', 'vfi_worker.py') {
-    $src = @((Join-Path $stage "tools\$n"), (Join-Path $RepoPath "framerepair\$n")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    $src = @((Join-Path $stage $n), (Join-Path $stage "tools\$n"), (Join-Path $RepoPath "framerepair\$n")) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($src) { $tools += [pscustomobject]@{ Name = $n; Src = $src } } else { "NOTICE: $n not found (not built or created yet) - skipped" }
 }
 
@@ -30,7 +30,7 @@ New-Item -ItemType Directory -Force $PluginDir | Out-Null
 foreach ($f in $aex) { Copy-Item (Join-Path $stage $f) (Join-Path $PluginDir $f) -Force }
 foreach ($d in $cep) { Copy-Item $bridge (Join-Path $d 'host\bridge.jsx') -Force; Copy-Item $panel (Join-Path $d 'panel.js') -Force }
 New-Item -ItemType Directory -Force (Join-Path $PluginDir 'tools') | Out-Null
-foreach ($t in $tools) { Copy-Item $t.Src (Join-Path $PluginDir "tools\$($t.Name)") -Force }
+foreach ($t in $tools) { Copy-Item $t.Src (Join-Path $PluginDir $t.Name) -Force; Copy-Item $t.Src (Join-Path $PluginDir "tools\$($t.Name)") -Force }
 foreach ($f in $aex) {
     $a = (Get-FileHash (Join-Path $stage $f)).Hash; $b = (Get-FileHash (Join-Path $PluginDir $f)).Hash
     "$f $($a.Substring(0,8)) installed-match=$($a -eq $b)"
@@ -42,6 +42,9 @@ foreach ($d in $cep) {
     "panel.js $d match=$($a -eq $b)"
 }
 foreach ($t in $tools) {
-    $a = (Get-FileHash $t.Src).Hash; $b = (Get-FileHash (Join-Path $PluginDir "tools\$($t.Name)")).Hash
+    $a = (Get-FileHash $t.Src).Hash
+    $b = (Get-FileHash (Join-Path $PluginDir $t.Name)).Hash
     "$($t.Name) $($a.Substring(0,8)) installed-match=$($a -eq $b)"
+    $b = (Get-FileHash (Join-Path $PluginDir "tools\$($t.Name)")).Hash
+    "tools\$($t.Name) $($a.Substring(0,8)) installed-match=$($a -eq $b)"
 }
