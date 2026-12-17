@@ -13,3 +13,9 @@ Two desktop-tester rounds (Haiku, windows-mcp + aftereffectsmcp), sample-copy.ae
 | V6 | PARTIAL | Panel BiM-VFI -> own Retimer Interpolator 3; RIFE CUDA -> 1; FFmpeg unchanged; hand-added Retimer stayed 1 throughout. GIMM-VFI, RIFE CPU, Warp, Automatic and the Effect Controls Engine edit not run (EC popup clipped at screen bottom) |
 | V12 | PASS (on MA2+Retimer layer) | Frame Repair and Retimer tabs stay selected and offer Add / Connect |
 | V3, V7, V8, V9, V10, V11, V13 | NOT RUN | time box used up; testers lack a drag tool to widen panels |
+
+## Round 3 (T19c)
+- V3 PARTIAL PASS: hand-added Retimer alone shows on the Retimer tab, unchanged by reselect; panel Set frame key keyed it (viewer changed, no dialog); panel Interpolator picker set GIMM-VFI on it.
+- V7 NOT VERIFIED: tester's typed Enter went to the timeline (undone); eye toggle not tested.
+- V9: retimer-ae.log has 5 `host error 517` lines from the new build; diagnosed (docs/notes/ae-retimer-517-debug.md, 7f2a4e4) as PF_Interrupt_CANCEL = AE cancelling a render during edits/scrubbing, no user-visible effect, no dialog seen. Logging of cancels removed in 0c0cdeb (not built yet).
+- V10, V11, V13 NOT RUN (time box). aftereffectsmcp did not see the opened sample project in this round.
