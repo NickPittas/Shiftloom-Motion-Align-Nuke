@@ -199,7 +199,8 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
                   " result=" + rectText(r.result_rect) +
                   " max=" + rectText(r.max_result_rect);
     if (e) {
-      retimeLog("pre-render checkout_layer failed: param id " +
+      if (e != PF_Interrupt_CANCEL)
+        retimeLog("pre-render checkout_layer failed: param id " +
                 std::to_string(k + 1) + " host error " +
                 std::to_string(int(e)) + " | " + data->info);
       return e;
@@ -249,7 +250,7 @@ PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
   auto grab = [&](LayerPix &p) {
     const PF_Err ce = x->cb->checkout_layer_pixels(in->effect_ref, p.id, &p.w);
     p.held = ce == PF_Err_NONE;
-    if (ce)
+    if (ce && ce != PF_Interrupt_CANCEL)
       retimeLog("render checkout_layer_pixels failed: param id " +
                 std::to_string(p.id) + " host error " +
                 std::to_string(int(ce)) + " | " + data->info);
