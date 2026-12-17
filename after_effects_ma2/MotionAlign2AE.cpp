@@ -1393,7 +1393,32 @@ std::filesystem::path directMovie(SPBasicSuite* basic, AEGP_LayerH layer,
   ck(fot->AEGP_GetFootageNumFiles(fh,&count,&perFrame),"AEGP_GetFootageNumFiles");
   ck(masks->AEGP_GetLayerNumMasks(layer,&maskCount),"AEGP_GetLayerNumMasks");
   ck(effects->AEGP_GetLayerNumEffects(layer,&effectCount),"AEGP_GetLayerNumEffects");
-  if (count!=1 || perFrame!=1 || maskCount!=0 || effectCount!=1)
+  // The only other effect allowed is the paired RIFE Retimer directly above Motion Align 2 while it is disabled
+  // (Analyse disables it for the capture).
+  bool pairedRetimer=false;
+  if (effectCount==2) {
+    const auto probe=[&](A_long i, std::string& name, bool& active) {
+      AEGP_EffectRefH eh=nullptr;
+      ck(effects->AEGP_GetLayerEffectByIndex(g_pluginId,layer,i,&eh),"AEGP_GetLayerEffectByIndex");
+      if (!eh) refuse("an applied effect could not be identified");
+      AEGP_InstalledEffectKey key=AEGP_InstalledEffectKey_NONE;
+      AEGP_EffectFlags flags=AEGP_EffectFlags_NONE;
+      A_char n[AEGP_MAX_EFFECT_MATCH_NAME_SIZE]={};
+      const A_Err e1=effects->AEGP_GetInstalledKeyFromLayerEffect(eh,&key);
+      const A_Err e2=e1==A_Err_NONE?effects->AEGP_GetEffectMatchName(key,n):e1;
+      const A_Err e3=e2==A_Err_NONE?effects->AEGP_GetEffectFlags(eh,&flags):e2;
+      effects->AEGP_DisposeEffect(eh);
+      ck(e3,"Read applied effect");
+      name=n;
+      active=(flags&AEGP_EffectFlags_ACTIVE)!=0;
+    };
+    std::string n0,n1;
+    bool a0=false,a1=false;
+    probe(0,n0,a0);
+    probe(1,n1,a1);
+    pairedRetimer=n0=="Shiftloom RIFE Retimer" && !a0 && n1==ma2::kMatchName;
+  }
+  if (count!=1 || perFrame!=1 || maskCount!=0 || (effectCount!=1 && !pairedRetimer))
     refuse("Follow RIFE needs one movie on Source with no masks or other effects.");
   AEGP_MemHandle handle=nullptr;
   ck(fot->AEGP_GetFootagePath(fh,0,AEGP_FOOTAGE_MAIN_FILE_INDEX,&handle),"AEGP_GetFootagePath");
@@ -2263,6 +2288,45 @@ struct AnalyseOutcome {
   std::string timingKey;  // first 12 hex digits of the timing key; empty when the record has none
 };
 
+// Analyse reads the original Source: an enabled "Shiftloom RIFE Retimer" directly above Motion Align 2 is switched off
+// for the capture. Returns true when it changed the Retimer.
+bool setPairedRetimerEnabled(PF_InData* in, const UiIdentity& ui, A_long maAeIndex, bool enable) {
+  if (maAeIndex < 1) return false;
+  SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+  SuiteRef<AEGP_MemorySuite1> memory(in->pica_basicP, kAEGPMemorySuite, kAEGPMemorySuiteVersion1);
+  if (!util || !memory) refuse("Missing AE scripting services");
+  std::ostringstream js;
+  js.imbue(std::locale::classic());
+  js << "(function(){var l=app.project.layerByID(" << ui.layerId << "),idx=" << maAeIndex + 1 << ",comp=" << ui.compItemId
+     << ",on=" << (enable ? "true" : "false") << ";" << R"JS(
+ if(!l||l.containingComp.id!==comp||l.locked)throw Error("Check the Source layer");
+ var fx=l.property("ADBE Effect Parade");
+ if(idx<2||fx(idx).matchName!=="Shiftloom Motion Align 2")throw Error("Missing Motion Align 2");
+ var r=fx(idx-1);
+ if(r.matchName!=="Shiftloom RIFE Retimer"||r.enabled===on)return "0";
+ r.enabled=on;
+ return "1";})()
+)JS";
+  AEGP_MemHandle result = nullptr, err = nullptr;
+  const A_Err code = util->AEGP_ExecuteScript(g_pluginId, js.str().c_str(), FALSE, &result, &err);
+  bool failed = code != A_Err_NONE, changed = false;
+  AEGP_MemSize size = 0;
+  if (err) {
+    failed = failed || memory->AEGP_GetMemHandleSize(err, &size) != A_Err_NONE || size > 1;
+    memory->AEGP_FreeMemHandle(err);
+  }
+  if (result) {
+    void* p = nullptr;
+    if (memory->AEGP_LockMemHandle(result, &p) == A_Err_NONE && p) {
+      changed = *static_cast<const char*>(p) == '1';
+      memory->AEGP_UnlockMemHandle(result);
+    }
+    memory->AEGP_FreeMemHandle(result);
+  }
+  if (failed) refuse("AE could not switch the RIFE Retimer. Check the installed effect and unlock Source.");
+  return changed;
+}
+
 AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity& ui, bool timingOnly = false) {
   diag(std::string("analyseNow: entry") + (timingOnly ? " (timing only)" : ""));
   Options opt = params ? readOptions(params) : drawOptions(in);
@@ -2387,6 +2451,16 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
 
   SuiteRef<AEGP_RenderSuite5> renderClock(in->pica_basicP, kAEGPRenderSuite, kAEGPRenderSuiteVersion5);
   if (!renderClock) refuse("the render timestamp suite is unavailable");
+  // The paired Retimer must not affect the captured Source. A re-enable on every exit but success (T4's exportRetime
+  // re-enables it after a successful Analyse; the timing-only switch has no such step, so it re-enables it itself).
+  struct RetimerGuard {
+    PF_InData* in; const UiIdentity* ui; A_long index; bool armed = false;
+    ~RetimerGuard() {
+      if (!armed) return;
+      try { setPairedRetimerEnabled(in, *ui, index, true); } catch (...) {}
+    }
+  } retimerGuard{in, &ui, re.index};
+  retimerGuard.armed = setPairedRetimerEnabled(in, ui, re.index, false);
   AEGP_TimeStamp capturedAt{};
   ck(renderClock->AEGP_GetCurrentTimestamp(&capturedAt), "AEGP_GetCurrentTimestamp(Analyse)");
   AnalyzeProgress progress(in);
@@ -3186,6 +3260,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     out.message += " (timing key " + out.timingKey + ")";
   }
   for (const std::string& line : perf::formatRefineReports(analysis)) diag(line);
+  if (!timingOnly) retimerGuard.armed = false;  // success: the caller's exportRetime updates and re-enables the Retimer
   return out;
 }
 
