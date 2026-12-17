@@ -1657,6 +1657,8 @@ fr::Engine engineFromPopup(int value) {
   switch (value) {
     case ae::kEngineRifeCpu: return fr::Engine::RifeCpu;
     case ae::kEngineRifeCuda: return fr::Engine::RifeCuda;
+    case ae::kEngineGimmCuda: return fr::Engine::GimmCuda;
+    case ae::kEngineBimCuda: return fr::Engine::BimCuda;
     case ae::kEngineFfmpeg: return fr::Engine::Ffmpeg;
     default: refuse("Frame Repair: select a supported engine.");
   }
@@ -2357,10 +2359,10 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   std::memset(&def, 0, sizeof def);
   def.param_type = PF_Param_POPUP;
   std::snprintf(def.PF_DEF_NAME, sizeof def.PF_DEF_NAME, "Engine");
-  def.u.pd.num_choices = 3;
+  def.u.pd.num_choices = 5;
   def.u.pd.dephault = ae::kEngineRifeCuda;
   def.u.pd.value = ae::kEngineRifeCuda;
-  def.u.pd.u.namesptr = "FFmpeg|RIFE CPU|RIFE CUDA";
+  def.u.pd.u.namesptr = "FFmpeg|RIFE CPU|RIFE CUDA|GIMM-VFI|BiM-VFI";
   def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
   def.uu.id = ae::kIdEngine;
   addParamOrThrow(in, def);

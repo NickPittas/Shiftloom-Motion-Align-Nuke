@@ -24,7 +24,7 @@ constexpr A_long kOutFlags2 = 0x08821400;
 // Parameter order (index 0 is the effect's input layer) and stable on-disk ids. Never renumber: ids are saved in projects.
 enum ParamIndex : int {
   kParamInput = 0,
-  kParamEngine = 1,    // popup: FFmpeg | RIFE CPU | RIFE CUDA (default RIFE CUDA)
+  kParamEngine = 1,    // popup: FFmpeg | RIFE CPU | RIFE CUDA | GIMM-VFI | BiM-VFI (default RIFE CUDA)
   kParamAnalyse = 2,   // supervised button
   kParamGenerate = 3,  // supervised button
   kParamState = 4,     // invisible arbitrary data: the active published manifest text ("" = no result)
@@ -39,6 +39,8 @@ enum ParamDiskId : int { kIdEngine = 1, kIdAnalyse = 2, kIdGenerate = 3, kIdStat
 constexpr int kEngineFfmpeg = 1;  // popup values are 1-based
 constexpr int kEngineRifeCpu = 2;
 constexpr int kEngineRifeCuda = 3;
+constexpr int kEngineGimmCuda = 4;
+constexpr int kEngineBimCuda = 5;
 
 }  // namespace shiftloom::fr::ae
 
