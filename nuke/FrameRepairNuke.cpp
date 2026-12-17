@@ -140,7 +140,7 @@ class FrameRepair final : public RepairBase, public Executable, private fr::Job 
       throw mn::HostAcquireError("Frames exceeds 64 KiB.");
     s.frames = text ? text : "";
     const int selected = choice->enumerationKnob()->getSelectedItemIndex();
-    if (selected < 0 || selected > 2)
+    if (selected < 0 || selected > 4)
       throw mn::HostAcquireError("Select a supported detection engine.");
     s.engine = static_cast<fr::Engine>(selected);
     s.fps = mn::hostFpsRational(DD::Image::root_real_fps());
@@ -409,7 +409,7 @@ public:
     Tooltip(f, "Detected counts exact repeats. Automatic counts frames "
                "eligible for this engine. Added excludes "
                "existing requests. Withheld repeats need review.");
-    static const char *const engines[] = {"FFmpeg", "RIFE CPU", "RIFE CUDA", nullptr};
+    static const char *const engines[] = {"FFmpeg", "RIFE CPU", "RIFE CUDA", "GIMM-VFI", "BiM-VFI", nullptr};
     Enumeration_knob(f, &engine_, engines, "engine", "Engine");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Select the intended repair engine before Analyse. This "
@@ -458,7 +458,8 @@ public:
     static const auto generateAction = script(2);
     PyScript_knob(f, generateAction.c_str(), "generate", "Generate");
     Tooltip(f, "Apply Frames using the selected engine. FFmpeg uses 8-bit 4:4:4 "
-               "interpolation. RIFE requires a qualified runtime. Cancel or failure "
+               "interpolation. RIFE, GIMM-VFI and BiM-VFI require a qualified runtime; "
+               "GIMM-VFI and BiM-VFI are CUDA only. Cancel or failure "
                "keeps the last saved result. Undo restores the previous generation.");
 #endif
     Multiline_String_knob(f, &frames_, "frames", "Frames", 3);
