@@ -27,6 +27,21 @@ if(MSVC)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
 endif()
 
+# Dependencies default to the copies committed under third_party/ (every one is still overridable with -D...).
+set(SHIFTLOOM_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+if(NOT OpenCV_DIR)
+  if(WIN32)
+    set(OpenCV_DIR "${SHIFTLOOM_THIRD_PARTY_DIR}/opencv-4.12.0-windows/x64/vc17/staticlib" CACHE PATH "OpenCV 4.12.0 config dir")
+  else()
+    set(OpenCV_DIR "${SHIFTLOOM_THIRD_PARTY_DIR}/opencv-4.12.0-linux/lib/cmake/opencv4" CACHE PATH "OpenCV 4.12.0 config dir")
+  endif()
+endif()
+if(NOT SHIFTLOOM_AE_SDK_DIR)
+  set(SHIFTLOOM_AE_SDK_DIR "${SHIFTLOOM_THIRD_PARTY_DIR}/ae-sdk/AfterEffectsSDK" CACHE PATH "AfterEffectsSDK directory")
+endif()
+set(SHIFTLOOM_ENGINES_DIR "${SHIFTLOOM_THIRD_PARTY_DIR}/shiftloom-engines" CACHE PATH "Standalone shiftloom-engines sources")
+set(SHIFTLOOM_CARGO_HOME "${SHIFTLOOM_THIRD_PARTY_DIR}/cargo-home" CACHE PATH "Offline Cargo home (vendored crates)")
+
 include(cmake/Dependencies.cmake)
 
 # One position-independent static engine target: every engine TU is compiled once with the strict flags. It links core/imgproc/video
