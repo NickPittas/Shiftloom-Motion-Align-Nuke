@@ -28,7 +28,7 @@ function freeMib(cb) {
   }
   function parse() {
     const lines = out.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    if (!lines.length || !lines.every(line => /^\d+$/.test(line))) return -1;
+    if (!lines.length || !lines.every(line => /^\d+$/.test(line))) return null;
     return lines.length === 1 ? Number(lines[0]) : null;
   }
   try {

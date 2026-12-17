@@ -76,7 +76,7 @@ std::string slotKey(const RifeIdentity& ready, const Rate& rate, const Donor& a,
 bool opaque(const Picture& p) {
   if (p.alpha == Alpha::None) return true;
   for (std::size_t i = 3; i < p.rgba.size(); i += 4)
-    if (p.rgba[i] != 1.0f) return false;
+    if (p.rgba[i] < 1.0f - 1.0f / 512.0f) return false;
   return true;
 }
 

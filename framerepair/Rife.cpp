@@ -1153,8 +1153,11 @@ std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config
   if (config.workerScript.empty() || !fs::is_regular_file(script, ec))
     throw engine(model == Model::Rife ? std::string("the RIFE worker tools/rife_worker.py is not installed; run the RIFE setup")
                                       : "the " + label + " worker " + script.u8string() + " is not installed");
-  if (!fs::is_regular_file(python, ec))
-    throw engine("the " + label + " runtime is not set up (" + python.u8string() + " is missing); run the " + setup + " first");
+  ec.clear();
+  if (!fs::is_regular_file(python, ec)) {
+    const std::string state = ec ? " is not readable: " + ec.message() : " is missing";
+    throw engine("the " + label + " runtime is not set up (" + python.u8string() + state + "); run the " + setup + " first");
+  }
   const bool staged = fs::is_regular_file(runtime / "manifest.json", ec) &&
                       (model == Model::Rife ? fs::is_regular_file(runtime / "source" / "RIFE_HDv3.py", ec) &&
                                                   fs::is_regular_file(runtime / "source" / "weights" / "flownet.pkl", ec)

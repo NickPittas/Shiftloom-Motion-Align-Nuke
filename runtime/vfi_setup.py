@@ -36,9 +36,9 @@ import shutil
 import ssl
 import subprocess
 import sys
-import tempfile
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 
 HF = "https://huggingface.co"
@@ -439,7 +439,10 @@ def main():
     if os.path.exists(root):
         raise SystemExit(f"{root} already exists; refusing to overwrite a runtime")
     os.makedirs(os.path.dirname(root), exist_ok=True)
-    stage = tempfile.mkdtemp(prefix=".vfi-staging-", dir=os.path.dirname(root))
+    # A plain directory inherits the parent folder's permissions; tempfile.mkdtemp would create an owner-only
+    # folder that a non-elevated After Effects cannot read after the rename into place.
+    stage = os.path.join(os.path.dirname(root), ".vfi-staging-" + uuid.uuid4().hex)
+    os.mkdir(stage)
     try:
         dl = os.path.join(stage, "download")
         src = os.path.join(stage, "source")
