@@ -56,6 +56,15 @@ def motion_mapping(node, active_view=1):
     return mapping, source_range
 
 
+def analysed_interpolator(node, active_view=1):
+    # The engine the saved record was analysed with: the per-row method name of the active view (Direct and Manual rows carry none).
+    for line in node["shiftloomRows"].getText().splitlines():
+        parts = line.split()
+        if len(parts) == 7 and parts[0] == str(active_view) and parts[4] in ("GIMM-VFI", "BiM-VFI"):
+            return parts[4]
+    return "RIFE"
+
+
 def retimer_times(node, mapping, source_range):
     first, last = min(mapping), max(mapping)
     mode = node["shiftloomRange"].value()
@@ -102,6 +111,7 @@ def place_retimer(node, update, active_view=1):
             else:
                 node.setInput(0, source)
             node["mode"].setValue(1)
+            node["interpolator"].setValue(analysed_interpolator(owner, active_view))
             node["first"].setValue(lo)
             node["last"].setValue(hi)
             node["useRange"].setValue(True)
@@ -391,6 +401,8 @@ class Dock(W.QScrollArea):
             try:
                 node = nuke.nodes.ShiftloomRetime(inputs=[source], xpos=owner.xpos()+150, ypos=owner.ypos())
                 node["mode"].setValue(2)
+                engine = owner["engine"].value()
+                node["interpolator"].setValue(engine if engine in ("GIMM-VFI", "BiM-VFI") else "RIFE")
                 for key, offset in (("before", -1), ("after", 1)):
                     curve = node[key]
                     curve.setAnimated()
