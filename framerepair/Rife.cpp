@@ -1154,8 +1154,9 @@ std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config
     throw engine(model == Model::Rife ? std::string("the RIFE worker tools/rife_worker.py is not installed; run the RIFE setup")
                                       : "the " + label + " worker " + script.u8string() + " is not installed");
   ec.clear();
-  if (!fs::is_regular_file(python, ec)) {
-    const std::string state = ec ? " is not readable: " + ec.message() : " is missing";
+  const fs::file_status pythonStatus = fs::status(python, ec);
+  if (!fs::is_regular_file(pythonStatus)) {
+    const std::string state = (!fs::status_known(pythonStatus) && ec) ? " is not readable: " + ec.message() : " is missing";
     throw engine("the " + label + " runtime is not set up (" + python.u8string() + state + "); run the " + setup + " first");
   }
   const bool staged = fs::is_regular_file(runtime / "manifest.json", ec) &&
