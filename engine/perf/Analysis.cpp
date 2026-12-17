@@ -371,7 +371,7 @@ void validate(const Analysis& a) {
     const std::int64_t r = *a.settings.performance.holdAfter - a.targetStart;
     if (r < 0 || static_cast<std::size_t>(r) + 1 != activeEnd) refuse("the hold rows do not start after the active end");
   } else if (activeEnd != n) refuse("hold rows exist without a hold_after frame");
-  if (a.settings.performance.sampling > Sampling::Ffmpeg) refuse("the sampling method is unknown");
+  if (a.settings.performance.sampling > Sampling::Bim) refuse("the sampling method is unknown");
   const bool fractional = a.settings.performance.sampling != Sampling::Whole;
   if (a.sampled != fractional) refuse("the sample map does not match the settings");
   if (!a.sampled) return;
@@ -445,7 +445,7 @@ void validate(const Analysis& a) {
     if (r.protocol != kRifeProtocol || r.adapter != kRifeAdapter)
       refuse("the sample map names an unverified worker protocol");
     if (r.device.empty() || r.deviceName.empty() || r.python.empty() || r.torch.empty() ||
-        r.backend != (a.settings.performance.sampling == Sampling::RifeCuda ? "cuda" : "cpu") ||
+        r.backend != (a.settings.performance.sampling == Sampling::RifeCpu ? "cpu" : "cuda") ||
         !isHex64(r.sourceTreeSha256) || !isHex64(r.flownetSha256) || !isHex64(r.runtimeLockSha256) ||
         !isHex64(r.manifestSha256) || !isHex64(r.workerSha256))
       refuse("the sample map carries an incomplete worker identity");

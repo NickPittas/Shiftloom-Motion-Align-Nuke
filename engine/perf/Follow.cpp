@@ -219,7 +219,7 @@ void Follow::solve(const Inputs &in, const PerformanceOptions &opt,
   call.veto = in.sourceVeto.data();
   call.priority = static_cast<uint8_t>(opt.priority);
   // Both GPU and draft interpolation request the same fractional timing map.
-  job.sampling = call.sampling = static_cast<uint8_t>(opt.sampling == Sampling::Ffmpeg ? Sampling::RifeCuda : opt.sampling);
+  job.sampling = call.sampling = static_cast<uint8_t>((opt.sampling == Sampling::Ffmpeg || opt.sampling == Sampling::Gimm || opt.sampling == Sampling::Bim) ? Sampling::RifeCuda : opt.sampling);
   call.hasHold = opt.holdAfter.has_value();
   call.hold = opt.holdAfter.value_or(0);
   decisions = &d;

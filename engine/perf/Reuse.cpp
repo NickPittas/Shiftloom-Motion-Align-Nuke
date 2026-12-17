@@ -113,7 +113,7 @@ bool canReuseTiming(const Analysis& saved, const std::string& currentKey, Sampli
   const AnalysisMode mode = effectiveMode(saved.settings);
   if (!followMode(mode)) return true;  // Fast modes: timing is backend-independent
   if (nukeHost) return false;          // D5: Nuke Face/Lips engine switch is a fresh solve
-  const auto cuda = [](RifeBackend b) { return b == RifeBackend::Cuda || b == RifeBackend::Ffmpeg; };
+  const auto cuda = [](RifeBackend b) { return b == RifeBackend::Cuda || b == RifeBackend::Ffmpeg || b == RifeBackend::Gimm || b == RifeBackend::Bim; };
   return cuda(saved.samples.backend) == cuda(sampleBackend(requested));
 }
 

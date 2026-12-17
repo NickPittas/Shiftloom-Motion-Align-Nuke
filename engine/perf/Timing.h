@@ -15,7 +15,7 @@ struct Anchor {
   std::int64_t target = 0, source = 0;
 };
 
-enum class Sampling : std::uint8_t { Whole = 0, RifeCpu = 1, RifeCuda = 2, Ffmpeg = 3 };
+enum class Sampling : std::uint8_t { Whole = 0, RifeCpu = 1, RifeCuda = 2, Ffmpeg = 3, Gimm = 4, Bim = 5 };
 
 struct PerformanceOptions {
   Priority priority = Priority::Face;

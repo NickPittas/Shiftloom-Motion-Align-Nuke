@@ -12,10 +12,12 @@
 
 namespace shiftloom::ma::perf {
 
-enum class RifeBackend : std::uint8_t { Cpu = 1, Cuda = 2, Ffmpeg = 3 };
+enum class RifeBackend : std::uint8_t { Cpu = 1, Cuda = 2, Ffmpeg = 3, Gimm = 4, Bim = 5 };
 
 inline RifeBackend sampleBackend(Sampling mode) {
   if (mode == Sampling::Ffmpeg) return RifeBackend::Ffmpeg;
+  if (mode == Sampling::Gimm) return RifeBackend::Gimm;
+  if (mode == Sampling::Bim) return RifeBackend::Bim;
   return mode == Sampling::RifeCuda ? RifeBackend::Cuda : RifeBackend::Cpu;
 }
 

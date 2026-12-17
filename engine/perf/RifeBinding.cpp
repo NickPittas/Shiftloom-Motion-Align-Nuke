@@ -56,7 +56,7 @@ class SharedSampler : public RifeSampler {
     RifeIdentity out;
     out.protocol = kRifeProtocol;
     out.adapter = kRifeAdapter;
-    out.backend = out.device = backend_ == RifeBackend::Cuda ? "cuda" : "cpu";
+    out.backend = out.device = backend_ == RifeBackend::Cpu ? "cpu" : "cuda";
     out.deviceName = id.deviceName;
     out.python = id.python;
     out.torch = id.torch;
@@ -113,7 +113,10 @@ RifeFactory makeRifeFactory(const std::string& dataDir, const std::string& worke
   return [config](RifeBackend backend, const CancelFn& cancelled, std::string& error) -> std::unique_ptr<RifeSampler> {
     try {
       if (backend == RifeBackend::Ffmpeg) return std::make_unique<DraftSampler>(cancelled);
-      auto session = fr::RifeSession::open(config, backend == RifeBackend::Cuda ? fr::Backend::Cuda : fr::Backend::Cpu,
+      fr::RifeConfig use = config;
+      use.model = backend == RifeBackend::Gimm ? fr::Model::Gimm : backend == RifeBackend::Bim ? fr::Model::Bim : fr::Model::Rife;
+      const bool cuda = backend == RifeBackend::Cuda || backend == RifeBackend::Gimm || backend == RifeBackend::Bim;
+      auto session = fr::RifeSession::open(use, cuda ? fr::Backend::Cuda : fr::Backend::Cpu,
                                            [cancelled] { return isCancelled(cancelled); });
       return std::make_unique<SharedSampler>(std::move(session), backend, cancelled);
     } catch (const std::exception& e) {
