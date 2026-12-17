@@ -2,7 +2,7 @@
 
 Planner output, revision r2, 2026-12-17: r1 (`b710cc0`) with the single independent review (`b9ff7a4`) applied. No further review round (project rule). Repo `/home/npittas/.t3/projects/shiftloom-motion-align` (main). Not pushed.
 
-**USER APPROVED: none yet.** Approval is recorded only from the user's explicit approval of this revision.
+**USER APPROVED: 2026-12-17, user: "approved move to implementation and test" (this revision r2, `014d269`).**
 
 User words and answers: `docs/notes/vfi-memory-warning-spec.md` (the only scope; nothing is added beyond it).
 
