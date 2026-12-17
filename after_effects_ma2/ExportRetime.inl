@@ -1,9 +1,9 @@
 // The only substituted script values are integers or finite numbers from the
 // saved mapping.
-void exportRetime(PF_InData *in, const UiIdentity &ui) {
+void exportRetime(PF_InData *in, const UiIdentity &ui,
+                  const std::string &text, bool updateExisting) {
   if (!ui.valid)
     refuse("Open Motion Align's Effect Controls first.");
-  auto text = stateTextForDraw(in);
   if (text.empty())
     refuse("Analyze before creating a retimer.");
   auto manifest = store::parseManifest(text);
@@ -58,14 +58,28 @@ void exportRetime(PF_InData *in, const UiIdentity &ui) {
   js << "(function(){var l=app.project.layerByID(" << ui.layerId
      << "),idx=" << re.index + 1 << ",comp=" << ui.compItemId << ";"
      << "var t=[" << times.str() << "],v=[" << values.str()
-     << "],rate=" << duration.d << "/" << duration.n << ";"
+     << "],rate=" << duration.d << "/" << duration.n
+     << ",upd=" << (updateExisting ? "true" : "false") << ";"
      << R"JS(
  if(!l||l.containingComp.id!==comp||l.locked)throw Error("Check the Source layer");
  var fx=l.property("ADBE Effect Parade"),name="Shiftloom RIFE Retimer";
- if(fx(idx).matchName!=="Shiftloom Motion Align 2"||!fx.canAddProperty(name))throw Error("Missing RIFE Retimer");
- app.beginUndoGroup("Create RIFE Retimer");
+ if(fx(idx).matchName!=="Shiftloom Motion Align 2")throw Error("Missing RIFE Retimer");
+ var reuse=upd&&idx>1&&fx(idx-1).matchName===name;
+ if(!reuse&&!fx.canAddProperty(name))throw Error("Missing RIFE Retimer");
+ app.beginUndoGroup(reuse?"Update RIFE Retimer from analysis":"Create RIFE Retimer");
  var added=0;
  try{
+  if(reuse){
+   var r=fx(idx-1);
+   while(r(3).numKeys)r(3).removeKey(1);
+   r.enabled=true;
+   r(1).setValue(2);r(4).setValue(rate);r(3).setValuesAtTimes(t,v);
+   if(r(3).numKeys!==t.length)throw Error("Incomplete Source timing");
+   var timing0=r(3),linear0=KeyframeInterpolationType.LINEAR;
+   for(var k0=1;k0<=timing0.numKeys;k0++)timing0.setInterpolationTypeAtKey(k0,linear0,linear0);
+   fx(idx).enabled=false;
+   return "OK";
+  }
   var r=fx.addProperty(name);added=r.propertyIndex;
   r(1).setValue(2);r(4).setValue(rate);r(3).setValuesAtTimes(t,v);
   if(r(3).numKeys!==t.length)throw Error("Incomplete Source timing");

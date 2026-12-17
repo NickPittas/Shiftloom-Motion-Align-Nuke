@@ -3684,7 +3684,7 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
     try {
       SuiteRef<PF_HandleSuite1> hs(in->pica_basicP,kPFHandleSuite,kPFHandleSuiteVersion1);
       if (!hs) refuse("Missing handle suite");
-      exportRetime(in,buttonIdentity(in,hs.get()));
+      exportRetime(in,buttonIdentity(in,hs.get()),stateTextForDraw(in),false);
     } catch (const std::exception& e) { setMessage(out,e.what()); }
     return PF_Err_NONE;
   }

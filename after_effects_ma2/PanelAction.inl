@@ -127,7 +127,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
       return;
     }
     if (job.action == 3) {
-      exportRetime(in, ui);
+      exportRetime(in, ui, stateTextForDraw(in), false);
       return;
     }
     if (job.action == 10) {
