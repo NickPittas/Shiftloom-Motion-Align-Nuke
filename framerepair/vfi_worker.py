@@ -44,6 +44,13 @@ BIM_PYR_LEVEL = 6          # measured setting; padded 1080p = 1920x1152, 4K = 38
 BIM_REF_PIXELS = 1920 * 1152
 BIM_TILE_OVERLAP, BIM_TILE_GUARD = 128, 36
 GIMM_PAD = 32
+# Smallest frame either model accepts, both dimensions. BiM runs forward at pyr_level 6 (division by 2**7 = 128):
+# a 128 px side leaves a 1x1 feature map at the deepest level and InstanceNorm refuses it; 256 is the smallest
+# multiple that leaves 2x2 (measured: 256x256 runs). GIMM's FlowFormer builds a 4-level correlation pyramid
+# on features at ds/8 (ds 0.5 for small frames): a 64 px side gives a 1x1 level and avg_pool fails; 256 px gives
+# 16 px features, enough for every level (measured: 256x256 runs). Smaller requests are padded to this, larger are untouched.
+VFI_MIN_SIDE = 256
+VFI_MEM_FRACTION = 0.896   # the P2c-2 measurement that fit (BiM 4K, 20.78 GiB reserved) ran under this cap
 
 # The sha256 check runs before the module is imported, so unqualified code never executes.
 sys.dont_write_bytecode = True
@@ -74,6 +81,25 @@ Fail = rw.Fail
 _rife_load_runtime = rw.load_runtime
 _rife_run_model = rw.run_model
 rw.MAX_PAYLOAD = VFI_MAX_PAYLOAD
+
+
+def _preimport_native():
+    """Windows native-DLL import deadlock: a module whose DLL initialises for the first time while
+    rife_worker's stdin reader thread is blocked in a read never returns (seen at ``import scipy.special``
+    inside ``load_runtime``). rife_worker.main() starts that thread, so everything native that the model
+    import chains pull in is imported here, at module level, before main() runs. A missing module (the RIFE
+    runtime has no cupy) is skipped; the model's own import then reports it on ``open``."""
+    import importlib
+
+    for mod in ("numpy", "torch", "scipy.special", "scipy.interpolate", "scipy.ndimage", "scipy.linalg",
+                "cupy", "yaml", "einops", "omegaconf", "timm"):
+        try:
+            importlib.import_module(mod)
+        except Exception:
+            pass
+
+
+_preimport_native()
 
 
 def note(text):
@@ -142,6 +168,9 @@ def load_runtime(msg):
     if not torch.cuda.is_available():
         raise Fail("no_cuda", f"no CUDA device is available for {name}")  # never a silent CPU fallback
     device = torch.device("cuda:0")
+    # Same per-process cap as the measured run: the allocator frees its cache and stays inside the card
+    # instead of spilling into shared memory on Windows. A real out-of-memory still raises (exit code 3).
+    torch.cuda.set_per_process_memory_fraction(VFI_MEM_FRACTION, 0)
     note(f"torch {torch.__version__} imported")
 
     if name == "gimm":
@@ -177,7 +206,7 @@ def load_runtime(msg):
     model = VfiModel(name, net, source)
 
     # One tiny pair so the cupy kernels compile inside the open deadline.
-    side = 256 if name == "gimm" else 128
+    side = VFI_MIN_SIDE
     pair = torch.linspace(0, 1, side * side * 3).reshape(1, 3, side, side)
     run_model(model, torch, device, pair, pair.flip(3), side, side, 0.5)
     note(f"{name} ready on cuda:0")
@@ -246,8 +275,17 @@ def run_model(model, torch, device, t0, t1, w, h, timestep):
     t = float(timestep)
     torch.cuda.synchronize()
     started = time.perf_counter()
+    pw, ph = max(w, VFI_MIN_SIDE), max(h, VFI_MIN_SIDE)
+    if (pw, ph) != (w, h):  # replicate-pad bottom/right up to the minimum, crop the result back to the request
+        import torch.nn.functional as F
+
+        t0 = F.pad(t0, [0, pw - w, 0, ph - h], mode="replicate")
+        t1 = F.pad(t1, [0, pw - w, 0, ph - h], mode="replicate")
     with torch.inference_mode():
-        out, detail = (_gimm_forward if model.name == "gimm" else _bim_forward)(model, torch, device, t0, t1, w, h, t)
+        out, detail = (_gimm_forward if model.name == "gimm" else _bim_forward)(model, torch, device, t0, t1, pw, ph, t)
+        out = out[:, :, :h, :w]
+        if (pw, ph) != (w, h):
+            detail += f" padded_from={w}x{h}"
     torch.cuda.synchronize()
     free, total = torch.cuda.mem_get_info()
     note(f"{model.name} {w}x{h} t={t:g} {detail} {(time.perf_counter() - started) * 1000:.0f} ms "
