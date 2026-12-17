@@ -52,7 +52,7 @@ void invoke() {
   auto request = script("$.global.shiftloomDock.request()");
   if (request.compare(0,6,"error:")==0) throw std::runtime_error(request.substr(6));
   ShiftloomAction job;
-  // Frame Repair and the other actions send five numbers. Motion Align actions 2, 9 and 10 append maskLayer, maskStage,
+  // Frame Repair and the other actions send five numbers. Motion Align actions 2 and 10 append maskLayer, maskStage,
   // maskChannel and analysis (9 numbers), and may append holdEnabled and holdFrame (11 numbers); sscanf returns 5, 9 or 11
   // and the unsupplied fields keep their -1 defaults.
   const int fields = std::sscanf(request.c_str(), "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &job.action, &job.comp, &job.layer,

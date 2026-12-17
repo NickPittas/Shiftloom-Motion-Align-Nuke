@@ -150,7 +150,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
     bool analysed = false;
     std::string text;  // saved result read once after a successful Analyse
     bool cancelled = false;  // set on Cancel; the dock then restores the exported Retimer
-    if (job.action == 2 || job.action == 9) {
+    if (job.action == 2) {
       SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
       SuiteRef<AEGP_LayerSuite9> layers(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
       SuiteRef<AEGP_EffectSuite5> effects(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
@@ -209,9 +209,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         requireQueuedMask(job, live, AEGP_LayerParamStage_SOURCE);
       }
       try {
-        // Render timing after the dock switched to the exported RIFE Retimer: its edited Source frame keys are the timing.
-        const bool useRetimer = job.action == 9 && storage::script(in, "$.global.shiftloomDock.useRetimer()") == "1";
-        const AnalyseOutcome outcome = analyseNow(in, nullptr, ui, job.action == 9, useRetimer);
+        const AnalyseOutcome outcome = analyseNow(in, nullptr, ui);
         analysed = !outcome.timingKey.empty() && job.action == 2;
         if (analysed) closing = outcome.timingKey;
         if (job.action == 2) {
