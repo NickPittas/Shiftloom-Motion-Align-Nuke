@@ -946,7 +946,7 @@ store::Settings settingsOf(const Options& o) {
 }
 
 // Effect Controls visibility from the effective mode, through the AEGP stream hidden flag (PF_UpdateParamUI cannot change
-// visibility in After Effects). Follow and Priority are hidden data; Hold shows for Face and Lips; the mask layer and
+// visibility in After Effects). Follow, Priority and Analysis-set are always-hidden data rows (PF_PUI_INVISIBLE in paramsSetup; their AEGP flag is never written); Hold shows for Face and Lips; the mask layer and
 // channel show for Custom Mask. Only flags that differ are written.
 void applyAnalysisVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff, const Options& o) {
   SuiteRef<AEGP_StreamSuite6> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
@@ -959,9 +959,8 @@ void applyAnalysisVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff, const Opt
     int index;
     bool hidden;
   } rows[] = {
-      {ma2::kParamFollow, true},          {ma2::kParamPriority, true},        {ma2::kParamHoldEnable, !faceOrLips},
-      {ma2::kParamHoldFrame, !faceOrLips}, {ma2::kParamMaskLayer, !customMask}, {ma2::kParamMaskChannel, !customMask},
-      {ma2::kParamAnalysisSet, true},
+      {ma2::kParamHoldEnable, !faceOrLips}, {ma2::kParamHoldFrame, !faceOrLips},
+      {ma2::kParamMaskLayer, !customMask},  {ma2::kParamMaskChannel, !customMask},
   };
   for (const auto& row : rows) {
     AEGP_StreamRefH st = nullptr;
