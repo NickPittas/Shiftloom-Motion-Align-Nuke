@@ -1,0 +1,110 @@
+﻿diff --git "a/D:\\ShiftloomBuild\\vfi-bakeoff\\repos\\BiM-VFI\\modules\\components\\bim_vfi\\sn.py" "b/D:\\ShiftloomBuild\\vfi-bakeoff\\fullres\\bim-tiled\\modules\\components\\bim_vfi\\sn.py"
+index 9aa268a4..87032753 100644
+--- "a/D:\\ShiftloomBuild\\vfi-bakeoff\\repos\\BiM-VFI\\modules\\components\\bim_vfi\\sn.py"
++++ "b/D:\\ShiftloomBuild\\vfi-bakeoff\\fullres\\bim-tiled\\modules\\components\\bim_vfi\\sn.py"
+@@ -59,7 +59,73 @@ class SynthesisNetwork(nn.Module):
+             warped_img1 = backwarp(i1, flow_t1)
+             return warped_img0, warped_img1, warped_c0, warped_c1
+ 
+-    def forward(self, i0, i1, c0_pyr, c1_pyr, bi_flow_pyr, occ):
++    # --- tiled final-level synthesis (measurement copy) ---
++    # tile_cfg = (tiles_y, tiles_x, overlap_px, guard_px), set by the runner. None = original untiled behaviour.
++    # All warps (grid_sample over the whole frame) stay full-frame so they are identical to the untiled run;
++    # only the convolution stack, which is the memory peak, runs per overlapping tile. Weights in the overlaps
++    # form a linear ramp centred on each cut, zero/one outside a ramp of half-width (overlap/2 - guard), where
++    # guard >= the stack's receptive-field radius (~32 px), so contaminated tile borders get weight 0.
++    tile_cfg = None
++
++    def _convs(self, input_feat, wc0_0, wc1_0, wc0_1, wc1_1, wc0_2, wc1_2):
++        s0 = self.conv_down1(input_feat)
++        s1 = self.conv_down2(torch.cat((s0, wc0_0, wc1_0), 1))
++        s2 = self.conv_down3(torch.cat((s1, wc0_1, wc1_1), 1))
++        x = self.conv_up1(torch.cat((s2, wc0_2, wc1_2), 1))
++        x = self.conv_up2(torch.cat((x, s1), 1))
++        x = self.conv_up3(torch.cat((x, s0), 1))
++        return self.conv_out(x)
++
++    @staticmethod
++    def _axis_tiles(L, n, ov, guard):
++        # cuts at multiples of 8; tile k spans [c_k - ov/2, c_k+1 + ov/2] clipped; returns [(a, b, weight_vector)]
++        h = ov // 2; g = h - guard
++        assert g >= 0 and L % 8 == 0
++        cuts = [0] + [int(round(k * L / n / 8.0)) * 8 for k in range(1, n)] + [L]
++        def ramp(x, c):  # 0 left of c-g, 1 right of c+g
++            return ((x + 0.5 - (c - g)) / max(2.0 * g, 1e-6)).clamp(0, 1)
++        x = torch.arange(L, dtype=torch.float32)
++        out = []
++        for k in range(n):
++            a = max(cuts[k] - h, 0); b = min(cuts[k + 1] + h, L)
++            w = torch.ones(L)
++            if k > 0: w = w * ramp(x, cuts[k])
++            if k < n - 1: w = w * (1 - ramp(x, cuts[k + 1]))
++            out.append((a, b, w[a:b]))
++        return out
++
++    def forward_tiled(self, i0, i1, c0_pyr, c1_pyr, bi_flow_pyr, occ):
++        ty, tx, ov, guard = self.tile_cfg
++        warped_img0, warped_img1, wc0_0, wc1_0 = self.get_warped_representations(
++            bi_flow_pyr[0], c0_pyr[0], c1_pyr[0], i0, i1)
++        wc0_1, wc1_1 = self.get_warped_representations(bi_flow_pyr[1], c0_pyr[1], c1_pyr[1], None, None)
++        wc0_2, wc1_2 = self.get_warped_representations(bi_flow_pyr[2], c0_pyr[2], c1_pyr[2], None, None)
++        input_feat = torch.cat((warped_img0, warped_img1, occ), 1)
++        N, _, H, W = input_feat.shape
++        refine = torch.zeros((N, 4, H, W), device=input_feat.device, dtype=input_feat.dtype)
++        for (y0, y1, wy) in self._axis_tiles(H, ty, ov, guard):
++            for (x0, x1, wx) in self._axis_tiles(W, tx, ov, guard):
++                r = self._convs(
++                    input_feat[..., y0:y1, x0:x1],
++                    wc0_0[..., y0:y1, x0:x1], wc1_0[..., y0:y1, x0:x1],
++                    wc0_1[..., y0 // 2:y1 // 2, x0 // 2:x1 // 2], wc1_1[..., y0 // 2:y1 // 2, x0 // 2:x1 // 2],
++                    wc0_2[..., y0 // 4:y1 // 4, x0 // 4:x1 // 4], wc1_2[..., y0 // 4:y1 // 4, x0 // 4:x1 // 4])
++                w = (wy.to(r.device)[:, None] * wx.to(r.device)[None, :])[None, None].to(r.dtype)
++                refine[..., y0:y1, x0:x1] += r * w
++                del r, w
++        return warped_img0, warped_img1, refine
++
++    def forward(self, i0, i1, c0_pyr, c1_pyr, bi_flow_pyr, occ, final_level=False):
++        if final_level and self.tile_cfg is not None:
++            warped_img0, warped_img1, refine = self.forward_tiled(i0, i1, c0_pyr, c1_pyr, bi_flow_pyr, occ)
++            refine_res = refine[:, :3]
++            occ_res = refine[:, 3:]
++            occ_out = occ + occ_res
++            blending_mask = torch.sigmoid(occ_out)
++            merged_img = (warped_img0 * blending_mask + warped_img1 * (1 - blending_mask)) + refine_res
++            extra_dict = {"refine_res": refine_res, "refine_mask": occ_out, "warped_img0": warped_img0,
++                          "warped_img1": warped_img1, "merged_img": merged_img}
++            return merged_img, occ_out, extra_dict
+         warped_img0, warped_img1, warped_c0, warped_c1 = \
+             self.get_warped_representations(
+                 bi_flow_pyr[0], c0_pyr[0], c1_pyr[0], i0, i1)
+diff --git "a/D:\\ShiftloomBuild\\vfi-bakeoff\\repos\\BiM-VFI\\modules\\components\\bim_vfi\\bim_vfi.py" "b/D:\\ShiftloomBuild\\vfi-bakeoff\\fullres\\bim-tiled\\modules\\components\\bim_vfi\\bim_vfi.py"
+index adb68ccc..1afb4f7e 100644
+--- "a/D:\\ShiftloomBuild\\vfi-bakeoff\\repos\\BiM-VFI\\modules\\components\\bim_vfi\\bim_vfi.py"
++++ "b/D:\\ShiftloomBuild\\vfi-bakeoff\\fullres\\bim-tiled\\modules\\components\\bim_vfi\\bim_vfi.py"
+@@ -25,7 +25,7 @@ class BiMVFI(nn.Module):
+         self.feat_channels = feat_channels
+         self.caun = CAUN(feat_channels)
+ 
+-    def forward_one_lvl(self, img0, img1, last_flow, last_occ, teacher_input_dict=None, time_period=0.5):
++    def forward_one_lvl(self, img0, img1, last_flow, last_occ, teacher_input_dict=None, time_period=0.5, final_level=False):
+         teacher_dict = dict()
+         ### Extract motion features and context features of I0 and I1
+         feat0_pyr = self.mfe(img0)
+@@ -120,7 +120,7 @@ class BiMVFI(nn.Module):
+ 
+         ### Interpolate image at current level for student process
+         interp_img, occ, extra_dict = self.sn(
+-            img0, img1, cfeat0_pyr, cfeat1_pyr, bi_flow_pyr, occ)
++            img0, img1, cfeat0_pyr, cfeat1_pyr, bi_flow_pyr, occ, final_level=final_level)
+         extra_dict.update({'flow_res': flow_res})
+         return flow, occ, interp_img, extra_dict, teacher_dict
+ 
+@@ -200,7 +200,7 @@ class BiMVFI(nn.Module):
+ 
+             ### Single pyramid level run
+             flow, occ, interp_img, extra_dict, teacher_dict = self.forward_one_lvl(
+-                img0_this_lvl, img1_this_lvl, last_flow, last_occ, teacher_input_dict, time_step)
++                img0_this_lvl, img1_this_lvl, last_flow, last_occ, teacher_input_dict, time_step, final_level=(level == 0))
+ 
+             flowt0_pred_list.append((flow[:, :2]))
+             flowt1_pred_list.append((flow[:, 2:]))
