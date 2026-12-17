@@ -1,0 +1,2380 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Shiftloom Motion Align 2 — Visual Views</title>
+<style>
+  :root {
+    color-scheme: dark;
+    /* Page shell */
+    --page-bg: #111317;
+    --page-surface: #181b20;
+    --page-border: #2a2f37;
+    --page-text: #e6ebf0;
+    --page-muted: #98a3b0;
+
+    /* After Effects dark UI */
+    --ae-bg: #1d1d1d;
+    --ae-panel: #232323;
+    --ae-well: #161616;
+    --ae-header: #2b2b2b;
+    --ae-border: #363636;
+    --ae-border-dark: #111111;
+    --ae-text: #d4d4d4;
+    --ae-muted: #8f8f8f;
+    --ae-blue: #3b95ff;
+    --ae-blue-soft: rgba(59, 149, 255, 0.18);
+    --ae-layer-bar: #6b7ea0;
+    --ae-layer-bar-border: #8ea1c4;
+
+    /* Shiftloom CEP panel (from after_effects/cep/panel.css) */
+    --sl-bg: #191e24;
+    --sl-section: #10161b;
+    --sl-slate: #29323b;
+    --sl-border: #394550;
+    --sl-nav-border: #3b4650;
+    --sl-teal: #50dcca;
+    --sl-muted: #acbbc8;
+    --sl-text: #e3eaf0;
+
+    /* Section marker colors */
+    --mk-same: #38c99c;
+    --mk-plus: #f0a835;
+    --mk-minus: #f06c74;
+    --mk-interp: #b97cff;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 28px 20px 64px;
+    background: var(--page-bg);
+    color: var(--page-text);
+    font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+  }
+
+  .page {
+    max-width: 1120px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 44px;
+  }
+
+  .page-header {
+    border-bottom: 1px solid var(--page-border);
+    padding-bottom: 16px;
+  }
+
+  .page-header h1 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .page-header p {
+    margin: 0;
+    color: var(--page-muted);
+    font-size: 13.5px;
+  }
+
+  /* View section */
+  .view-section {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .view-head h2 {
+    margin: 0 0 4px;
+    font-size: 17px;
+    font-weight: 600;
+    color: #f0f4f8;
+  }
+
+  .view-head p {
+    margin: 0;
+    color: var(--page-muted);
+    font-size: 13.5px;
+  }
+
+  .bullets {
+    margin: 2px 0 0;
+    padding-left: 20px;
+    color: #c5ced8;
+    font-size: 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .bullets strong {
+    color: #edf2f7;
+    font-weight: 600;
+  }
+
+  /* Generic AE workspace frame */
+  .ae-workspace {
+    background: var(--ae-border-dark);
+    border: 1px solid var(--ae-border);
+    border-radius: 6px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font: 12px/1.35 "Segoe UI", system-ui, sans-serif;
+    color: var(--ae-text);
+    user-select: none;
+  }
+
+  .ae-panel {
+    background: var(--ae-panel);
+    border: 1px solid var(--ae-border);
+    border-radius: 3px;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .ae-tabbar {
+    height: 28px;
+    background: var(--ae-bg);
+    border-bottom: 1px solid var(--ae-border);
+    display: flex;
+    align-items: stretch;
+    padding: 0 6px;
+    gap: 6px;
+  }
+
+  .ae-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    color: var(--ae-text);
+    background: var(--ae-panel);
+    border-top: 2px solid var(--ae-blue);
+    border-right: 1px solid var(--ae-border);
+    border-left: 1px solid var(--ae-border);
+    margin-bottom: -1px;
+    white-space: nowrap;
+  }
+
+  .ae-tab .ae-tab-sub {
+    color: var(--ae-muted);
+  }
+
+  .ae-tabbar-right {
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .mode-btn {
+    background: #2a2a2a;
+    color: #b8b8b8;
+    border: 1px solid #3f3f3f;
+    border-radius: 3px;
+    padding: 2px 9px;
+    font: 11px/1.4 "Segoe UI", system-ui, sans-serif;
+    cursor: pointer;
+  }
+
+  .mode-btn:hover {
+    background: #353535;
+    color: #ececec;
+  }
+
+  .mode-btn[aria-pressed="true"] {
+    background: #1f4c7a;
+    border-color: var(--ae-blue);
+    color: #ffffff;
+  }
+
+  /* =========================================================
+     VIEW 1: Effect Controls + Composition Viewer
+     ========================================================= */
+  .v1-layout {
+    display: grid;
+    grid-template-columns: 270px 1fr;
+    gap: 6px;
+    align-items: stretch;
+  }
+
+  @media (max-width: 860px) {
+    .v1-layout { grid-template-columns: 1fr; }
+  }
+
+  .ec-body {
+    padding: 8px 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    position: relative;
+  }
+
+  .ec-effect-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    background: #2b2b2b;
+    border: 1px solid #3a3a3a;
+    border-radius: 2px;
+    font-weight: 600;
+    color: #e4e4e4;
+  }
+
+  .ec-fx {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 15px;
+    border-radius: 2px;
+    background: #3a3a3a;
+    color: #7cc0ff;
+    font-size: 10px;
+    font-style: italic;
+    font-weight: 700;
+  }
+
+  .ec-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 4px 2px 0;
+  }
+
+  .ec-row {
+    display: grid;
+    grid-template-columns: 16px 96px 1fr;
+    align-items: center;
+    gap: 6px;
+    min-height: 22px;
+    font-size: 11.5px;
+  }
+
+  .ec-watch {
+    width: 12px;
+    height: 12px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: #777;
+  }
+
+  .ec-watch.active { color: var(--ae-blue); }
+
+  .ec-label {
+    color: #bdbdbd;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .ec-val-blue {
+    color: var(--ae-blue);
+    font-variant-numeric: tabular-nums;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .ec-select {
+    background: #1b1b1b;
+    border: 1px solid #444;
+    border-radius: 2px;
+    padding: 2px 6px;
+    color: #dcdcdc;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+  }
+
+  .ec-row-view {
+    position: relative;
+    background: rgba(59, 149, 255, 0.08);
+    border-radius: 3px;
+    padding: 2px 3px;
+    margin: 2px -3px 0;
+  }
+
+  .ec-row-view .ec-label {
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .ec-row-view .ec-select {
+    border-color: var(--ae-blue);
+    color: #ffffff;
+  }
+
+  /* Open dropdown menu in Effect Controls */
+  .ec-dropdown-menu {
+    margin-left: 118px;
+    margin-top: -1px;
+    background: #1e1e1e;
+    border: 1px solid #4d4d4d;
+    border-radius: 3px;
+    box-shadow: 0 8px 18px rgba(0, 0, 0, 0.55);
+    overflow: hidden;
+  }
+
+  .ec-menu-item {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: #d6d6d6;
+    font: 11.5px/1.3 "Segoe UI", system-ui, sans-serif;
+    padding: 5px 8px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .ec-menu-item:hover {
+    background: #2e4c6e;
+    color: #ffffff;
+  }
+
+  .ec-menu-item[aria-current="true"] {
+    background: #2b6cb0;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .ec-menu-check {
+    width: 10px;
+    text-align: center;
+    font-size: 11px;
+  }
+
+  .ec-menu-hint {
+    margin-left: auto;
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.65);
+  }
+
+  .ec-note {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid #303030;
+    color: var(--ae-muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  /* Composition viewer */
+  .comp-stage {
+    background: var(--ae-well);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1;
+  }
+
+  .comp-footer {
+    height: 24px;
+    background: var(--ae-bg);
+    border-top: 1px solid var(--ae-border);
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    font-size: 11px;
+    color: var(--ae-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .comp-tc {
+    color: var(--ae-blue);
+    font-family: Consolas, ui-monospace, monospace;
+    font-weight: 600;
+  }
+
+  .v1-modes-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+
+  .v1-mode-card {
+    background: #1b1b1b;
+    border: 1px solid #303030;
+    border-radius: 4px;
+    padding: 9px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .v1-mode-card.is-highlighted {
+    border-color: var(--ae-blue);
+  }
+
+  .v1-mode-card[hidden] { display: none; }
+
+  .v1-card-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .v1-card-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: #eef2f6;
+  }
+
+  .v1-card-caption {
+    font-size: 11px;
+    color: var(--ae-muted);
+  }
+
+  /* Single frame viewport */
+  .v1-result-wrap {
+    display: grid;
+    grid-template-columns: minmax(220px, 380px) 1fr;
+    gap: 12px;
+    align-items: center;
+  }
+
+  @media (max-width: 680px) {
+    .v1-result-wrap { grid-template-columns: 1fr; }
+  }
+
+  .frame-box {
+    position: relative;
+    background: #000;
+    border: 1px solid #353535;
+    border-radius: 2px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+  }
+
+  .frame-box canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .frame-tag {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    background: rgba(12, 14, 18, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #e8eef4;
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 2px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .frame-tag.good {
+    border-color: rgba(80, 220, 202, 0.7);
+    color: var(--sl-teal);
+  }
+
+  .frame-tag.warn {
+    border-color: rgba(240, 168, 53, 0.75);
+    color: #ffc86b;
+  }
+
+  .v1-diff-pair {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+
+  @media (max-width: 620px) {
+    .v1-diff-pair { grid-template-columns: 1fr; }
+  }
+
+  .sub-caption {
+    margin-top: 5px;
+    font-size: 11px;
+    color: #aeb6c0;
+    line-height: 1.35;
+  }
+
+  /* Compare 2x2 grid */
+  .compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    background: #0c0c0c;
+    padding: 6px;
+    border: 1px solid #323232;
+    border-radius: 3px;
+  }
+
+  @media (max-width: 620px) {
+    .compare-grid { grid-template-columns: 1fr; }
+  }
+
+  .compare-tile {
+    position: relative;
+    background: #000;
+    border: 1px solid #343434;
+    border-radius: 2px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+  }
+
+  .compare-tile.is-best {
+    border: 2px solid var(--sl-teal);
+    box-shadow: 0 0 0 1px rgba(80, 220, 202, 0.28);
+  }
+
+  .compare-tile.is-picked {
+    border: 1px solid #79b4ff;
+  }
+
+  .compare-tile > canvas.tile-main {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .tile-pip {
+    position: absolute;
+    right: 6px;
+    bottom: 6px;
+    width: 44%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border: 1px solid rgba(255, 255, 255, 0.32);
+    border-radius: 2px;
+    overflow: hidden;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.75);
+  }
+
+  .compare-tile.is-best .tile-pip {
+    border-color: var(--sl-teal);
+  }
+
+  .tile-pip canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .tile-pip-label {
+    position: absolute;
+    left: 4px;
+    bottom: 3px;
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 2px;
+    background: rgba(0, 0, 0, 0.76);
+    color: #cfd8e3;
+  }
+
+  .compare-badge-best {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    background: rgba(12, 32, 34, 0.92);
+    border: 1px solid var(--sl-teal);
+    color: var(--sl-teal);
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 2px;
+  }
+
+  /* =========================================================
+     VIEW 2: Shiftloom CEP Panel (matching panel.css)
+     ========================================================= */
+  .v2-layout {
+    display: grid;
+    grid-template-columns: 1fr auto 1fr;
+    gap: 12px;
+    align-items: start;
+    padding: 12px;
+    background: var(--ae-well);
+    border: 1px solid var(--ae-border);
+    border-radius: 3px;
+  }
+
+  @media (max-width: 860px) {
+    .v2-layout {
+      grid-template-columns: 1fr;
+    }
+    .v2-arrow {
+      transform: rotate(90deg);
+      margin: 0 auto;
+    }
+  }
+
+  .v2-col {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .v2-col-label {
+    font-size: 11.5px;
+    color: #c8d1da;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .v2-col-label span {
+    font-weight: 400;
+    color: var(--ae-muted);
+    font-size: 11px;
+  }
+
+  .v2-arrow {
+    align-self: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    color: var(--sl-teal);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px;
+    text-align: center;
+  }
+
+  /* Authentic docked Shiftloom CEP panel */
+  .sl-dock {
+    background: var(--sl-bg);
+    border: 1px solid var(--ae-border);
+    border-radius: 4px;
+    overflow: hidden;
+    max-width: 440px;
+    width: 100%;
+    margin: 0 auto;
+    font: 12px/1.45 "Segoe UI", system-ui, sans-serif;
+    color: var(--sl-text);
+  }
+
+  .sl-ae-tabbar {
+    height: 25px;
+    background: var(--ae-bg);
+    border-bottom: 1px solid #2e3640;
+    display: flex;
+    align-items: stretch;
+    padding: 0 6px;
+  }
+
+  .sl-ae-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 9px;
+    font-size: 11px;
+    color: #d8e1ea;
+    background: var(--sl-bg);
+    border-top: 2px solid var(--ae-blue);
+    border-left: 1px solid #2f3842;
+    border-right: 1px solid #2f3842;
+    margin-bottom: -1px;
+  }
+
+  .sl-body {
+    padding: 0 10px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .sl-header {
+    height: 38px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+  }
+
+  .sl-header span {
+    font-size: 11.5px;
+    color: var(--sl-muted);
+    margin-left: auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sl-nav {
+    display: flex;
+    border-bottom: 1px solid var(--sl-nav-border);
+    margin-bottom: 1px;
+  }
+
+  .sl-nav-tab {
+    flex: 1;
+    text-align: center;
+    height: 30px;
+    line-height: 30px;
+    font-size: 11.5px;
+    color: var(--sl-muted);
+    font-weight: 500;
+  }
+
+  .sl-nav-tab.active {
+    color: var(--sl-teal);
+    border-bottom: 2px solid var(--sl-teal);
+  }
+
+  .sl-card {
+    padding: 9px;
+    border-radius: 7px;
+    background: var(--sl-section);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .sl-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+
+  .sl-row label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1;
+    color: var(--sl-text);
+  }
+
+  .sl-fake-select {
+    flex: 1;
+    height: 25px;
+    line-height: 23px;
+    padding: 0 7px;
+    background: var(--sl-slate);
+    border: 1px solid var(--sl-border);
+    border-radius: 4px;
+    color: var(--sl-text);
+    font-size: 11.5px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+
+  .sl-num {
+    width: 62px;
+    height: 25px;
+    line-height: 23px;
+    text-align: center;
+    background: #171f26;
+    border: 1px solid var(--sl-border);
+    border-radius: 4px;
+    font: 12px Consolas, ui-monospace, monospace;
+    color: var(--sl-teal);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sl-btn {
+    height: 25px;
+    padding: 0 9px;
+    background: var(--sl-slate);
+    border: 1px solid var(--sl-border);
+    border-radius: 4px;
+    color: var(--sl-text);
+    font: 11.5px "Segoe UI", system-ui, sans-serif;
+    cursor: pointer;
+  }
+
+  .sl-btn.primary {
+    background: var(--sl-teal);
+    color: #0c2022;
+    border-color: transparent;
+    font-weight: 600;
+  }
+
+  .sl-strip-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .sl-strip-head strong {
+    font-size: 12px;
+    color: var(--sl-text);
+  }
+
+  .sl-strip-head small {
+    font-size: 11px;
+    color: var(--sl-muted);
+  }
+
+  /* Candidate thumbnail strip */
+  .cand-strip {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .cand-item {
+    appearance: none;
+    background: #18212a;
+    border: 1px solid #323e49;
+    border-radius: 5px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    cursor: pointer;
+    color: var(--sl-text);
+    text-align: center;
+    transition: border-color 0.12s, background 0.12s, transform 0.12s;
+  }
+
+  .cand-item:hover {
+    border-color: #79b4ff;
+    background: #202c37;
+    transform: translateY(-1px);
+  }
+
+  .cand-item.is-picked {
+    border: 2px solid var(--sl-teal);
+    background: #142a2e;
+    padding: 3px;
+    box-shadow: 0 0 0 1px rgba(80, 220, 202, 0.2);
+  }
+
+  .cand-item.is-target-click {
+    border-style: dashed;
+    border-color: var(--sl-teal);
+  }
+
+  .cand-thumb {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .cand-thumb canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .cand-diff {
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #000;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .cand-diff canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .cand-meta {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
+    line-height: 1.15;
+  }
+
+  .cand-num {
+    font: 11px Consolas, ui-monospace, monospace;
+    color: var(--sl-text);
+  }
+
+  .cand-item.is-picked .cand-num {
+    color: var(--sl-teal);
+    font-weight: 700;
+  }
+
+  .cand-tag {
+    font-size: 9.5px;
+    color: var(--sl-muted);
+    min-height: 11px;
+  }
+
+  .cand-item.is-picked .cand-tag {
+    color: var(--sl-teal);
+    font-weight: 600;
+  }
+
+  .sl-footer {
+    padding: 4px 2px 2px;
+    font-size: 11px;
+    color: var(--sl-muted);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .sl-footer strong {
+    color: var(--sl-teal);
+    font-weight: 600;
+  }
+
+  .v2-mini-viewer {
+    max-width: 440px;
+    width: 100%;
+    margin: 0 auto;
+    background: #1b1b1b;
+    border: 1px solid var(--ae-border);
+    border-radius: 4px;
+    padding: 7px;
+    display: grid;
+    grid-template-columns: 124px 1fr;
+    gap: 9px;
+    align-items: center;
+  }
+
+  .v2-mini-viewer .frame-box {
+    aspect-ratio: 16 / 9;
+  }
+
+  .v2-mini-desc {
+    font-size: 11px;
+    color: #b8c2cc;
+    line-height: 1.4;
+  }
+
+  .v2-mini-desc strong {
+    display: block;
+    color: #eef2f6;
+    margin-bottom: 2px;
+  }
+
+  /* =========================================================
+     VIEW 3: Timeline Section Markers & Cleaned Keys
+     ========================================================= */
+  .tl-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px;
+    background: var(--ae-well);
+  }
+
+  .tl-block {
+    background: var(--ae-panel);
+    border: 1px solid var(--ae-border);
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .tl-block[hidden] { display: none; }
+
+  .tl-block-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 10px;
+    background: #272727;
+    border-bottom: 1px solid var(--ae-border);
+    font-size: 11.5px;
+    flex-wrap: wrap;
+  }
+
+  .tl-block-bar strong {
+    color: #efefef;
+  }
+
+  .tl-block-bar span {
+    color: var(--ae-muted);
+    font-size: 11px;
+  }
+
+  .tl-grid {
+    display: grid;
+    grid-template-columns: 230px 1fr;
+  }
+
+  @media (max-width: 760px) {
+    .tl-grid { grid-template-columns: 1fr; }
+  }
+
+  .tl-left {
+    background: #222222;
+    border-right: 1px solid var(--ae-border);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tl-left-ruler {
+    height: 24px;
+    background: #1d1d1d;
+    border-bottom: 1px solid var(--ae-border);
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--ae-muted);
+  }
+
+  .tl-left-row {
+    height: 36px;
+    padding: 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    border-bottom: 1px solid #2d2d2d;
+    font-size: 11.5px;
+  }
+
+  .tl-left-row.prop {
+    height: 30px;
+    padding-left: 26px;
+    background: #1f1f1f;
+    color: #bdbdbd;
+  }
+
+  .tl-chip {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--ae-layer-bar);
+    flex-shrink: 0;
+  }
+
+  .tl-prop-val {
+    margin-left: auto;
+    color: var(--ae-blue);
+    font: 11px Consolas, ui-monospace, monospace;
+  }
+
+  .tl-right {
+    position: relative;
+    background: #1a1a1a;
+    overflow-x: auto;
+  }
+
+  .tl-track-inner {
+    position: relative;
+    min-width: 620px;
+  }
+
+  .tl-ruler {
+    height: 24px;
+    background: #1d1d1d;
+    border-bottom: 1px solid var(--ae-border);
+    position: relative;
+  }
+
+  .tl-tick {
+    position: absolute;
+    bottom: 0;
+    height: 7px;
+    border-left: 1px solid #4a4a4a;
+  }
+
+  .tl-tick.major {
+    height: 12px;
+    border-left-color: #6b6b6b;
+  }
+
+  .tl-tick-label {
+    position: absolute;
+    top: 2px;
+    left: 3px;
+    font: 10px Consolas, ui-monospace, monospace;
+    color: #8a8a8a;
+    white-space: nowrap;
+  }
+
+  /* Layer bar track */
+  .tl-layer-track {
+    height: 36px;
+    border-bottom: 1px solid #2d2d2d;
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .tl-layer-bar {
+    position: absolute;
+    left: 2%;
+    right: 2%;
+    top: 13px;
+    height: 18px;
+    background: #536480;
+    border: 1px solid #7589ab;
+    border-radius: 2px;
+    overflow: hidden;
+  }
+
+  .tl-span {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    border-top: 3px solid transparent;
+  }
+
+  .tl-span.same   { border-top-color: var(--mk-same); background: rgba(56, 201, 156, 0.14); }
+  .tl-span.plus   { border-top-color: var(--mk-plus); background: rgba(240, 168, 53, 0.22); }
+  .tl-span.minus  { border-top-color: var(--mk-minus); background: rgba(240, 108, 116, 0.22); }
+  .tl-span.interp { border-top-color: var(--mk-interp); background: rgba(185, 124, 255, 0.24); }
+
+  /* AE layer markers */
+  .tl-markers-layer {
+    position: absolute;
+    left: 2%;
+    right: 2%;
+    top: 0;
+    height: 36px;
+    pointer-events: none;
+  }
+
+  .ae-marker {
+    position: absolute;
+    top: 1px;
+    transform: translateX(-5px);
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    pointer-events: auto;
+    cursor: default;
+  }
+
+  .ae-marker-pin {
+    width: 10px;
+    height: 12px;
+    flex-shrink: 0;
+  }
+
+  .ae-marker-tag {
+    font: 600 10px/1.25 "Segoe UI", system-ui, sans-serif;
+    padding: 1px 5px;
+    border-radius: 2px;
+    white-space: nowrap;
+    color: #0d1115;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.55);
+  }
+
+  .ae-marker.same .ae-marker-tag   { background: var(--mk-same); }
+  .ae-marker.plus .ae-marker-tag   { background: var(--mk-plus); }
+  .ae-marker.minus .ae-marker-tag  { background: var(--mk-minus); }
+  .ae-marker.interp .ae-marker-tag { background: var(--mk-interp); }
+
+  /* Keyframe row */
+  .tl-keys-track {
+    height: 30px;
+    position: relative;
+    background: #171717;
+  }
+
+  .tl-keys-inner {
+    position: absolute;
+    left: 2%;
+    right: 2%;
+    top: 0;
+    bottom: 0;
+  }
+
+  .kf-run-line {
+    position: absolute;
+    top: 14px;
+    height: 2px;
+    background: rgba(130, 175, 230, 0.45);
+  }
+
+  .kf-run-line.plus   { background: rgba(240, 168, 53, 0.7); }
+  .kf-run-line.minus  { background: rgba(240, 108, 116, 0.7); }
+  .kf-run-line.interp { background: rgba(185, 124, 255, 0.7); }
+  .kf-run-line.same   { background: rgba(56, 201, 156, 0.55); }
+
+  .kf {
+    position: absolute;
+    top: 15px;
+    width: 7px;
+    height: 7px;
+    transform: translate(-50%, -50%) rotate(45deg);
+    background: #9aa7b8;
+    border: 1px solid #1a1f26;
+    cursor: default;
+  }
+
+  .kf.dense {
+    width: 5px;
+    height: 5px;
+    background: #8b9bb0;
+    border: 0;
+  }
+
+  .kf.same   { background: var(--mk-same); }
+  .kf.plus   { background: var(--mk-plus); }
+  .kf.minus  { background: var(--mk-minus); }
+  .kf.interp {
+    background: var(--mk-interp);
+    border-radius: 50%;
+    width: 6px;
+    height: 6px;
+    transform: translate(-50%, -50%);
+  }
+
+  .kf:hover {
+    outline: 2px solid #ffffff;
+    z-index: 4;
+  }
+
+  /* Playhead line */
+  .tl-playhead {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--ae-blue);
+    pointer-events: none;
+    z-index: 3;
+  }
+
+  .tl-playhead-cap {
+    position: absolute;
+    top: 0;
+    left: -5px;
+    width: 11px;
+    height: 11px;
+    background: var(--ae-blue);
+    clip-path: polygon(0 0, 100% 0, 100% 55%, 50% 100%, 0 55%);
+  }
+
+  .tl-legend {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    background: #1d1d1d;
+    border-top: 1px solid var(--ae-border);
+    font-size: 11px;
+    color: var(--ae-muted);
+  }
+
+  .tl-legend-items {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+
+  .tl-dot {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: #c8d0d8;
+  }
+
+  .tl-dot i {
+    display: inline-block;
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+  }
+
+  .tl-readout {
+    font-family: Consolas, ui-monospace, monospace;
+    color: #cdd8e3;
+  }
+</style>
+</head>
+<body>
+<main class="page">
+
+  <header class="page-header">
+    <h1>Shiftloom Motion Align 2 — Proposed Visual Views</h1>
+    <p>Mockups using the same example shot at comp frame <strong>34</strong>, where the analysis picked Source frame <strong>35</strong> (+1 frame off) even though Source frame <strong>34</strong> lines up cleanly with the Target plate.</p>
+  </header>
+
+  <!-- ===================================================================
+       VIEW 1: View setting on the effect
+       =================================================================== -->
+  <section class="view-section" id="view-1">
+    <div class="view-head">
+      <h2>1. View setting on the effect</h2>
+      <p>A <strong>View</strong> drop-down on the Shiftloom Retimer effect switches the Composition viewer directly between Result, Difference against Target, and a Compare grid with neighbouring source frames.</p>
+    </div>
+
+    <div class="ae-workspace">
+      <div class="v1-layout">
+
+        <!-- Effect Controls panel -->
+        <div class="ae-panel">
+          <div class="ae-tabbar">
+            <div class="ae-tab">Effect Controls <span class="ae-tab-sub">AI_Generated_Shot.mp4</span></div>
+          </div>
+          <div class="ec-body">
+            <div class="ec-effect-head">
+              <span class="ec-fx">fx</span>
+              <span>Shiftloom Retimer</span>
+            </div>
+
+            <div class="ec-rows">
+              <div class="ec-row">
+                <span class="ec-watch"></span>
+                <span class="ec-label">Target</span>
+                <div class="ec-select"><span>2. Original_Plate.mov</span><span>▾</span></div>
+              </div>
+              <div class="ec-row">
+                <span class="ec-watch active" title="Keyframed">⏱</span>
+                <span class="ec-label">Source frame</span>
+                <span class="ec-val-blue">35.00</span>
+              </div>
+              <div class="ec-row">
+                <span class="ec-watch"></span>
+                <span class="ec-label">Interpolator</span>
+                <div class="ec-select"><span>RIFE</span><span>▾</span></div>
+              </div>
+
+              <div class="ec-row ec-row-view">
+                <span class="ec-watch"></span>
+                <span class="ec-label">View</span>
+                <div class="ec-select"><span id="ecViewValue">Compare</span><span>▾</span></div>
+              </div>
+
+              <!-- Open dropdown shown directly -->
+              <div class="ec-dropdown-menu" role="menu" aria-label="View mode">
+                <button type="button" class="ec-menu-item" data-v1-mode="result" aria-current="false">
+                  <span class="ec-menu-check"></span>
+                  <span>Result</span>
+                  <span class="ec-menu-hint">normal</span>
+                </button>
+                <button type="button" class="ec-menu-item" data-v1-mode="difference" aria-current="false">
+                  <span class="ec-menu-check"></span>
+                  <span>Difference</span>
+                  <span class="ec-menu-hint">|Target − pick|</span>
+                </button>
+                <button type="button" class="ec-menu-item" data-v1-mode="compare" aria-current="true">
+                  <span class="ec-menu-check">✓</span>
+                  <span>Compare</span>
+                  <span class="ec-menu-hint">2×2 grid</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="ec-note">
+              Click any item in the open <strong>View</strong> menu (or the viewer buttons) to focus that mode, or show all three modes together.
+            </div>
+          </div>
+        </div>
+
+        <!-- Composition Viewer panel -->
+        <div class="ae-panel">
+          <div class="ae-tabbar">
+            <div class="ae-tab">Composition <span class="ae-tab-sub">Shot_014</span></div>
+            <div class="ae-tabbar-right" role="group" aria-label="Composition viewer mode">
+              <button type="button" class="mode-btn" data-v1-tab="all" aria-pressed="true">All 3 modes</button>
+              <button type="button" class="mode-btn" data-v1-tab="result" aria-pressed="false">Result</button>
+              <button type="button" class="mode-btn" data-v1-tab="difference" aria-pressed="false">Difference</button>
+              <button type="button" class="mode-btn" data-v1-tab="compare" aria-pressed="false">Compare</button>
+            </div>
+          </div>
+
+          <div class="comp-stage">
+            <div class="v1-modes-grid">
+
+              <!-- Mode A: Result -->
+              <div class="v1-mode-card" data-v1-card="result">
+                <div class="v1-card-head">
+                  <span class="v1-card-title">View: Result</span>
+                  <span class="v1-card-caption">Normal rendered picture (Source frame 35 at comp frame 34)</span>
+                </div>
+                <div class="v1-result-wrap">
+                  <div class="frame-box">
+                    <canvas id="c-v1-result" width="320" height="180"></canvas>
+                    <span class="frame-tag">Result · Source 35</span>
+                  </div>
+                  <div class="sub-caption">
+                    Normal final output for rendering and playback. Without Difference or Compare, a 1-frame offset against the Target plate is hard to spot on a still frame.
+                  </div>
+                </div>
+              </div>
+
+              <!-- Mode B: Difference -->
+              <div class="v1-mode-card" data-v1-card="difference">
+                <div class="v1-card-head">
+                  <span class="v1-card-title">View: Difference</span>
+                  <span class="v1-card-caption">Live |Target − Source| without changing layer blend modes</span>
+                </div>
+                <div class="v1-diff-pair">
+                  <div>
+                    <div class="frame-box">
+                      <canvas id="c-v1-diff-good" width="320" height="180"></canvas>
+                      <span class="frame-tag good">Comp 14 · Source 14 (matched)</span>
+                    </div>
+                    <div class="sub-caption">Well-matched frame: picture goes nearly black.</div>
+                  </div>
+                  <div>
+                    <div class="frame-box">
+                      <canvas id="c-v1-diff-bad" width="320" height="180"></canvas>
+                      <span class="frame-tag warn">Comp 34 · Source 35 (off by 1)</span>
+                    </div>
+                    <div class="sub-caption">Off-by-one frame: bright outline ghosts appear around the head, mouth, and shoulders.</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Mode C: Compare -->
+              <div class="v1-mode-card is-highlighted" data-v1-card="compare">
+                <div class="v1-card-head">
+                  <span class="v1-card-title">View: Compare</span>
+                  <span class="v1-card-caption">2×2 grid at comp frame 34 — Target alongside the current pick (35) and its neighbours (34, 36), each with its own Difference thumbnail</span>
+                </div>
+                <div class="compare-grid">
+                  <!-- Target -->
+                  <div class="compare-tile">
+                    <canvas id="c-v1-cmp-target" class="tile-main" width="320" height="180"></canvas>
+                    <span class="frame-tag">Target · comp 34</span>
+                  </div>
+                  <!-- Chosen 35 -->
+                  <div class="compare-tile is-picked">
+                    <canvas id="c-v1-cmp-35" class="tile-main" width="320" height="180"></canvas>
+                    <span class="frame-tag warn">Chosen · Source 35</span>
+                    <div class="tile-pip">
+                      <canvas id="c-v1-cmp-diff-35" width="160" height="90"></canvas>
+                      <span class="tile-pip-label">Diff</span>
+                    </div>
+                  </div>
+                  <!-- Neighbour 34 (best) -->
+                  <div class="compare-tile is-best">
+                    <canvas id="c-v1-cmp-34" class="tile-main" width="320" height="180"></canvas>
+                    <span class="frame-tag good">Neighbour · Source 34</span>
+                    <span class="compare-badge-best">34 lines up better</span>
+                    <div class="tile-pip">
+                      <canvas id="c-v1-cmp-diff-34" width="160" height="90"></canvas>
+                      <span class="tile-pip-label">Diff</span>
+                    </div>
+                  </div>
+                  <!-- Neighbour 36 -->
+                  <div class="compare-tile">
+                    <canvas id="c-v1-cmp-36" class="tile-main" width="320" height="180"></canvas>
+                    <span class="frame-tag">Neighbour · Source 36</span>
+                    <div class="tile-pip">
+                      <canvas id="c-v1-cmp-diff-36" width="160" height="90"></canvas>
+                      <span class="tile-pip-label">Diff</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+            </div>
+          </div>
+
+          <div class="comp-footer">
+            <span class="comp-tc">0:00:01:10 (34)</span>
+            <span>100%</span>
+            <span>Full</span>
+            <span>Active Camera</span>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <ul class="bullets">
+      <li><strong>No blend-mode juggling:</strong> flip <strong>View</strong> straight in Effect Controls to check alignment without switching the layer to Difference or soloing layers.</li>
+      <li><strong>Spot off sections immediately:</strong> scrub in <strong>Difference</strong> mode — matched frames stay nearly black while off-by-one sections light up with bright outline ghosts.</li>
+      <li><strong>Verify which way to nudge:</strong> switch to <strong>Compare</strong> on a bright frame to see Target next to the current pick (35) and its neighbours (34, 36) with live Difference insets showing that <strong>34</strong> goes black.</li>
+    </ul>
+  </section>
+
+  <!-- ===================================================================
+       VIEW 2: Frame strip in the Shiftloom panel
+       =================================================================== -->
+  <section class="view-section" id="view-2">
+    <div class="view-head">
+      <h2>2. Frame strip in the Shiftloom panel</h2>
+      <p>The docked Shiftloom CEP panel adds a horizontal strip of candidate frames around the current pick, each paired with a small Difference preview so you can click the darker match to set the key.</p>
+    </div>
+
+    <div class="ae-workspace">
+      <div class="v2-layout">
+
+        <!-- Left: Initial state (35 picked) -->
+        <div class="v2-col">
+          <div class="v2-col-label">
+            Before click — analysis picked 35
+            <span>Frame 34 has the darkest Diff preview</span>
+          </div>
+
+          <div class="sl-dock">
+            <div class="sl-ae-tabbar">
+              <div class="sl-ae-tab">≡ Shiftloom</div>
+            </div>
+            <div class="sl-body">
+              <div class="sl-header">
+                <svg width="24" height="20" viewBox="0 0 26 22" fill="none" stroke="#55ddcc" stroke-width="2.7">
+                  <path d="M1 6h7l8 10h9M1 11h5l8 10M12 1l8 10h5M12 11l5-6h8"/>
+                </svg>
+                <strong>Shiftloom</strong>
+                <span>AI_Generated_Shot.mp4</span>
+              </div>
+              <div class="sl-nav">
+                <div class="sl-nav-tab active">Motion Align</div>
+                <div class="sl-nav-tab">Frame Repair</div>
+                <div class="sl-nav-tab">Retimer</div>
+              </div>
+              <div class="sl-card">
+                <div class="sl-row">
+                  <label>Target <div class="sl-fake-select"><span>Original_Plate.mov</span><span>▾</span></div></label>
+                </div>
+                <div class="sl-row">
+                  <label>Source frame <span class="sl-num">35</span></label>
+                  <button type="button" class="sl-btn" tabindex="-1">Comp 34</button>
+                </div>
+              </div>
+              <div class="sl-card">
+                <div class="sl-strip-head">
+                  <strong>Nearby frames</strong>
+                  <small>darker diff = closer match</small>
+                </div>
+                <div class="cand-strip" id="strip-before"></div>
+              </div>
+              <div class="sl-footer">
+                <span>Comp 34 → Source 35 (from analysis)</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="v2-mini-viewer">
+            <div class="frame-box">
+              <canvas id="c-v2-before-diff" width="160" height="90"></canvas>
+            </div>
+            <div class="v2-mini-desc">
+              <strong>Viewer at Source 35</strong>
+              Bright outline ghosts show a 1-frame offset. Thumbnail <strong>34</strong> in the strip is visibly darker.
+            </div>
+          </div>
+        </div>
+
+        <div class="v2-arrow" aria-hidden="true">
+          <span>Click 34</span>
+          <span style="font-size:18px;line-height:1">→</span>
+        </div>
+
+        <!-- Right: Click result state (interactive, defaults to 34 picked) -->
+        <div class="v2-col">
+          <div class="v2-col-label">
+            After clicking 34 — pick updated &amp; key set
+            <span>Click any frame (33–37) to test</span>
+          </div>
+
+          <div class="sl-dock">
+            <div class="sl-ae-tabbar">
+              <div class="sl-ae-tab">≡ Shiftloom</div>
+            </div>
+            <div class="sl-body">
+              <div class="sl-header">
+                <svg width="24" height="20" viewBox="0 0 26 22" fill="none" stroke="#55ddcc" stroke-width="2.7">
+                  <path d="M1 6h7l8 10h9M1 11h5l8 10M12 1l8 10h5M12 11l5-6h8"/>
+                </svg>
+                <strong>Shiftloom</strong>
+                <span>AI_Generated_Shot.mp4</span>
+              </div>
+              <div class="sl-nav">
+                <div class="sl-nav-tab active">Motion Align</div>
+                <div class="sl-nav-tab">Frame Repair</div>
+                <div class="sl-nav-tab">Retimer</div>
+              </div>
+              <div class="sl-card">
+                <div class="sl-row">
+                  <label>Target <div class="sl-fake-select"><span>Original_Plate.mov</span><span>▾</span></div></label>
+                </div>
+                <div class="sl-row">
+                  <label>Source frame <span class="sl-num" id="v2PickedNum">34</span></label>
+                  <button type="button" class="sl-btn primary" id="v2ResetBtn" title="Reset to 34">Key set</button>
+                </div>
+              </div>
+              <div class="sl-card">
+                <div class="sl-strip-head">
+                  <strong>Nearby frames</strong>
+                  <small id="v2StripHint">click any frame to set key</small>
+                </div>
+                <div class="cand-strip" id="strip-after"></div>
+              </div>
+              <div class="sl-footer">
+                <span id="v2Status"><strong>Key set:</strong> Comp 34 → Source 34</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="v2-mini-viewer">
+            <div class="frame-box">
+              <canvas id="c-v2-after-diff" width="160" height="90"></canvas>
+            </div>
+            <div class="v2-mini-desc">
+              <strong id="v2MiniTitle">Viewer at Source 34</strong>
+              <span id="v2MiniCopy">Difference drops to nearly black immediately; Source frame key at comp 34 is updated to 34.</span>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <ul class="bullets">
+      <li><strong>See candidates right inside the panel:</strong> five neighbouring source frames (33–37) appear below the controls, each with its frame thumbnail above a small Difference preview.</li>
+      <li><strong>Pick by eye, not trial-and-error typing:</strong> the current pick is highlighted in teal; the darkest Difference thumbnail (<strong>34</strong>) immediately stands out as the better alignment.</li>
+      <li><strong>One click updates the key:</strong> clicking <strong>34</strong> moves the highlight, sets <strong>Source frame</strong> to 34, and writes the keyframe at comp frame 34.</li>
+    </ul>
+  </section>
+
+  <!-- ===================================================================
+       VIEW 3: Section markers on the layer
+       =================================================================== -->
+  <section class="view-section" id="view-3">
+    <div class="view-head">
+      <h2>3. Section markers on the layer</h2>
+      <p>Coloured After Effects layer markers label each analysed section by its shift, while the <strong>Source frame</strong> keyframe row is cleaned down to run endpoints, section shifts, and in-between frames.</p>
+    </div>
+
+    <div class="ae-workspace">
+      <div class="ae-panel">
+        <div class="ae-tabbar">
+          <div class="ae-tab">Timeline <span class="ae-tab-sub">Shot_014</span></div>
+          <div class="ae-tabbar-right" role="group" aria-label="Timeline comparison">
+            <button type="button" class="mode-btn" data-v3-tab="both" aria-pressed="true">Before vs After</button>
+            <button type="button" class="mode-btn" data-v3-tab="before" aria-pressed="false">Before only</button>
+            <button type="button" class="mode-btn" data-v3-tab="after" aria-pressed="false">After only</button>
+          </div>
+        </div>
+
+        <div class="tl-wrap">
+
+          <!-- BEFORE: Keys on every frame -->
+          <div class="tl-block" data-v3-block="before">
+            <div class="tl-block-bar">
+              <strong>Before (today) — keyframes on every frame</strong>
+              <span>81 keys across frames 0–80 · shifted sections and in-between frames are hidden in a solid wall of diamonds</span>
+            </div>
+            <div class="tl-grid">
+              <div class="tl-left">
+                <div class="tl-left-ruler"><span>Layer Name</span><span>0:00:01:10</span></div>
+                <div class="tl-left-row"><span class="tl-chip"></span><strong>1. AI_Generated_Shot.mp4</strong></div>
+                <div class="tl-left-row prop"><span>⏱</span><span>Source frame</span><span class="tl-prop-val">35.00</span></div>
+              </div>
+              <div class="tl-right">
+                <div class="tl-track-inner" id="tl-before-track">
+                  <div class="tl-ruler" id="tl-before-ruler"></div>
+                  <div class="tl-layer-track">
+                    <div class="tl-layer-bar"></div>
+                  </div>
+                  <div class="tl-keys-track">
+                    <div class="tl-keys-inner" id="tl-before-keys"></div>
+                  </div>
+                  <div class="tl-playhead" style="left: calc(2% + 96% * (34 / 80));">
+                    <div class="tl-playhead-cap"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- AFTER: Section markers + cleaned keys -->
+          <div class="tl-block" data-v3-block="after">
+            <div class="tl-block-bar">
+              <strong>After (proposed) — section markers + cleaned keyframes</strong>
+              <span>20 keys total · only first/last key of consecutive whole-frame runs, section shifts, and in-between frames</span>
+            </div>
+            <div class="tl-grid">
+              <div class="tl-left">
+                <div class="tl-left-ruler"><span>Layer Name</span><span>0:00:01:10</span></div>
+                <div class="tl-left-row"><span class="tl-chip"></span><strong>1. AI_Generated_Shot.mp4</strong></div>
+                <div class="tl-left-row prop"><span>⏱</span><span>Source frame</span><span class="tl-prop-val">35.00</span></div>
+              </div>
+              <div class="tl-right">
+                <div class="tl-track-inner" id="tl-after-track">
+                  <div class="tl-ruler" id="tl-after-ruler"></div>
+                  <div class="tl-layer-track">
+                    <div class="tl-layer-bar" id="tl-after-spans"></div>
+                    <div class="tl-markers-layer" id="tl-after-markers"></div>
+                  </div>
+                  <div class="tl-keys-track">
+                    <div class="tl-keys-inner" id="tl-after-keys"></div>
+                  </div>
+                  <div class="tl-playhead" style="left: calc(2% + 96% * (34 / 80));">
+                    <div class="tl-playhead-cap"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="tl-legend">
+              <div class="tl-legend-items">
+                <span class="tl-dot"><i style="background:var(--mk-same)"></i>same (1:1 run)</span>
+                <span class="tl-dot"><i style="background:var(--mk-plus)"></i>+1 (shifted +1 frame)</span>
+                <span class="tl-dot"><i style="background:var(--mk-interp)"></i>in-between (fractional frames)</span>
+                <span class="tl-dot"><i style="background:var(--mk-minus)"></i>−2 (shifted −2 frames)</span>
+              </div>
+              <span class="tl-readout" id="tlReadout">Hover a marker or keyframe to inspect its section</span>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+
+    <ul class="bullets">
+      <li><strong>See the whole shot's timing at a glance:</strong> coloured layer markers immediately separate untouched <strong>same</strong> runs from shifted sections (<strong>+1</strong>, <strong>−2</strong>) and interpolated <strong>in-between</strong> bridges.</li>
+      <li><strong>No keyframe clutter:</strong> consecutive whole-frame runs keep only their first and last key, so section boundaries and fractional frames (e.g. 43.5) stand out clearly.</li>
+      <li><strong>Easy whole-section fixes:</strong> when a section like <strong>+1</strong> (frames 20–41) is off by one frame, you only have two endpoint keys to adjust instead of 22 individual frame keys.</li>
+    </ul>
+  </section>
+
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  // =========================================================================
+  // 1. Procedural video-frame renderer + real |A - B| pixel Difference
+  //    Target comp frame 34 matches Source frame 34 (analysis picked 35).
+  //    Target comp frame 14 matches Source frame 14.
+  // =========================================================================
+  const W = 320;
+  const H = 180;
+
+  // Deterministic pseudo-noise so matched Target vs Source has realistic subtle residual grain
+  function makeGrainField(seed) {
+    const out = new Int8Array(W * H);
+    let s = seed >>> 0;
+    for (let i = 0; i < out.length; i++) {
+      s = (Math.imul(1664525, s) + 1013904223) >>> 0;
+      out[i] = ((s >>> 24) & 7) - 3; // -3..+4
+    }
+    return out;
+  }
+
+  const GRAIN_TARGET = makeGrainField(1337);
+  const GRAIN_SOURCE = makeGrainField(9001);
+
+  /**
+   * Renders a believable portrait-on-horizon shot for a given frame offset `d`
+   * (0 = Target pose at comp frame 34; ±1, +2, +3 = neighbouring frames).
+   * Neighboring frames differ by a small head turn/shift, mouth animation,
+   * shoulder sway, and subtle camera horizon parallax.
+   */
+  function renderSceneData(d, kind) {
+    const off = document.createElement("canvas");
+    off.width = W;
+    off.height = H;
+    const ctx = off.getContext("2d");
+
+    const panX = d * 1.6;
+    const headX = 160 + d * 4.8;
+    const headY = 82 + d * 0.7;
+    const tilt = d * 0.032;
+    const mouthOpen = Math.max(0.08, 0.50 + 0.40 * Math.sin((d + 0.2) * 0.95));
+
+    // 1. Sky / studio dusk backdrop
+    const sky = ctx.createLinearGradient(0, 0, 0, 118);
+    sky.addColorStop(0, "#1c2636");
+    sky.addColorStop(0.68, "#33465e");
+    sky.addColorStop(1, "#5c6875");
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, W, 118);
+
+    // Subtle warm glow near horizon
+    const glow = ctx.createRadialGradient(236 - panX, 112, 8, 236 - panX, 112, 120);
+    glow.addColorStop(0, "rgba(232, 184, 132, 0.34)");
+    glow.addColorStop(1, "rgba(232, 184, 132, 0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, W, 130);
+
+    // Distant horizon hills / architectural silhouette (parallax)
+    ctx.fillStyle = "#222c3a";
+    ctx.beginPath();
+    ctx.moveTo(0, 118);
+    ctx.lineTo(0, 106);
+    ctx.lineTo(54 - panX, 98);
+    ctx.lineTo(94 - panX, 108);
+    ctx.lineTo(138 - panX, 103);
+    ctx.lineTo(222 - panX, 109);
+    ctx.lineTo(266 - panX, 93);
+    ctx.lineTo(320, 101);
+    ctx.lineTo(320, 118);
+    ctx.closePath();
+    ctx.fill();
+
+    // Distant vertical pole / building edge on left for subtle parallax cue
+    ctx.fillStyle = "#2b394a";
+    ctx.fillRect(42 - panX * 1.4, 54, 10, 64);
+    ctx.fillStyle = "rgba(182, 210, 236, 0.25)";
+    ctx.fillRect(51 - panX * 1.4, 54, 1.5, 64);
+
+    // Foreground ground plane below horizon
+    const ground = ctx.createLinearGradient(0, 118, 0, H);
+    ground.addColorStop(0, "#1d242e");
+    ground.addColorStop(1, "#12161d");
+    ctx.fillStyle = ground;
+    ctx.fillRect(0, 118, W, H - 118);
+
+    // Crisp horizon line
+    ctx.strokeStyle = "rgba(218, 200, 176, 0.45)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, 118.5);
+    ctx.lineTo(W, 118.5);
+    ctx.stroke();
+
+    // 2. Subject: shoulders, collar, neck, head, hair, face, mouth
+    ctx.save();
+    ctx.translate(headX, headY);
+
+    // Shoulders & jacket (moves slightly less than head)
+    ctx.save();
+    ctx.translate(-d * 1.1, 0);
+
+    // Coat silhouette
+    const coatGrad = ctx.createLinearGradient(-72, 40, 74, 102);
+    coatGrad.addColorStop(0, "#384354");
+    coatGrad.addColorStop(0.55, "#232a35");
+    coatGrad.addColorStop(1, "#181d25");
+    ctx.fillStyle = coatGrad;
+    ctx.beginPath();
+    ctx.moveTo(-88, 102);
+    ctx.quadraticCurveTo(-76, 56, -34, 47);
+    ctx.lineTo(34, 47);
+    ctx.quadraticCurveTo(78, 56, 92, 102);
+    ctx.closePath();
+    ctx.fill();
+
+    // Rim light on right shoulder
+    ctx.strokeStyle = "#b8d7f0";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(31, 47);
+    ctx.quadraticCurveTo(74, 56, 88, 98);
+    ctx.stroke();
+
+    // Shirt V-neck collar
+    ctx.fillStyle = "#cfd8e4";
+    ctx.beginPath();
+    ctx.moveTo(-21, 46);
+    ctx.lineTo(0, 75);
+    ctx.lineTo(21, 46);
+    ctx.closePath();
+    ctx.fill();
+
+    // Neck
+    const neckGrad = ctx.createLinearGradient(-15, 25, 16, 54);
+    neckGrad.addColorStop(0, "#d6a485");
+    neckGrad.addColorStop(0.7, "#a6755a");
+    neckGrad.addColorStop(1, "#7d5541");
+    ctx.fillStyle = neckGrad;
+    ctx.fillRect(-14, 24, 28, 30);
+
+    // Neck cast shadow under chin
+    ctx.fillStyle = "rgba(42, 22, 16, 0.42)";
+    ctx.beginPath();
+    ctx.ellipse(0, 32, 15, 7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // Head group with slight tilt
+    ctx.rotate(tilt);
+
+    // Back hair volume
+    ctx.fillStyle = "#1b1819";
+    ctx.beginPath();
+    ctx.ellipse(0, -10, 37, 43, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Ears
+    ctx.fillStyle = "#c99677";
+    ctx.beginPath();
+    ctx.ellipse(-32, 0, 5.5, 9, -0.1, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#986950";
+    ctx.beginPath();
+    ctx.ellipse(32, 0, 5.5, 9, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Face shape with directional studio key light (warm left, shaded right)
+    const faceGrad = ctx.createLinearGradient(-32, -26, 34, 30);
+    faceGrad.addColorStop(0, "#ecc1a2");
+    faceGrad.addColorStop(0.48, "#d5a07f");
+    faceGrad.addColorStop(0.82, "#a37055");
+    faceGrad.addColorStop(1, "#82553f");
+    ctx.fillStyle = faceGrad;
+    ctx.beginPath();
+    ctx.moveTo(-31, -12);
+    ctx.quadraticCurveTo(-32, -40, 0, -41);
+    ctx.quadraticCurveTo(32, -40, 31, -12);
+    ctx.quadraticCurveTo(30, 18, 13, 30);
+    ctx.quadraticCurveTo(0, 36, -13, 30);
+    ctx.quadraticCurveTo(-30, 18, -31, -12);
+    ctx.closePath();
+    ctx.fill();
+
+    // Hair cap & side swoop
+    ctx.fillStyle = "#201b1c";
+    ctx.beginPath();
+    ctx.moveTo(-34, -8);
+    ctx.quadraticCurveTo(-36, -45, 2, -47);
+    ctx.quadraticCurveTo(36, -45, 35, -7);
+    ctx.quadraticCurveTo(28, -24, 12, -28);
+    ctx.quadraticCurveTo(-8, -32, -23, -22);
+    ctx.quadraticCurveTo(-31, -17, -34, -8);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crisp rim light along right side of hair & cheek
+    ctx.strokeStyle = "#cde4f7";
+    ctx.lineWidth = 2.0;
+    ctx.beginPath();
+    ctx.moveTo(16, -44);
+    ctx.quadraticCurveTo(37, -34, 35, -6);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(205, 228, 247, 0.72)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(31, 4);
+    ctx.quadraticCurveTo(26, 22, 13, 30);
+    ctx.stroke();
+
+    // Eyebrows
+    ctx.strokeStyle = "#2c221f";
+    ctx.lineWidth = 2.4;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.moveTo(-20, -10);
+    ctx.quadraticCurveTo(-13, -13.5, -6, -11);
+    ctx.moveTo(7, -11);
+    ctx.quadraticCurveTo(14, -13.5, 21, -10);
+    ctx.stroke();
+
+    // Eyes (sclera + iris + highlight)
+    for (const ex of [-13, 13]) {
+      ctx.fillStyle = "#ece9e4";
+      ctx.beginPath();
+      ctx.ellipse(ex, -3.5, 5.4, 2.9, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#2a3442";
+      ctx.beginPath();
+      ctx.arc(ex + d * 0.2, -3.5, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath();
+      ctx.arc(ex - 0.8, -4.3, 0.85, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = "#291e1a";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(ex - 5.5, -4);
+      ctx.quadraticCurveTo(ex, -7.2, ex + 5.5, -4);
+      ctx.stroke();
+    }
+
+    // Nose bridge highlight & shadow
+    ctx.strokeStyle = "rgba(255, 234, 214, 0.45)";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(-1, -6);
+    ctx.lineTo(-2.5, 6);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(86, 52, 38, 0.6)";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(1.5, -5);
+    ctx.lineTo(3.5, 6.5);
+    ctx.quadraticCurveTo(0, 9.5, -4, 7.5);
+    ctx.stroke();
+
+    // Mouth (animated openness so lip alignment also shows clearly in Difference)
+    const mw = 10.5 - mouthOpen * 1.4;
+    const mh = 1.5 + mouthOpen * 6.2;
+    const my = 18.5;
+
+    // Outer lip shape
+    ctx.fillStyle = "#a35856";
+    ctx.beginPath();
+    ctx.ellipse(0, my, mw + 1.5, mh + 2.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Inner open mouth
+    ctx.fillStyle = "#2b1214";
+    ctx.beginPath();
+    ctx.ellipse(0, my + 0.3, mw - 0.8, mh, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Upper teeth hint when open
+    if (mouthOpen > 0.25) {
+      ctx.fillStyle = "#e6e0d8";
+      ctx.fillRect(-mw * 0.56, my - mh + 0.6, mw * 1.12, Math.min(2.4, mh * 0.6));
+    }
+
+    ctx.restore();
+
+    // Apply subtle film grain (and very minor AI shading micro-variance on Source)
+    const img = ctx.getImageData(0, 0, W, H);
+    const px = img.data;
+    const grain = kind === "target" ? GRAIN_TARGET : GRAIN_SOURCE;
+    const warmBias = kind === "source" ? 2 : 0;
+    for (let i = 0, p = 0; i < px.length; i += 4, p++) {
+      const g = grain[p];
+      px[i]     = clamp255(px[i]     + g + warmBias);
+      px[i + 1] = clamp255(px[i + 1] + g);
+      px[i + 2] = clamp255(px[i + 2] + g - warmBias);
+    }
+    return img;
+  }
+
+  function clamp255(v) {
+    return v < 0 ? 0 : (v > 255 ? 255 : v);
+  }
+
+  /**
+   * Computes true pixel-wise |A - B| difference image.
+   * Uses the same modest exposure multiplier everywhere for honest comparison.
+   */
+  function computeDiffData(imgA, imgB) {
+    const out = new ImageData(W, H);
+    const a = imgA.data;
+    const b = imgB.data;
+    const d = out.data;
+    const GAIN = 1.55;
+    for (let i = 0; i < a.length; i += 4) {
+      d[i]     = clamp255(Math.abs(a[i]     - b[i])     * GAIN);
+      d[i + 1] = clamp255(Math.abs(a[i + 1] - b[i + 1]) * GAIN);
+      d[i + 2] = clamp255(Math.abs(a[i + 2] - b[i + 2]) * GAIN);
+      d[i + 3] = 255;
+    }
+    return out;
+  }
+
+  function drawImageDataToCanvas(canvas, imgData) {
+    const tmp = document.createElement("canvas");
+    tmp.width = W;
+    tmp.height = H;
+    tmp.getContext("2d").putImageData(imgData, 0, 0);
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(tmp, 0, 0, canvas.width, canvas.height);
+  }
+
+  // Pre-render the needed frames once
+  // Comp frame 14 (matched): same pose offset for Target and Source
+  const tgt14 = renderSceneData(-0.6, "target");
+  const src14 = renderSceneData(-0.6, "source");
+  const diff14 = computeDiffData(tgt14, src14);
+
+  // Comp frame 34 (Target pose offset = 0, so Source 34 matches Target 34; analysis picked 35)
+  const tgt34 = renderSceneData(0, "target");
+  const srcFrames = {};
+  const diffFrames = {};
+  for (const f of [33, 34, 35, 36, 37]) {
+    srcFrames[f] = renderSceneData(f - 34, "source");
+    diffFrames[f] = computeDiffData(tgt34, srcFrames[f]);
+  }
+
+  // =========================================================================
+  // 2. Populate View 1 canvases & interactive mode switcher
+  // =========================================================================
+  drawImageDataToCanvas(document.getElementById("c-v1-result"), srcFrames[35]);
+  drawImageDataToCanvas(document.getElementById("c-v1-diff-good"), diff14);
+  drawImageDataToCanvas(document.getElementById("c-v1-diff-bad"), diffFrames[35]);
+
+  drawImageDataToCanvas(document.getElementById("c-v1-cmp-target"), tgt34);
+  drawImageDataToCanvas(document.getElementById("c-v1-cmp-35"), srcFrames[35]);
+  drawImageDataToCanvas(document.getElementById("c-v1-cmp-34"), srcFrames[34]);
+  drawImageDataToCanvas(document.getElementById("c-v1-cmp-36"), srcFrames[36]);
+
+  drawImageDataToCanvas(document.getElementById("c-v1-cmp-diff-35"), diffFrames[35]);
+  drawImageDataToCanvas(document.getElementById("c-v1-cmp-diff-34"), diffFrames[34]);
+  drawImageDataToCanvas(document.getElementById("c-v1-cmp-diff-36"), diffFrames[36]);
+
+  const ecViewValue = document.getElementById("ecViewValue");
+  const ecMenuItems = Array.from(document.querySelectorAll("[data-v1-mode]"));
+  const v1Tabs = Array.from(document.querySelectorAll("[data-v1-tab]"));
+  const v1Cards = Array.from(document.querySelectorAll("[data-v1-card]"));
+
+  const MODE_LABELS = { result: "Result", difference: "Difference", compare: "Compare" };
+
+  function setView1Mode(tabMode) {
+    const activeDropdown = tabMode === "all" ? "compare" : tabMode;
+    ecViewValue.textContent = MODE_LABELS[activeDropdown];
+
+    ecMenuItems.forEach((btn) => {
+      const match = btn.dataset.v1Mode === activeDropdown;
+      btn.setAttribute("aria-current", match ? "true" : "false");
+      btn.querySelector(".ec-menu-check").textContent = match ? "✓" : "";
+    });
+
+    v1Tabs.forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.v1Tab === tabMode ? "true" : "false");
+    });
+
+    v1Cards.forEach((card) => {
+      const show = tabMode === "all" || card.dataset.v1Card === tabMode;
+      card.hidden = !show;
+      card.classList.toggle("is-highlighted", card.dataset.v1Card === activeDropdown);
+    });
+  }
+
+  ecMenuItems.forEach((btn) => {
+    btn.addEventListener("click", () => setView1Mode(btn.dataset.v1Mode));
+  });
+  v1Tabs.forEach((btn) => {
+    btn.addEventListener("click", () => setView1Mode(btn.dataset.v1Tab));
+  });
+
+  // =========================================================================
+  // 3. Populate View 2 Shiftloom candidate strips (before + interactive after)
+  // =========================================================================
+  const CANDIDATES = [33, 34, 35, 36, 37];
+
+  function buildStrip(container, pickedFrame, options) {
+    container.innerHTML = "";
+    CANDIDATES.forEach((f) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cand-item";
+      if (f === pickedFrame) btn.classList.add("is-picked");
+      if (options.clickHintFrame === f && f !== pickedFrame) btn.classList.add("is-target-click");
+      btn.dataset.frame = String(f);
+      btn.title = f === pickedFrame
+        ? `Source frame ${f} (current pick)`
+        : `Click to pick Source frame ${f} and set key`;
+
+      const thumbWrap = document.createElement("div");
+      thumbWrap.className = "cand-thumb";
+      const thumbCanvas = document.createElement("canvas");
+      thumbCanvas.width = 128;
+      thumbCanvas.height = 72;
+      drawImageDataToCanvas(thumbCanvas, srcFrames[f]);
+      thumbWrap.appendChild(thumbCanvas);
+
+      const diffWrap = document.createElement("div");
+      diffWrap.className = "cand-diff";
+      const diffCanvas = document.createElement("canvas");
+      diffCanvas.width = 128;
+      diffCanvas.height = 72;
+      drawImageDataToCanvas(diffCanvas, diffFrames[f]);
+      diffWrap.appendChild(diffCanvas);
+
+      const meta = document.createElement("div");
+      meta.className = "cand-meta";
+      const num = document.createElement("span");
+      num.className = "cand-num";
+      num.textContent = String(f);
+
+      const tag = document.createElement("span");
+      tag.className = "cand-tag";
+      if (f === pickedFrame) {
+        tag.textContent = "picked";
+      } else if (options.clickHintFrame === f) {
+        tag.textContent = "darker";
+      } else {
+        tag.textContent = "";
+      }
+
+      meta.append(num, tag);
+      btn.append(thumbWrap, diffWrap, meta);
+
+      if (options.onPick) {
+        btn.addEventListener("click", () => options.onPick(f));
+      }
+      container.appendChild(btn);
+    });
+  }
+
+  // Left strip: static "before" reference (35 picked, 34 marked darker), clicking jumps right strip
+  const stripBefore = document.getElementById("strip-before");
+  const stripAfter = document.getElementById("strip-after");
+  const v2PickedNum = document.getElementById("v2PickedNum");
+  const v2Status = document.getElementById("v2Status");
+  const v2MiniTitle = document.getElementById("v2MiniTitle");
+  const v2MiniCopy = document.getElementById("v2MiniCopy");
+  const v2BeforeDiff = document.getElementById("c-v2-before-diff");
+  const v2AfterDiff = document.getElementById("c-v2-after-diff");
+  const v2ResetBtn = document.getElementById("v2ResetBtn");
+
+  drawImageDataToCanvas(v2BeforeDiff, diffFrames[35]);
+
+  function setView2Pick(frame) {
+    v2PickedNum.textContent = String(frame);
+    v2Status.innerHTML = `<strong>Key set:</strong> Comp 34 → Source ${frame}`;
+    v2MiniTitle.textContent = `Viewer at Source ${frame}`;
+    if (frame === 34) {
+      v2MiniCopy.textContent = "Difference drops to nearly black immediately; Source frame key at comp 34 is updated to 34.";
+    } else if (frame === 35 || frame === 33) {
+      v2MiniCopy.textContent = `Off by 1 frame — bright outline ghosts remain around the head and mouth. Click 34 for the clean match.`;
+    } else {
+      v2MiniCopy.textContent = `Off by ${Math.abs(frame - 34)} frames — wide double edges show stronger misalignment. Click 34 for the clean match.`;
+    }
+    drawImageDataToCanvas(v2AfterDiff, diffFrames[frame]);
+    buildStrip(stripAfter, frame, { onPick: setView2Pick });
+  }
+
+  buildStrip(stripBefore, 35, {
+    clickHintFrame: 34,
+    onPick: (f) => setView2Pick(f)
+  });
+  setView2Pick(34);
+  v2ResetBtn.addEventListener("click", () => setView2Pick(34));
+
+  // =========================================================================
+  // 4. Populate View 3 Timeline (Before vs After + Markers + Cleaned Keys)
+  // =========================================================================
+  const TOTAL_FRAMES = 80;
+  const pct = (f) => `${(f / TOTAL_FRAMES) * 100}%`;
+
+  function buildRuler(el) {
+    el.innerHTML = "";
+    const inner = document.createElement("div");
+    inner.style.position = "absolute";
+    inner.style.left = "2%";
+    inner.style.right = "2%";
+    inner.style.top = "0";
+    inner.style.bottom = "0";
+
+    for (let f = 0; f <= TOTAL_FRAMES; f += 5) {
+      const tick = document.createElement("div");
+      tick.className = "tl-tick" + (f % 10 === 0 ? " major" : "");
+      tick.style.left = pct(f);
+      if (f % 10 === 0) {
+        const lbl = document.createElement("span");
+        lbl.className = "tl-tick-label";
+        lbl.textContent = `${f}f`;
+        tick.appendChild(lbl);
+      }
+      inner.appendChild(tick);
+    }
+    el.appendChild(inner);
+  }
+
+  buildRuler(document.getElementById("tl-before-ruler"));
+  buildRuler(document.getElementById("tl-after-ruler"));
+
+  // Before keys: every single frame 0..80
+  const beforeKeysEl = document.getElementById("tl-before-keys");
+  for (let f = 0; f <= TOTAL_FRAMES; f++) {
+    const k = document.createElement("div");
+    k.className = "kf dense";
+    k.style.left = pct(f);
+    k.title = `Comp ${f}`;
+    beforeKeysEl.appendChild(k);
+  }
+
+  // After sections & markers (all arithmetic continuous from 0..80)
+  const SECTIONS = [
+    { start: 0,  end: 19, type: "same",   label: "same",       desc: "Frames 0–19 · Source 0→19 (1:1 run, 2 endpoint keys)" },
+    { start: 20, end: 41, type: "plus",   label: "+1",         desc: "Frames 20–41 · Source 21→42 (shifted +1 frame, 2 endpoint keys)" },
+    { start: 42, end: 53, type: "interp", label: "in-between", desc: "Frames 42–53 · fractional Source frames (42.8, 43.5, … bridging +1 to −2)" },
+    { start: 54, end: 67, type: "minus",  label: "−2",         desc: "Frames 54–67 · Source 52→65 (shifted −2 frames, 2 endpoint keys)" },
+    { start: 68, end: 80, type: "same",   label: "same",       desc: "Frames 68–80 · Source 68→80 (1:1 run, 2 endpoint keys)" }
+  ];
+
+  const MARKER_COLORS = {
+    same: "#38c99c",
+    plus: "#f0a835",
+    minus: "#f06c74",
+    interp: "#b97cff"
+  };
+
+  const afterSpansEl = document.getElementById("tl-after-spans");
+  const afterMarkersEl = document.getElementById("tl-after-markers");
+  const afterKeysEl = document.getElementById("tl-after-keys");
+  const tlReadout = document.getElementById("tlReadout");
+
+  SECTIONS.forEach((sec) => {
+    // Coloured top accent span on the layer bar
+    const span = document.createElement("div");
+    span.className = `tl-span ${sec.type}`;
+    span.style.left = pct(sec.start);
+    span.style.width = `${((sec.end - sec.start) / TOTAL_FRAMES) * 100}%`;
+    afterSpansEl.appendChild(span);
+
+    // AE-style layer marker flag
+    const mk = document.createElement("div");
+    mk.className = `ae-marker ${sec.type}`;
+    mk.style.left = pct(sec.start);
+    mk.innerHTML =
+      `<svg class="ae-marker-pin" viewBox="0 0 10 12" aria-hidden="true">` +
+      `<path d="M1 1h8v6.5L5 11 1 7.5z" fill="${MARKER_COLORS[sec.type]}" stroke="#111" stroke-width="1"/></svg>` +
+      `<span class="ae-marker-tag">${sec.label}</span>`;
+    mk.addEventListener("mouseenter", () => {
+      tlReadout.textContent = `${sec.label}: ${sec.desc}`;
+    });
+    afterMarkersEl.appendChild(mk);
+
+    // Connecting line across section in keyframe row
+    const line = document.createElement("div");
+    line.className = `kf-run-line ${sec.type}`;
+    line.style.left = pct(sec.start);
+    line.style.width = `${((sec.end - sec.start) / TOTAL_FRAMES) * 100}%`;
+    afterKeysEl.appendChild(line);
+
+    // Cleaned keys: endpoints for whole-frame runs; every frame for in-between section
+    const keyFrames = sec.type === "interp"
+      ? Array.from({ length: sec.end - sec.start + 1 }, (_, i) => sec.start + i)
+      : [sec.start, sec.end];
+
+    keyFrames.forEach((f) => {
+      const k = document.createElement("div");
+      k.className = `kf ${sec.type}`;
+      k.style.left = pct(f);
+      let srcLabel = "";
+      if (sec.type === "same") srcLabel = `Source ${f}`;
+      else if (sec.type === "plus") srcLabel = `Source ${f + 1}`;
+      else if (sec.type === "minus") srcLabel = `Source ${f - 2}`;
+      else srcLabel = `Source ${(42 + ((f - 41) * 10) / 13).toFixed(1)} (in-between)`;
+
+      k.title = `Comp ${f} → ${srcLabel}`;
+      k.addEventListener("mouseenter", () => {
+        tlReadout.textContent = `Key at comp ${f} → ${srcLabel} (${sec.label})`;
+      });
+      afterKeysEl.appendChild(k);
+    });
+  });
+
+  // View 3 Before/After toggle
+  const v3Tabs = Array.from(document.querySelectorAll("[data-v3-tab]"));
+  const v3Blocks = Array.from(document.querySelectorAll("[data-v3-block]"));
+
+  function setView3Mode(mode) {
+    v3Tabs.forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.dataset.v3Tab === mode ? "true" : "false");
+    });
+    v3Blocks.forEach((blk) => {
+      blk.hidden = mode !== "both" && blk.dataset.v3Block !== mode;
+    });
+  }
+
+  v3Tabs.forEach((btn) => {
+    btn.addEventListener("click", () => setView3Mode(btn.dataset.v3Tab));
+  });
+})();
+</script>
+</body>
+</html>
