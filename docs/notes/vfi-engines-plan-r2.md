@@ -1,6 +1,6 @@
 # Plan r2: GIMM-VFI and BiM-VFI as extra retime/interpolation engines next to RIFE (AE + Nuke)
 
-**USER APPROVED: none yet.** Planner output, revision r2, 2026-12-17. Repo `/home/npittas/.t3/projects/shiftloom-motion-align` (main). Not pushed. r2 applies the ONE allowed independent review (`docs/notes/vfi-engines-plan-r1-review.md`, commit `4f377f2`) with a disposition per finding (table below). No further review round exists; r2 goes to the user. USER APPROVED is recorded only from the user's explicit approval of this revision.
+**USER APPROVED: 2026-12-17, user: "approved" — plan r2 as of this commit's parent 647eb2d plus the two answers below (question 1: yes; question 2: Frame Repair Retimer starts on the selected Frame Repair engine).** Planner output, revision r2, 2026-12-17. Repo `/home/npittas/.t3/projects/shiftloom-motion-align` (main). Not pushed. r2 applies the ONE allowed independent review (`docs/notes/vfi-engines-plan-r1-review.md`, commit `4f377f2`) with a disposition per finding (table below). No further review round exists; r2 goes to the user. USER APPROVED is recorded only from the user's explicit approval of this revision.
 
 ## User decisions applied
 
@@ -13,7 +13,7 @@ Evidence read for r1 and r2: `docs/notes/rife-ball-research.md`; `framerepair/ri
 - **Engine menus get two new choices, "GIMM-VFI" and "BiM-VFI", added at the end of each list.** Existing entries and saved choices keep their meaning. You pick the engine per shot, as now.
   - After Effects, Motion Align 2: Effect Controls "Engine" and the dock's Motion Align Engine box: `Automatic | RIFE CPU | RIFE CUDA | Whole Frames | FFmpeg | GIMM-VFI | BiM-VFI`. "Automatic" never picks GIMM or BiM.
   - After Effects, Frame Repair: effect "Engine" and the dock's Frame Repair Engine box: `FFmpeg | RIFE CPU | RIFE CUDA | GIMM-VFI | BiM-VFI`.
-  - After Effects, "Shiftloom RIFE Retimer" effect: a new last control "Interpolator: RIFE | GIMM-VFI | BiM-VFI". A Retimer made from a Motion Align analysis starts on the engine that analysis used (read from the saved analysis, so changing the Engine menu afterwards without re-analysing does not change it). A Retimer made from Frame Repair markers starts on RIFE (see question 2).
+  - After Effects, "Shiftloom RIFE Retimer" effect: a new last control "Interpolator: RIFE | GIMM-VFI | BiM-VFI". A Retimer made from a Motion Align analysis starts on the engine that analysis used (read from the saved analysis, so changing the Engine menu afterwards without re-analysing does not change it). A Retimer made from Frame Repair markers starts on the Frame Repair engine the user selected (question 2, answered): GIMM-VFI gives GIMM-VFI, BiM-VFI gives BiM-VFI, RIFE CPU and RIFE CUDA give RIFE, FFmpeg gives RIFE (the Retimer has no FFmpeg interpolator).
   - Nuke: Motion Align node Engine `RIFE CUDA | FFmpeg | Warp / blend | GIMM-VFI | BiM-VFI`; Frame Repair node Engine `FFmpeg | RIFE CPU | RIFE CUDA | GIMM-VFI | BiM-VFI`; the Shiftloom Retime node gets an "Interpolator" menu. The Nuke dock shows the same lists because it reads the node's own menus. The dock's strip colours and the status text show "GIMM-VFI" / "BiM-VFI" instead of calling every sampled frame "RIFE".
 - **Setup:** one more explicit step, `python -I runtime/setup.py vfi`, next to `face` and `rife`. It downloads a second private Python environment (PyTorch + the CUDA helper library cupy, several GB, like RIFE's) and about 270 MB of model files, once, never at load or render time. Both models share it. Until it is done and a measured, approved profile exists for the model, choosing GIMM-VFI or BiM-VFI gives a named error ("GIMM-VFI is not set up ...") and nothing else changes. RIFE is untouched: its worker file and its approved profiles stay byte-for-byte as they are.
 - **Frame size: no cap.** GIMM-VFI always estimates motion at half size (your decision, 2026-12-17) and returns frames at the full source size. No frame is rejected by size. The 128 MiB message limit that today stops float frames above about 2.5K does not apply to the new engines (it is raised for them, task T3b).
@@ -39,8 +39,8 @@ GIMM-VFI-F first estimates motion in both directions with FlowFormer, which comp
 
 ## Questions for the user
 
-1. **One-time setup download.** `python -I runtime/setup.py vfi` downloads several GB and takes more than the one-minute non-build limit. May each run (Kamino-3 and Dathomir, directly into the real runtime, once) be treated as a build-class run: one at a time, 15-minute ceiling, foreground checks of at most 15 s? Without your yes, T2 stays BLOCKED, not waived.
-2. **Retimer made from Frame Repair markers (AE and Nuke).** It has no analysis engine to copy. Start it on RIFE (recommended, the Interpolator menu is one click away) or on the Frame Repair Engine you selected?
+1. **ANSWERED YES (user, 2026-12-17: "yes to setup download").** `python -I runtime/setup.py vfi` downloads several GB. Each run (Kamino-3 and Dathomir, directly into the real runtime, once) is a build-class run: one at a time per machine, process check first, 15-minute ceiling, foreground checks of at most 15 s. T2 is unblocked.
+2. **ANSWERED (user, 2026-12-17: "start on any repair engine i pick").** A Retimer made from Frame Repair markers (AE and Nuke) starts on the Frame Repair engine the user selected. Mapping to the Retimer Interpolator (RIFE | GIMM-VFI | BiM-VFI): GIMM-VFI to GIMM-VFI, BiM-VFI to BiM-VFI, RIFE CPU and RIFE CUDA to RIFE, FFmpeg to RIFE (the Retimer has no FFmpeg interpolator).
 
 (Frame Repair scope T10-T12 stays in because the engine choice exists there; it can be dropped as one unit. Say so if you want it out.)
 
@@ -88,7 +88,7 @@ The r2 RIFE-keys plan is committed on main (`1d8c277..9de0c09`); its final-revie
 
 ## Rules that go into every brief (verbatim intent)
 
-Shiftloom binding rules (AGENTS.md) apply. Roles (orchestrator never codes or reviews). **One build at a time per machine** with the process check first: this host `pgrep -a 'cargo|rustc|zig|cmake|make|ninja|cc1plus|build-appimage|build-motion-align'`; Kamino-3 PowerShell `Get-Process cmake,msbuild,cl,link,ninja,PiPLtool -ErrorAction SilentlyContinue`; and confirm no agent builds or measures. No release or full build, no installer or AppImage build for this feature. 15-minute ceiling for builds and the one-time `setup.py vfi` (once question 1 is answered yes). Never change build flags or scripts to get past a failure (T0 is the planned, reviewed exception that adds a missing target); stop and report the exact error. No background watchers or monitors; every non-build command at most 1 minute; waits at most 15 s. No tests, fixtures or probes beyond P2b. No edge-case handling beyond the task text. No licence work. No size caps. Minimal surface (reuse the RIFE worker shape through the wrapper, `RifeSession`, profiles, the slot cache). Search only inside the repo and `D:\ShiftloomBuild` on Kamino-3. Never touch `D:\ShiftloomBuild\vfi-bakeoff` originals (`fullres\` is the working copy). No deletions without the user-approved path list. **DO NOT `git push`**; commit only own paths with `GIT_EDITOR=true git commit -m "..." -- <paths>`; a conflicting or unclear instruction means stop and report. Writers work in this checkout on disjoint files, no worktrees. Build commands: Nuke (Dathomir): `scripts/build-nuke-linux.sh` (incremental). AE (Kamino-3): `scripts\windows\build-ae.ps1` incremental (after T0 it also builds `ShiftloomRetimeAE`). Kamino-3: `ssh nick@kamino-3` (PowerShell); write `.ps1` files locally, `scp` to `D:/ShiftloomBuild/`, run with `powershell -NoProfile -ExecutionPolicy Bypass -File`; never inline-quote.
+Shiftloom binding rules (AGENTS.md) apply. Roles (orchestrator never codes or reviews). **One build at a time per machine** with the process check first: this host `pgrep -a 'cargo|rustc|zig|cmake|make|ninja|cc1plus|build-appimage|build-motion-align'`; Kamino-3 PowerShell `Get-Process cmake,msbuild,cl,link,ninja,PiPLtool -ErrorAction SilentlyContinue`; and confirm no agent builds or measures. No release or full build, no installer or AppImage build for this feature. 15-minute ceiling for builds and the one-time `setup.py vfi` (question 1 answered yes, 2026-12-17). Never change build flags or scripts to get past a failure (T0 is the planned, reviewed exception that adds a missing target); stop and report the exact error. No background watchers or monitors; every non-build command at most 1 minute; waits at most 15 s. No tests, fixtures or probes beyond P2b. No edge-case handling beyond the task text. No licence work. No size caps. Minimal surface (reuse the RIFE worker shape through the wrapper, `RifeSession`, profiles, the slot cache). Search only inside the repo and `D:\ShiftloomBuild` on Kamino-3. Never touch `D:\ShiftloomBuild\vfi-bakeoff` originals (`fullres\` is the working copy). No deletions without the user-approved path list. **DO NOT `git push`**; commit only own paths with `GIT_EDITOR=true git commit -m "..." -- <paths>`; a conflicting or unclear instruction means stop and report. Writers work in this checkout on disjoint files, no worktrees. Build commands: Nuke (Dathomir): `scripts/build-nuke-linux.sh` (incremental). AE (Kamino-3): `scripts\windows\build-ae.ps1` incremental (after T0 it also builds `ShiftloomRetimeAE`). Kamino-3: `ssh nick@kamino-3` (PowerShell); write `.ps1` files locally, `scp` to `D:/ShiftloomBuild/`, run with `powershell -NoProfile -ExecutionPolicy Bypass -File`; never inline-quote.
 
 ## Tester brief blocks (pasted INSIDE every tester prompt, never linked)
 
@@ -110,7 +110,7 @@ Common: low-cost model only; one in-app check at a time (never overlap); about 1
 
 ## Execution steps (in order, each with its gate)
 
-0. [solution review, done] The one independent review is applied in this revision. The user approves r2 and answers questions 1-2. Nothing below starts before USER APPROVED.
+0. [solution review, done] The one independent review is applied in this revision. USER APPROVED recorded 2026-12-17 ("approved"; question 1 yes, question 2 answered, see Questions). Steps below may start.
 1. [debug/prerequisite] P1 (read-only research) and P2b (the remaining bounded GPU measurement on Kamino-3). May run side by side (P1 reads, P2b uses the GPU).
 2. [implementation, serial, disjoint from r2] T0 build/install scripts, T1 worker wrapper, T2 setup, T3a client model plumbing, T3b message bounds, T4 `engine/perf` binding, T5 profiles (data), T7 AE Retimer parameter, T8 Nuke Retime knob, T10 Frame Repair core, T12 Nuke Frame Repair, T15 packaging.
 3. [user gate G2] The user approves the measured profile numbers ("USER APPROVED: profile values"); T5 sets `approved: true` only after it.
@@ -175,7 +175,7 @@ Common: low-cost model only; one in-app check at a time (never overlap); about 1
   - Purpose/expected behaviour: `python -I runtime/setup.py vfi` creates `<runtime>/python/vfi` (`venv`, `source/gimm`, `source/bim`, weights, `runtime-lock.txt`, `manifest.json`) atomically from pinned downloads, refuses to overwrite an existing runtime, shows progress lines like `rife_setup.py`, downloads nothing at load or render time.
   - Gate: implementation. Owner: Implementer (hard).
   - Scope: new `runtime/vfi_setup.py` (modelled on `runtime/rife_setup.py`: staging dir, SHA-256 pins for both source archives and all three checkpoints from P1, exact-text replacement table from P1 with a hard stop if an old text is not found, venv, `pip install --no-deps -r`, import check, `pip freeze` lock, manifest `shiftloom-vfi-runtime-1` with all digests and `source_tree_sha256` per model); new `runtime/vfi-runtime-lock.txt` (P1's full closure; CUDA 12.8 torch index as in `rife_setup.py`); `runtime/setup.py:665` (component `vfi`) and `:685` (branch calling `vfi_setup.py` with `root / "python/vfi"`). The `python_version() != "3.12.9"` guard (`setup.py:670-672`) is kept.
-  - Inputs: P1, P2b, T1, question 1 answered yes. Order: after T1.
+  - Inputs: P1, P2b, T1, question 1 answered YES (2026-12-17), so T2 is not blocked. Order: after T1.
   - Actions: [ ] write; [ ] run `setup.py vfi` once directly into the **real** default runtime on Kamino-3 (Windows, CPython 3.12.9) and once on Dathomir (Linux), each as a build-class run (one at a time, 15-minute ceiling, foreground checks of at most 15 s); [ ] on each machine run a second `setup.py vfi` and confirm it refuses; [ ] with the staged runtime, run the worker open for gimm and bim, one 64x64 request each, then one 1920x1080 request each at t=0.5 and t=0.25.
   - Verification + owner: worker records commands and results with log paths; independent final review reads exact-pin and refusal behaviour.
   - Deliverable: commit the three files; log paths of both runs.
@@ -327,28 +327,28 @@ Common: low-cost model only; one in-app check at a time (never overlap); about 1
   - FAIL/stop: build fails.
   - Next gate: independent final review.
 
-- [ ] **T13: AE Retimer made from an analysis starts on the analysed engine** *(after R2-DONE, T6, T7)*
-  - Purpose/expected behaviour: Create RIFE Retimer, the auto-add on Analyse and Reset (all six callers: `MotionAlign2AE.cpp:3833,3841,3860`, `PanelAction.inl:130,135,221`) leave the Retimer's Interpolator on the engine stored in the analysis.
+- [ ] **T13: AE Retimer made from an analysis or from Frame Repair markers starts on the right engine** *(after R2-DONE, T6, T7, T11)*
+  - Purpose/expected behaviour: Create RIFE Retimer, the auto-add on Analyse and Reset (all six callers: `MotionAlign2AE.cpp:3833,3841,3860`, `PanelAction.inl:130,135,221`) leave the Retimer's Interpolator on the engine stored in the analysis. A Retimer made from Frame Repair markers starts on the Frame Repair engine the user selected (question 2): GIMM-VFI to 2, BiM-VFI to 3, RIFE CPU, RIFE CUDA and FFmpeg to 1 (RIFE; the Retimer has no FFmpeg interpolator).
   - Gate: implementation. Owner: Implementer (small).
-  - Scope: `after_effects_ma2/ExportRetime.inl` only: read `"sampling"` from `manifest.snapshot.settings` (`:9` already parses the manifest; written at `MotionAlign2AE.cpp:933`); map `kSamplingGimm` to 2, `kSamplingBim` to 3, anything else or absent to 1 (RIFE); add `r(8).setValue(model)` in the reuse branch (`:72-82`) and the create branch (`:83-89`). No signature change, no caller edits.
-  - Inputs: T6, T7. Order: after both.
-  - Actions: [ ] edit; [ ] Kamino-3 build of `ShiftloomMotionAlign2AE`.
+  - Scope: `after_effects_ma2/ExportRetime.inl` only: read `"sampling"` from `manifest.snapshot.settings` (`:9` already parses the manifest; written at `MotionAlign2AE.cpp:933`); map `kSamplingGimm` to 2, `kSamplingBim` to 3, anything else or absent to 1 (RIFE); add `r(8).setValue(model)` in the reuse branch (`:72-82`) and the create branch (`:83-89`). No signature change, no caller edits. Frame Repair markers: the same `r(8).setValue(model)` with the model taken from the Frame Repair Engine selection (values 4 and 5 from T11 map to 2 and 3, all other values to 1), at the point where the Frame Repair path creates or reuses the Retimer (`after_effects_fr/RetimeAE.inl` / `ExportRetime.inl`; the exact call site is not yet located: it is a bounded read-first step of this task, and if it is not in those two files the task stops and reports).
+  - Inputs: T6, T7, T11. Order: after all three.
+  - Actions: [ ] edit; [ ] Kamino-3 build of `ShiftloomMotionAlign2AE` and `ShiftloomFrameRepairAE` (incremental, one at a time).
   - Verification + owner: worker (build), V2.
   - Deliverable: commit.
-  - DONE: build passes; RIFE CPU/CUDA, FFmpeg, Whole Frames and absent give RIFE.
-  - FAIL/stop: the stored settings do not carry `sampling` for old analyses (then RIFE, no failure).
+  - DONE: build passes; RIFE CPU/CUDA, FFmpeg, Whole Frames and absent give RIFE; a Retimer from Frame Repair markers shows GIMM-VFI or BiM-VFI when that was the selected Frame Repair engine, and RIFE for RIFE CPU, RIFE CUDA and FFmpeg.
+  - FAIL/stop: the stored settings do not carry `sampling` for old analyses (then RIFE, no failure). The Frame Repair Retimer creation site is outside the two named files, or the selected Frame Repair engine is not readable there: stop and report; no default to RIFE for a selected GIMM-VFI or BiM-VFI.
   - Next gate: independent final review.
 
-- [ ] **T14: Nuke Retimer made from an analysis starts on the analysed engine** *(after R2-DONE, T8, T9b)*
-  - Purpose/expected behaviour: the ShiftloomRetime node created or updated by `place_retimer` sets `interpolator` from the Motion Align node's analysed engine.
+- [ ] **T14: Nuke Retimer made from an analysis or from Frame Repair markers starts on the right engine** *(after R2-DONE, T8, T9b, T12)*
+  - Purpose/expected behaviour: the ShiftloomRetime node created or updated by `place_retimer` sets `interpolator` from the Motion Align node's analysed engine. When made from Frame Repair markers (dock Frame Repair retimer, `native.py:384-413`, call at `:417`), it sets `interpolator` from the selected Frame Repair node `engine` (question 2): GIMM-VFI to GIMM-VFI, BiM-VFI to BiM-VFI, RIFE CPU, RIFE CUDA and FFmpeg to RIFE (the Retime node has no FFmpeg interpolator).
   - Gate: implementation. Owner: Implementer (small).
-  - Scope: `nuke/Shiftloom/native.py:76-118` `place_retimer` (on create and update), reading the engine from the node's saved record/status that T9a exposes; Python only.
-  - Inputs: T8, T9a, T9b. Order: after all.
+  - Scope: `nuke/Shiftloom/native.py:76-118` `place_retimer` (on create and update), reading the engine from the node's saved record/status that T9a exposes; for Frame Repair markers, reading the Frame Repair node's `engine` knob value (T12 list) at the `:384-413`/`:417` path; Python only.
+  - Inputs: T8, T9a, T9b, T12. Order: after all.
   - Actions: [ ] edit; [ ] check that Nuke loads the module (V1).
   - Verification + owner: V1.
   - Deliverable: commit.
-  - DONE: V1 row 4.
-  - FAIL/stop: `place_retimer` was changed by the r2 final-review fixes in a way that conflicts: stop and report.
+  - DONE: V1 row 4; a Retimer made from Frame Repair markers shows the interpolator mapped from the selected Frame Repair engine.
+  - FAIL/stop: `place_retimer` was changed by the r2 final-review fixes in a way that conflicts: stop and report. A selected GIMM-VFI or BiM-VFI Frame Repair engine yields a Retimer on RIFE: FAIL.
   - Next gate: independent final review.
 
 - [ ] **T15: Packaging lists and setup text (no installer build)**
@@ -369,7 +369,7 @@ Common: low-cost model only; one in-app check at a time (never overlap); about 1
   - Purpose: the Nuke menus, records, Retimer and a real GIMM/BiM run work on screen. Gate: verification. Owner: Tester, low-cost model, Block B-L inline; verification owner: orchestrator tracks the screenshots, the user judges the images.
   - Scope: Nuke 17.1 with the shot 28 script copy; Motion Align node, Frame Repair node, Retime node, the native dock.
   - Inputs/order: after the builds above and T5 approved (G2); no build or measurement running.
-  - Actions: [ ] Motion Align Engine menu ends with GIMM-VFI, BiM-VFI; [ ] on shot 28 set GIMM-VFI, Analyze, view the in-between frames at 8.5 and 26.5, screenshot the ball region for RIFE, GIMM-VFI and BiM-VFI; [ ] the dock strip and status text name the engine; [ ] Retime node has the Interpolator menu and Create RIFE Retimer from the GIMM analysis shows GIMM-VFI; [ ] Frame Repair node Engine menu lists the new entries; [ ] a phase that is not 0.5 (a 2.5x slow-down) renders with both models (arbitrary t, V4); [ ] one RIFE CUDA frame matches the earlier output by eye (V5).
+  - Actions: [ ] Motion Align Engine menu ends with GIMM-VFI, BiM-VFI; [ ] on shot 28 set GIMM-VFI, Analyze, view the in-between frames at 8.5 and 26.5, screenshot the ball region for RIFE, GIMM-VFI and BiM-VFI; [ ] the dock strip and status text name the engine; [ ] Retime node has the Interpolator menu and Create RIFE Retimer from the GIMM analysis shows GIMM-VFI; [ ] Frame Repair node Engine menu lists the new entries; [ ] Create Retimer from Frame Repair markers with Frame Repair set to GIMM-VFI shows GIMM-VFI (question 2); [ ] a phase that is not 0.5 (a 2.5x slow-down) renders with both models (arbitrary t, V4); [ ] one RIFE CUDA frame matches the earlier output by eye (V5).
   - Deliverable: screenshot paths and the worker log files left by the run (for V3).
   - DONE: every row seen with a screenshot. FAIL/stop: a job is running when exit is needed (Block rule 5); Nuke unresponsive after 2 tries.
   - Next gate: V3.
@@ -378,7 +378,7 @@ Common: low-cost model only; one in-app check at a time (never overlap); about 1
   - Purpose: the AE menus, Retimer and a real GIMM/BiM run work on screen. Gate: verification. Owner: Tester, low-cost model, Block A inline; verification owner: orchestrator tracks the screenshots.
   - Scope: After Effects 2026 with the shot 28 comp copy; Motion Align 2 effect and dock, Frame Repair effect and dock, Retimer effect.
   - Inputs/order: after the builds and G2; AE restarted by the orchestrator when installed (the install script refuses while AE runs); no build or measurement running.
-  - Actions: [ ] Motion Align 2 Engine popup and dock Engine box end with GIMM-VFI, BiM-VFI; [ ] Analyse with GIMM-VFI, then BiM-VFI, then RIFE CUDA, screenshot Status; [ ] Create RIFE Retimer: Interpolator shows the analysed engine; switch it by hand and scrub two frames; [ ] Frame Repair Engine popup lists the new entries; [ ] a Retimer made from Frame Repair markers starts on the answer to question 4.
+  - Actions: [ ] Motion Align 2 Engine popup and dock Engine box end with GIMM-VFI, BiM-VFI; [ ] Analyse with GIMM-VFI, then BiM-VFI, then RIFE CUDA, screenshot Status; [ ] Create RIFE Retimer: Interpolator shows the analysed engine; switch it by hand and scrub two frames; [ ] Frame Repair Engine popup lists the new entries; [ ] a Retimer made from Frame Repair markers starts on the selected Frame Repair engine (GIMM-VFI or BiM-VFI shown as such; RIFE CPU, RIFE CUDA, FFmpeg show RIFE) (question 2).
   - Deliverable: screenshot paths and worker logs.
   - DONE: every row seen with a screenshot. FAIL/stop: Block A rule 5.
   - Next gate: V3.
@@ -414,7 +414,7 @@ Independent Reviewer, never an implementer or debugger of T0-T15. Reads the exac
 
 ## Open unknowns (each stays open until the named task answers it)
 
-1. **Setup time box:** question 1.
+1. **Setup time box:** question 1 answered yes (build-class run, 15 minutes).
 2. **BiM weights download** (P1): only a Google Drive source exists; whether `urllib` fetches it with a sha check is unproven. A HF mirror `SKitsu/bim_vfi` (27.5 MB safetensors) is unproven against the 82.7 MB checkpoint and is not used.
 3. **cupy under CPython 3.12.9 and on Linux** with pip-only CUDA pieces (both models need it; the bake-off proved only Windows, 3.11.9). P1 checks wheels, T2 proves it.
 4. **GIMM at 4K:** 1080p is solved (half-size motion, 5.1 GiB); 4K at half-size motion is P2b; if a frame runs out of memory the named out-of-memory error applies.
