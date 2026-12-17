@@ -94,3 +94,43 @@ Not examined: the Nuke Retimer and Nuke row mapping.
 6. **Self-check against the user's own criterion.** After solving, compute the full-resolution (Q) difference of Target vs chosen donor and vs ±1 on the comp canvas and take the cheaper when it wins by a threshold; report the number of rows this changes.
 7. **Make it diagnosable.** Persist per row in the RefineReport: tier, cost of prior±1, margin, and which rule fixed the row (preserved / reverted / DP / locked). Today only changed rows and margins reach the log.
 8. Re-check Face/Lips only after U3; do not assume C1–C3 apply to them.
+
+## U1 result (2026-12-17)
+
+Role: Researcher, read-only. Code read at repo `e40ebf5`. **Outcome: NOT READ — the folder is unreadable from the SSH session on Kamino-3.** No row table, no tier counts, no `LastWriteTime`s. Nothing on any machine was changed, created or copied.
+
+### Access record (`ssh nick@kamino-3`, PowerShell, read-only, each command < 60 s)
+
+| # | Query (bounded to the approved folder, or drive metadata only) | Result |
+|---|---|---|
+| 1 | `Get-ChildItem -LiteralPath 'R:\Shiftloom_PLuginsCache\results' -Depth 1` | `DriveNotFoundException: A drive with the name 'R' does not exist.` |
+| 2 | Drive metadata: `Get-PSDrive -PSProvider FileSystem`, `subst`, `Get-ItemProperty HKCU:\Network\*`, `Win32_LogicalDisk`, `Get-Volume`, `query user` | SSH session (same user `kamino-3\nick`) sees only `C:` and `D:`. `HKCU\Network\R` → `\\192.168.100.8\Kessel` (Microsoft Windows Network): **`R:` is a mapped NAS share.** Mapped network drives belong to the logon session that mapped them (nick, console session 1, active since 12/12); the SSH logon session does not inherit them. |
+| 3 | The same folder by its UNC target: `Test-Path '\\192.168.100.8\Kessel\Shiftloom_PLuginsCache\results'`, then `Get-ChildItem` | `UnauthorizedAccessException: Access is denied.` (no credential for the share in this session) |
+| 4 | `cmdkey /list` filtered to `192.168.100.8` / `Kessel` | no entry: the share's credential exists only inside the console session. |
+
+Not run because they would be changes: `net use`, `New-PSDrive`, `New-SmbMapping`, any scheduled task. No search for copies elsewhere on disk (outside the approved folder). **Source paths and `LastWriteTime`s of the newest Shot 28 / Shot 46 results: none obtained.**
+
+### Per-row table (comp frame · tier · prior phase · final phase · `changes` margin · kT/kS/keptPrior) and tier counts
+
+**Not produced.** The hand-found corrections 15→14, 21→19, 36→33 (`docs/notes/shot28-analysis-modes-r4.md:38`) are **not compared** with stored prior/final rows. Whether the stored prior rows sit 1–3 frames off, and which tier/rule produced it, remains unknown.
+
+### What the stored file can answer — settled from the serialiser (code read, not the file)
+
+`analysis.txt` is the text form of the `Analysis` record (`after_effects_ma2/MotionAlign2AE.cpp:3036`; field lists in `engine/perf/Analysis.cpp`). The U1 columns therefore classify without the file:
+
+| U1 column | Stored? | Field (file:line) |
+|---|---|---|
+| comp frame / Target row | yes | `Recipe.targetFrame` (`Analysis.cpp:126–128`) |
+| tier of the prior row | yes | `Recipe.tier` = `FastTimingTier` {NotRun 0, Accepted 1, Timed 2, Approximate 3, Interpolated 4, OpenEnd 5, Unsupported 6} (`engine/FastSolve.h:208`, `Analysis.h:40`), filled at `Dispatch.cpp:1507`, `:1822`. Tier counts are derivable per shot from the file. |
+| prior phase | yes | `Recipe.donorIndex` + `Recipe.weight` (`Analysis.cpp:127`); this is the refiner's `priorPhase[r]` (`Dispatch.cpp:647–649`) |
+| final phase | yes | `Decision.phase`, `Decision.donor` per row (`Analysis.cpp:131–134`); plus `samples.rows[]` = `SampledRow{phaseBits, reason, protect, constrained, op, index}` (`:143`; valid when sampled, `Analysis.h:55`) |
+| `changes` margin | **changed rows only** | `RefineReport.changes[]` = `RowChange{row, prior, value, margin}` (`Mode.h:54`, `Analysis.cpp:205`), pushed only when final ≠ prior by more than 1e-9 and the row is not fixed (`Dispatch.cpp:941–945`; margin clamped to 1e6). A row kept at the prior has **no** stored margin. |
+| kT / kS / keptPrior | yes, per shot | `RefineReport` (`Mode.h:69`, `Analysis.cpp:213–216`): also gaps, repeats, absent, maskAbsent, `reportRow[3]`, support/mask boxes, fingerprints, `termMean[4]`, `motionShare` |
+| cost of prior and prior±1/±2 (any candidate cost) | **no** | not in any serialised struct |
+| rule that fixed the row (preserved-3 % · reverted-low-margin-run · DP · locked · `limitFastStalls` · `spreadRepeats`) | **no** | only the coarse `SampledRow.reason` (`SampleReason` Manual/Strict/Singleton/ShotEdge/ActiveEnd/Refined/Protected/Unresolved/Held/MeasuredRepeat/GapScored, `Timing.h:58`); every refine path writes `Refined` or `Strict` (`Dispatch.cpp:164, 257, 896, 1618`), so the C1/C2 rules cannot be separated from it |
+
+### Conclusion
+
+1. **U1 is OPEN, not failed on content.** `R:\Shiftloom_PLuginsCache\results` is a per-logon-session NAS mapping (`R:` = `\\192.168.100.8\Kessel`); SSH has neither the letter nor the share's credentials (`Access is denied` by UNC, no `cmdkey` entry). Ways to read it: (a) a desktop agent in console session 1 (low-cost model, per rules); (b) the user copies the two newest Shot 28 / Shot 46 result folders to a local path (e.g. under `D:\ShiftloomBuild\`); (c) NAS credentials via `request_secret` so a session mapping can be made. No choice was made here.
+2. **U2 diagnostic logging is needed regardless of U1.** The stored record can give tier counts, per-row prior/final phase, and margins for changed rows only. The 94–96 % of rows kept at the prior (C1) carry no margin, no cost and no deciding rule in the file, so the per-row `cost(prior±k)` table and "which rule fixed this row" can only come from new logging (U2, fix direction §5.7).
+3. The hand-found corrections (15→14, 21→19, 36→33) remain unverified against stored rows; the only stored-vs-truth datum on record is still the logged 2026-12-16 21:23 run (row 36: 33>32, m 0.098, C3).
