@@ -1,12 +1,14 @@
 // Reuse the Frame Repair adapter's world conversions, layer leases and runtime
 // lookup.
 #include "framerepair/Retime.h"
+#include <mutex>
 namespace {
 constexpr char retimeName[] = "Shiftloom RIFE Retimer";
 struct RetimeData {
   double t;
   fr::Model model;
   std::string info; // mode/a/b/t and checkout rects, for the failure log
+  bool empty = false; // pre-render declared an empty result: render writes nothing
 };
 // One line per failed checkout, appended (UTC timestamped) to
 // %LOCALAPPDATA%\ShiftloomPlugins\logs\retimer-ae.log. Never throws.
@@ -18,9 +20,12 @@ void retimeLog(const std::string &msg) {
     std::snprintf(stamp, sizeof stamp, "%04u-%02u-%02uT%02u:%02u:%02u.%03uZ ",
                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
                   st.wSecond, st.wMilliseconds);
-    if (const char *local = std::getenv("LOCALAPPDATA")) {
-      const auto file = std::filesystem::path(local) / "ShiftloomPlugins" /
-                        "logs" / "retimer-ae.log";
+    static std::mutex logMutex;
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
+    if (local && *local) {
+      const auto file = std::filesystem::path(std::wstring(local)) /
+                        "ShiftloomPlugins" / "logs" / "retimer-ae.log";
+      std::lock_guard<std::mutex> lock(logMutex);
       std::error_code ec;
       std::filesystem::create_directories(file.parent_path(), ec);
       std::ofstream out(file, std::ios::app | std::ios::binary);
@@ -161,6 +166,11 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
       x->output->result_rect = PF_LRect{};
       x->output->max_result_rect = r.max_result_rect;
       x->output->solid = FALSE;
+      data->empty = true;
+      x->output->pre_render_data = data.release();
+      x->output->delete_pre_render_data_func = [](void *p) {
+        delete static_cast<RetimeData *>(p);
+      };
       return PF_Err_NONE;
     }
     // AE returns the actual downsampled layer bounds, including any crop.
@@ -170,6 +180,9 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
   x->output->result_rect = intersect(available, x->input->output_request.rect);
   x->output->max_result_rect = maximum;
   x->output->solid = FALSE;
+  if (x->output->result_rect.right <= x->output->result_rect.left ||
+      x->output->result_rect.bottom <= x->output->result_rect.top)
+    data->empty = true;
   x->output->pre_render_data = data.release();
   x->output->delete_pre_render_data_func = [](void *p) {
     delete static_cast<RetimeData *>(p);
@@ -178,6 +191,8 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
 }
 PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
   auto *data = static_cast<RetimeData *>(x->input->pre_render_data);
+  if (data && data->empty)
+    return PF_Err_NONE; // pre-render declared an empty result
   SuiteRef<PF_WorldSuite2> ws(in->pica_basicP, kPFWorldSuite,
                               kPFWorldSuiteVersion2);
   if (!data || !ws)
