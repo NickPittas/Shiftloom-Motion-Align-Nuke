@@ -736,6 +736,14 @@ public:
           _script.requireCurrent(owner());
           rk->set_text(_readyText.c_str());
           emitSummary("completed");
+          {
+            // Add or update this node's RIFE Retimer from the new analysis (lazy import; errors are caught in Python).
+            std::string name = node_name(), escaped;
+            for (char c : name) { if (c == '\\' || c == '\'') escaped += '\\'; escaped += c; }
+            const std::string py = "__import__('shiftloom_native', fromlist=['native']).native.auto_retimer('" + escaped + "')";
+            script_command(py.c_str(), true, false);
+            script_unlock();
+          }
         } else if (_outcome.empty()) _outcome = "Incomplete Target range. Previous result unchanged.";
       } catch (const std::exception& e) {
         _outcome = e.what();

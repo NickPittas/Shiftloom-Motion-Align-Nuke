@@ -118,6 +118,15 @@ def place_retimer(node, update, active_view=1):
     return node
 
 
+def auto_retimer(node_name):
+    try:
+        node = nuke.toNode(node_name)
+        if node is not None:
+            place_retimer(node, True)
+    except Exception as error:
+        nuke.tprint("Motion Align: RIFE Retimer not updated: %s" % error)
+
+
 class Dock(W.QScrollArea):
     def __init__(self):
         super().__init__()
