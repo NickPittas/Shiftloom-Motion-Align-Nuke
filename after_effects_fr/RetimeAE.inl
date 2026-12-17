@@ -5,6 +5,7 @@ namespace {
 constexpr char retimeName[] = "Shiftloom RIFE Retimer";
 struct RetimeData {
   double t;
+  fr::Model model;
 };
 PF_Err retimeParams(PF_InData *in, PF_OutData *out) {
   PF_ParamDef mode{};
@@ -36,7 +37,16 @@ PF_Err retimeParams(PF_InData *in, PF_OutData *out) {
   slider(5, "Good frame before", 0, 0, 500);
   slider(6, "Good frame after", 0, 0, 500);
   slider(7, "Interpolation % (-1 Auto)", -1, -1, 100);
-  out->num_params = 8;
+  PF_ParamDef model{};
+  model.param_type = PF_Param_POPUP;
+  model.uu.id = 8;
+  std::snprintf(model.PF_DEF_NAME, sizeof model.PF_DEF_NAME, "Interpolator");
+  model.u.pd.num_choices = 3;
+  model.u.pd.dephault = model.u.pd.value = 1;
+  model.u.pd.u.namesptr = "RIFE|GIMM-VFI|BiM-VFI";
+  model.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+  addParamOrThrow(in, model);
+  out->num_params = 9;
   return PF_Err_NONE;
 }
 PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
@@ -45,7 +55,7 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
     ck(PF_CHECKOUT_PARAM(in, id, in->current_time, in->time_step,
                          in->time_scale, &d),
        "Retime parameter");
-    double v = id == 1 ? double(d.u.pd.value) : double(d.u.fs_d.value);
+    double v = id == 1 || id == 8 ? double(d.u.pd.value) : double(d.u.fs_d.value);
     ck(PF_CHECKIN_PARAM(in, &d), "Retime check-in");
     return v;
   };
@@ -73,6 +83,10 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
     }
   }
   auto data = std::make_unique<RetimeData>();
+  const int choice = int(get(8));
+  data->model = choice == 2   ? fr::Model::Gimm
+                : choice == 3 ? fr::Model::Bim
+                              : fr::Model::Rife;
   data->t = b > a ? (at - a) / (b - a) : 0;
   auto intersect = [](PF_LRect a, PF_LRect b) {
     PF_LRect r{std::max(a.left, b.left), std::max(a.top, b.top),
@@ -127,7 +141,7 @@ PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
     image = fr::RifeSession::retimePreview(std::move(image),
                        worldToImage(*b.w, worldFormat(ws.get(), b.w)), data->t,
                        rifeWorkerPath(),
-                       [in] { return PF_ABORT(in) != PF_Err_NONE; });
+                       [in] { return PF_ABORT(in) != PF_Err_NONE; }, data->model);
   }
   PF_EffectWorld *dst = nullptr;
   ck(x->cb->checkout_output(in->effect_ref, &dst), "RIFE output");
