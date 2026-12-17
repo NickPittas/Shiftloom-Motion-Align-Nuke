@@ -1179,7 +1179,9 @@ std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config
     throw engine("the " + label + " worker script could not be read: " + e.what());
   }
   if (cancel()) throw cancelledError();
-  requireReserve(impl->profile, model);  // R1: nothing is spawned on failure
+  // GIMM/BiM on CUDA are warn-only (spec: "if it really runs out you get the out-of-memory error"); the worker reports a real OOM.
+  if (!(model != Model::Rife && impl->profile.backend == Backend::Cuda))
+    requireReserve(impl->profile, model);  // R1: nothing is spawned on failure
 
   ChildProcess::Options options;
   options.dropPythonPath = true;
