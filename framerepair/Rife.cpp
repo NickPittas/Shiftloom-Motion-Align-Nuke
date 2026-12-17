@@ -891,9 +891,9 @@ struct RifeSession::Impl {
         frame = std::move(m.frame);
         continue;
       }
-      if (text(m.event, "event") == "error") throw engine(worker->withLog(errorText(m.event)));
+      if (text(m.event, "event") == "error") throw engine(worker->withLog(errorText(m.event, modelLabel(model))));
       if (text(m.event, "event") != "result")
-        throw engine(worker->withLog("the RIFE worker sent an unexpected event while interpolating"));
+        throw engine(worker->withLog("the " + std::string(modelLabel(model)) + " worker sent an unexpected event while interpolating"));
       result = std::move(m.event);
       break;
     }
