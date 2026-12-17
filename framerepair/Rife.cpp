@@ -39,7 +39,10 @@ constexpr const char* kTransport = "f32-extended-1";
 constexpr const char* kSchema = "shiftloom-rife-profile-2";
 constexpr std::uint8_t kTagJson = 'J', kTagRequest = 'F', kTagImage = 'I';
 constexpr std::size_t kMaxJson = 64 * 1024;
-constexpr std::uint64_t kMaxPayload = 128ull * 1024 * 1024 + 64;
+constexpr std::uint64_t kMaxPayloadRife = 128ull * 1024 * 1024 + 64;
+// GIMM-VFI and BiM-VFI: 1 GiB + 64 (T3b). An 8K float32 request is 796 MB; the u32 frame header is the only hard limit.
+constexpr std::uint64_t kMaxPayloadVfi = 1024ull * 1024 * 1024 + 64;
+constexpr std::uint64_t maxPayloadFor(Model model) { return model == Model::Rife ? kMaxPayloadRife : kMaxPayloadVfi; }
 constexpr std::uint32_t kMaxDim = 16384;
 constexpr auto kPoll = std::chrono::milliseconds(100);
 constexpr auto kGrace = std::chrono::seconds(5);
@@ -404,7 +407,8 @@ struct Message {
 // The worker process, its pipe threads and the message queue.
 class Worker {
 public:
-  explicit Worker(std::unique_ptr<ChildProcess> child) : child_(std::move(child)) {
+  Worker(std::unique_ptr<ChildProcess> child, std::uint64_t maxPayload)
+      : child_(std::move(child)), maxPayload_(maxPayload) {
     // The nonce comes from the random device and a string append, either of
     // which can throw; drawing it before any thread exists keeps such a
     // failure from leaving a joinable thread behind (which would terminate
@@ -592,7 +596,7 @@ private:
       if (got != 4) return pushBad("truncated frame header");
       const std::uint64_t n = (std::uint64_t{head[0]} << 24) | (std::uint64_t{head[1]} << 16) |
                               (std::uint64_t{head[2]} << 8) | head[3];
-      if (n == 0 || n > kMaxPayload) return pushBad("the worker framed a " + std::to_string(n) + "-byte message");
+      if (n == 0 || n > maxPayload_) return pushBad("the worker framed a " + std::to_string(n) + "-byte message");
       std::uint8_t tag;
       if (readExact(&tag, 1) != 1) return pushBad("missing worker message tag");
       // Consume the reply allowance before allocating the body. The pipe
@@ -658,6 +662,7 @@ private:
   }
 
   std::unique_ptr<ChildProcess> child_;
+  std::uint64_t maxPayload_;
   std::thread stdoutThread_, stderrThread_, writer_;
   std::mutex mutex_;
   std::condition_variable changed_;
@@ -832,12 +837,13 @@ struct RifeSession::Impl {
     if (!std::isfinite(span) || span < 1.0) throw engine("the donor RGB range is unusable");
     // Transport by the actual size, then the padded grid.
     const std::uint64_t request = 17 + 24 * pixels, reply = 9 + 12 * pixels;
-    if (request > kMaxPayload)
+    const std::uint64_t maxPayload = maxPayloadFor(model);
+    if (request > maxPayload)
       throw engine("the interpolation request would be " + std::to_string(request) + " bytes; the limit is " +
-                   std::to_string(kMaxPayload));
-    if (reply > kMaxPayload)
+                   std::to_string(maxPayload));
+    if (reply > maxPayload)
       throw engine("the interpolated frame would be " + std::to_string(reply) + " bytes; the limit is " +
-                   std::to_string(kMaxPayload));
+                   std::to_string(maxPayload));
     const std::uint64_t pw = (std::uint64_t{w} + 63) / 64 * 64, ph = (std::uint64_t{h} + 63) / 64 * 64;
     if (pw * ph > profile.maxPaddedGrid)
       throw engine("the padded grid " + std::to_string(pw) + "x" + std::to_string(ph) +
@@ -1175,7 +1181,7 @@ std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config
   options.dropPythonPath = true;
   try {
     impl->worker = std::make_unique<Worker>(ChildProcess::spawn(
-        python, {python.u8string(), "-I", script.u8string()}, options));
+        python, {python.u8string(), "-I", script.u8string()}, options), maxPayloadFor(model));
   } catch (const SpawnError& e) {
     if (e.notFound())
       throw engine("the " + label + " python interpreter was not found at " + python.u8string() + "; run the " + setup + " first");

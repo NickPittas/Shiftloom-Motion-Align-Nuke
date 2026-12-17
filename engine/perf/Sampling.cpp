@@ -11,6 +11,11 @@ namespace {
 
 constexpr std::uint32_t kMaxSide = 16384;
 constexpr std::uint64_t kMaxMessage = 134217792;
+// GIMM-VFI and BiM-VFI (T3b): 1 GiB + 64, the same bound as the Rife.cpp worker for these models.
+constexpr std::uint64_t kMaxMessageVfi = 1073741824ull + 64;
+constexpr std::uint64_t maxMessageFor(RifeBackend backend) {
+  return backend == RifeBackend::Gimm || backend == RifeBackend::Bim ? kMaxMessageVfi : kMaxMessage;
+}
 constexpr std::uint32_t kColorPolicy = 2;
 // The app's sampling.rs:216-241 allowance terms: the largest recipe the writer accepts (MAX_JSON) and the free
 // destination reserve beyond the pictures (DISK_RESERVE).
@@ -156,8 +161,8 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
       if (!identity.verify(Role::Source, table.frames[index], p))
         refuse(at + "the Source frame changed since the analysis staged it");
       const std::uint64_t pixels = static_cast<std::uint64_t>(p.width) * p.height;
-      if (p.width < 1 || p.width > kMaxSide || p.height < 1 || p.height > kMaxSide || 17 + 24 * pixels > kMaxMessage ||
-          9 + 12 * pixels > kMaxMessage)
+      if (p.width < 1 || p.width > kMaxSide || p.height < 1 || p.height > kMaxSide ||
+          17 + 24 * pixels > maxMessageFor(backend) || 9 + 12 * pixels > maxMessageFor(backend))
         refuse("the Source size " + std::to_string(p.width) + "x" + std::to_string(p.height) + " is too large for RIFE");
       w[i] = Window{pixels, p.width, p.height, p.originX, p.originY, p.alpha};
       windows.emplace(index, w[i]);
@@ -221,8 +226,8 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
     if (!opaque(a->picture) || !opaque(b->picture)) refuse(at + "RIFE needs opaque Source frames");
     const std::uint32_t width = a->proof.width, height = a->proof.height;
     const std::uint64_t pixels = static_cast<std::uint64_t>(width) * height;
-    if (width < 1 || width > kMaxSide || height < 1 || height > kMaxSide || 17 + 24 * pixels > kMaxMessage ||
-        9 + 12 * pixels > kMaxMessage)
+    if (width < 1 || width > kMaxSide || height < 1 || height > kMaxSide || 17 + 24 * pixels > maxMessageFor(backend) ||
+        9 + 12 * pixels > maxMessageFor(backend))
       refuse("the Source size " + std::to_string(width) + "x" + std::to_string(height) + " is too large for RIFE");
     std::string error;
     checkCancel(cancelled);
