@@ -77,7 +77,7 @@
     // children (1..24); otherwise they are flat siblings at 21..44.
     function pairProp(fx,n){
         var g=fx.property(20);
-        if(g.propertyType!==PropertyType.PROPERTY||g.numProperties>0)return g.property(n+1);
+        if(g&&g.propertyType!==PropertyType.PROPERTY&&g.numProperties>0)return g.property(n+1);
         return fx.property(21+n);
     }
     function settings(l,f){
