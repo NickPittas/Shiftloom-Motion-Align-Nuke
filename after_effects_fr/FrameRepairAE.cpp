@@ -2363,7 +2363,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   def.u.pd.dephault = ae::kEngineRifeCuda;
   def.u.pd.value = ae::kEngineRifeCuda;
   def.u.pd.u.namesptr = "FFmpeg|RIFE CPU|RIFE CUDA|GIMM-VFI|BiM-VFI";
-  def.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+  def.flags = PF_ParamFlag_CANNOT_TIME_VARY | PF_ParamFlag_SUPERVISE;
   def.uu.id = ae::kIdEngine;
   addParamOrThrow(in, def);
 
@@ -2468,6 +2468,24 @@ PF_Err sequenceSetdown(PF_InData* in, PF_OutData* /*out*/) {
   return PF_Err_NONE;
 }
 
+// The AE effect instance name of the Retimer the plug-ins made; a Retimer added by hand keeps AE's default name and is never written.
+constexpr char kOwnRetimerName[] = "RIFE Retimer (Shiftloom)";
+
+// Engine edited in Effect Controls: the plug-in-made Retimer's Interpolator follows (RIFE CUDA 1, GIMM-VFI 2, BiM-VFI 3;
+// FFmpeg and RIFE CPU leave it unchanged). No plug-in-made Retimer on the layer is not an error. Nothing else is changed.
+void syncRetimerInterpolator(PF_InData* in, int engine) {
+  const int model = engine == ae::kEngineRifeCuda ? 1 : engine == ae::kEngineGimmCuda ? 2 : engine == ae::kEngineBimCuda ? 3 : 0;
+  if (!model || dock::active) return;
+  const auto owner = dock::buttonOwner(in, ae::kEffectName, ae::kParamEngine);
+  storage::script(in, "(function(){var l=app.project.layerByID(" + std::to_string(owner.layer) + "),comp=" +
+                          std::to_string(owner.comp) + ",model=" + std::to_string(model) + ",own=\"" + kOwnRetimerName + "\";" +
+                          "if(!l||l.containingComp.id!==comp||l.locked)return '0';"
+                          "var fx=l.property('ADBE Effect Parade'),r=null;"
+                          "for(var i=1;i<=fx.numProperties;i++){var e=fx(i);if(e.matchName==='Shiftloom RIFE Retimer'&&e.name===own){r=e;break;}}"
+                          "if(!r||r.numProperties<8||r(8).value===model)return '0';"
+                          "r(8).setValue(model);return '1';})()");
+}
+
 PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], void* extra) {
   PF_UserChangedParamExtra* x = static_cast<PF_UserChangedParamExtra*>(extra);
   if (!x) return PF_Err_BAD_CALLBACK_PARAM;
@@ -2476,7 +2494,9 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
     return PF_Err_NONE;
   }
   try {
-    if (x->param_index == ae::kParamAnalyse) {
+    if (x->param_index == ae::kParamEngine) {
+      syncRetimerInterpolator(in, static_cast<int>(params[ae::kParamEngine]->u.pd.value));
+    } else if (x->param_index == ae::kParamAnalyse) {
       setLastAnalysis(in,out,{});
       analyseTransaction(in,out);
     } else if (x->param_index == ae::kParamGenerate) {
