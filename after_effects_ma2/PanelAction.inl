@@ -209,7 +209,9 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         requireQueuedMask(job, live, AEGP_LayerParamStage_SOURCE);
       }
       try {
-        const AnalyseOutcome outcome = analyseNow(in, nullptr, ui, job.action == 9);
+        // Render timing after the dock switched to the exported RIFE Retimer: its edited Source frame keys are the timing.
+        const bool useRetimer = job.action == 9 && storage::script(in, "$.global.shiftloomDock.useRetimer()") == "1";
+        const AnalyseOutcome outcome = analyseNow(in, nullptr, ui, job.action == 9, useRetimer);
         analysed = !outcome.timingKey.empty() && job.action == 2;
         if (analysed) closing = outcome.timingKey;
         if (job.action == 2) {

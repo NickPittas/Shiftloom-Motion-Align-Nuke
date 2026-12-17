@@ -150,17 +150,11 @@
         if(f.enabled||f.propertyIndex<2)return null;
         var r=l.property("ADBE Effect Parade")(f.propertyIndex-1);
         if(r.matchName!==rt||!r.enabled)return null;
-        var keys=r(3),rows=state.rows,linear=KeyframeInterpolationType.LINEAR;
-        if(!rows.length||r(1).value!==2||r(1).numKeys||r(1).expressionEnabled||
-           keys.expressionEnabled||keys.numKeys!==rows.length||r(4).numKeys||r(4).expressionEnabled||
+        // The user's edited Source frame keys are rendered as they are; only the Mode 2 / native fps structure is checked.
+        if(r(1).value!==2||r(1).numKeys||r(1).expressionEnabled||
+           r(4).numKeys||r(4).expressionEnabled||
            Math.abs(r(4).value*l.source.frameDuration-1)>0.0001)
             throw Error("Check the active RIFE Retimer. Bypass it and enable Motion Align to render saved timing.");
-        for(var i=1;i<=keys.numKeys;i++){
-            if(Math.abs(keys.keyTime(i)-rows[i-1][0])>0.00001||
-               Math.abs(keys.keyValue(i)-rows[i-1][1])>0.0001||
-               keys.keyInInterpolationType(i)!==linear||keys.keyOutInterpolationType(i)!==linear)
-                throw Error("RIFE Retimer keys differ from saved timing. Bypass it and enable Motion Align to switch engines.");
-        }
         return r;
     }
     function restoreExport(pair){
@@ -199,6 +193,7 @@
     }
     var bridge=$.global.shiftloomDock={
         stamp:function(){return job?"busy":stamp();},
+        useRetimer:function(){return job&&job.pair?"1":"0";},
         request:function(){
             if(!job||job.started)return "";
             try{

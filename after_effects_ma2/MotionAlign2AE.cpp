@@ -997,7 +997,8 @@ store::Edits editsOf(const Options& o) {
   return e;
 }
 
-bool engineOnly(const store::Manifest& m, const Options& o) {
+// `allowSame`: Render timing from the edited RIFE Retimer keys may restage with the engine the saved result already used.
+bool engineOnly(const store::Manifest& m, const Options& o, bool allowSame = false) {
   if (m.kind != store::Kind::MotionAlign || o.keepWhole) return false;
   const auto fractional = [](A_long id) {
     return id == ma2::kSamplingRifeCpu || id == ma2::kSamplingRifeCuda || id == ma2::kSamplingFfmpeg;
@@ -1007,7 +1008,7 @@ bool engineOnly(const store::Manifest& m, const Options& o) {
     if (setting.first != "sampling" || setting.second.size() != 1) continue;
     Options prior = o;
     prior.sampling = setting.second[0] - '0';
-    if (!fractional(prior.sampling) || prior.sampling == o.sampling) return false;
+    if (!fractional(prior.sampling) || (!allowSame && prior.sampling == o.sampling)) return false;
     const auto pending = store::pendingChanges(m, settingsOf(prior), editsOf(o));
     return !pending.settings && !pending.edits;
   }
@@ -2327,7 +2328,7 @@ bool setPairedRetimerEnabled(PF_InData* in, const UiIdentity& ui, A_long maAeInd
   return changed;
 }
 
-AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity& ui, bool timingOnly = false) {
+AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity& ui, bool timingOnly = false, bool useRetimer = false) {
   diag(std::string("analyseNow: entry") + (timingOnly ? " (timing only)" : ""));
   Options opt = params ? readOptions(params) : drawOptions(in);
   if (params) fillMaskLayer(in, opt);
@@ -2786,7 +2787,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
       }
       // The row-set checks of one candidate row set (the composition ticks or the Target's native frames).
       const auto attempt = [&]() -> bool {
-        if (!engineOnly(m, opt) || m.inputs.size() != static_cast<std::size_t>(tg.n + sg.n)) return false;
+        if (!engineOnly(m, opt, timingOnly && useRetimer) || m.inputs.size() != static_cast<std::size_t>(tg.n + sg.n)) return false;
         for (const auto& ir : m.inputs) {
           const auto& k = ir.key;
           if (k.view != "main" || (k.role != store::Role::Target && k.role != store::Role::Source)) return false;
@@ -2921,7 +2922,78 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
       pollCancel();
     };
     try {
-      if (analysis.recordVersion == 2) {
+      if (timingOnly && useRetimer) {
+        // Render timing of the user's edited RIFE Retimer keys: the paired Retimer's "Source frame" (parameter 3) evaluated at
+        // every Target row's comp time is the timing. The keys ExportRetime wrote are the inverse of this read.
+        const std::size_t rowCount = analysis.recipes.size(), donorCount = analysis.donorFrames.size();
+        if (re.index < 1 || donorCount == 0 || tg.compTime.size() != rowCount)
+          refuse("The RIFE Retimer must sit directly above Motion Align 2.");
+        SuiteRef<AEGP_EffectSuite5> retEffects(in->pica_basicP, kAEGPEffectSuite, kAEGPEffectSuiteVersion5);
+        if (!retEffects) refuse("the AEGP effect suite is unavailable in this After Effects build");
+        AEGP_EffectRefH retEffect = nullptr;
+        ck(retEffects->AEGP_GetLayerEffectByIndex(g_pluginId, re.layer, re.index - 1, &retEffect), "AEGP_GetLayerEffectByIndex(RIFE Retimer)");
+        if (!retEffect) refuse("The RIFE Retimer must sit directly above Motion Align 2.");
+        EffGuard retGuard{in->pica_basicP, retEffect};
+        AEGP_InstalledEffectKey retKey = AEGP_InstalledEffectKey_NONE;
+        A_char retName[AEGP_MAX_EFFECT_MATCH_NAME_SIZE] = {};
+        ck(retEffects->AEGP_GetInstalledKeyFromLayerEffect(retEffect, &retKey), "AEGP_GetInstalledKeyFromLayerEffect(RIFE Retimer)");
+        ck(retEffects->AEGP_GetEffectMatchName(retKey, retName), "AEGP_GetEffectMatchName(RIFE Retimer)");
+        if (std::string(retName) != "Shiftloom RIFE Retimer") refuse("The RIFE Retimer must sit directly above Motion Align 2.");
+        AEGP_StreamRefH retStream = nullptr;
+        ck(stream->AEGP_GetNewEffectStreamByIndex(g_pluginId, retEffect, 3, &retStream), "AEGP_GetNewEffectStreamByIndex(Source frame)");
+        StreamGuard retStreamGuard{stream.get(), retStream};
+        const double firstFrame = static_cast<double>(analysis.donorFrames.front());
+        const double lastFrame = static_cast<double>(analysis.donorFrames.back());
+        std::vector<perf::ResolvedSample> rows;
+        rows.reserve(rowCount);
+        for (std::size_t i = 0; i < rowCount; ++i) {
+          pollCancel();
+          if (cancelFlag.load()) throw Aborted();
+          AEGP_StreamValue2 value{};
+          ck(stream->AEGP_GetNewStreamValue(g_pluginId, retStream, AEGP_LTimeMode_CompTime, &tg.compTime[i], FALSE, &value),
+             "AEGP_GetNewStreamValue(Source frame)");
+          const double raw = value.val.one_d;
+          stream->AEGP_DisposeStreamValue(&value);
+          if (!std::isfinite(raw) || raw < firstFrame - 1e-7 || raw > lastFrame + 1e-7)
+            refuse("A RIFE Retimer Source frame is outside the Source footage.");
+          double frame = std::min(std::max(raw, firstFrame), lastFrame);
+          if (std::abs(frame - std::round(frame)) < 1e-7) frame = std::round(frame);
+          const double whole = std::floor(frame), fraction = frame - whole;
+          const std::size_t lo = static_cast<std::size_t>(whole - firstFrame);
+          if (lo >= donorCount || analysis.donorFrames[lo] != static_cast<std::int64_t>(whole) ||
+              (fraction > 0 && (lo + 1 >= donorCount || analysis.donorFrames[lo + 1] != static_cast<std::int64_t>(whole) + 1)))
+            refuse("A RIFE Retimer Source frame has no matching Source frames.");
+          perf::ResolvedSample sample;
+          sample.phase = frame;
+          sample.shot = 0;
+          sample.reason = perf::SampleReason::Manual;
+          sample.protect = perf::Protect::None;
+          sample.constrained = false;
+          if (fraction > 0) {
+            sample.op.kind = perf::SampleOpKind::Between;
+            sample.op.a = static_cast<std::uint32_t>(lo);
+            sample.op.b = static_cast<std::uint32_t>(lo + 1);
+            sample.op.fraction = fraction;
+          } else {
+            sample.op.kind = perf::SampleOpKind::Direct;
+            sample.op.a = static_cast<std::uint32_t>(lo);
+          }
+          rows.push_back(sample);
+        }
+        // The edited curve crosses the analysed shots and hold: one covering shot, no vetoes, no hold.
+        inputs.sourceVeto.assign(donorCount, 0);
+        analysis.shots = {perf::Shot{0, static_cast<std::uint32_t>(rowCount), 0, static_cast<std::uint32_t>(donorCount)}};
+        analysis.refineReports.clear();
+        analysis.settings.performance.holdAfter.reset();
+        for (auto& d : analysis.decisions) {
+          d.shot = 0;
+          d.hold = false;
+        }
+        perf::SamplesData staged = perf::stageSamples(inputs, rows, perf::sampleBackend(mode), hooks.rife, reader, identity,
+                                                      slots, hooks.cancelled, stageProgress);
+        analysis.settings.performance.sampling = mode;
+        analysis.samples = std::move(staged);
+      } else if (analysis.recordVersion == 2) {
         // The saved timing restaged with the new engine from the native donors, never solved again (C4).
         perf::SamplesData restaged = perf::restage(inputs, analysis, perf::sampleBackend(mode), hooks.rife, reader, identity,
                                                    slots, hooks.cancelled, stageProgress);
