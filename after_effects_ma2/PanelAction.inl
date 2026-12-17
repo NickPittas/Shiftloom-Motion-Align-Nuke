@@ -220,6 +220,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
           try {
             exportRetime(in, ui, text, true);
           } catch (const std::exception& e) {
+            diag(std::string("analyse: retimer export failed: ") + e.what());
             try {
               storage::script(in, "$.global.shiftloomDock.notice(" + dockJsString(e.what()) + ");'ok'");
             } catch (const std::exception&) {

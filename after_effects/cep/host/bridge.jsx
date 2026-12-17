@@ -422,7 +422,7 @@
         pairProp(f,3*slot).setValue(remove?0:1);state.message="Run Analyse to apply matches.";
     }
     function exportRepairs(l){
-        var original=effect(l,fr),idx=original.propertyIndex,markers=l.property("ADBE Marker"),fd=l.containingComp.frameDuration;
+        var original=effect(l,fr),idx=original.propertyIndex,eng=original(1).value,markers=l.property("ADBE Marker"),fd=l.containingComp.frameDuration;
         if(l.timeRemapEnabled||l.stretch!==100||!(fd>0))throw Error("Use unstretched footage without Time Remap.");
         var runs=[],i,span;
         for(i=1;i<=markers.numKeys;i++){
@@ -437,7 +437,7 @@
         var fx=l.property("ADBE Effect Parade"),r=fx.addProperty(rt),j=r.propertyIndex;
         try{
             r(1).setValue(3);r(4).setValue(1/fd);
-            var eng=original(1).value;if(r.numProperties>=8)r(8).setValue(eng===4?2:(eng===5?3:1));
+            if(r.numProperties>=8)r(8).setValue(eng===4?2:(eng===5?3:1));
             for(i=0;i<runs.length;i++)for(var p=5;p<=6;p++){
                 var k=r(p).addKey(l.startTime+runs[i][0]*fd);
                 r(p).setValueAtKey(k,p===5?runs[i][0]-1:runs[i][1]+1);
