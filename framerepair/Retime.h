@@ -24,10 +24,10 @@ Image retimeWith(Image a, Image b, double phase, Interpolate interpolate) {
 
 inline Image retime(Image a, Image b, double phase,
                     const std::filesystem::path &worker,
-                    const CancelFn &cancel) {
+                    const CancelFn &cancel, Model model = Model::Rife) {
   return retimeWith(std::move(a), std::move(b), phase,
                     [&](const Image& x, const Image& y, double t) {
-                      return RifeSession::retimeFrame(x, y, t, worker, cancel);
+                      return RifeSession::retimeFrame(x, y, t, worker, cancel, model);
                     });
 }
 } // namespace shiftloom::fr

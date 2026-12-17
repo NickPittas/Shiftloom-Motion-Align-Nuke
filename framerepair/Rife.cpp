@@ -34,6 +34,7 @@ namespace {
 
 constexpr const char* kProtocol = "shiftloom-rife-1";
 constexpr const char* kAdapter = "shiftloom-rife-worker-1";
+constexpr const char* kAdapterVfi = "shiftloom-vfi-worker-1";
 constexpr const char* kTransport = "f32-extended-1";
 constexpr const char* kSchema = "shiftloom-rife-profile-2";
 constexpr std::uint8_t kTagJson = 'J', kTagRequest = 'F', kTagImage = 'I';
@@ -105,13 +106,13 @@ bool isInteger(const Json& object, const char* key, std::uint64_t want) {
   return v && v->type() == Json::Type::Int && v->asInt() >= 0 && static_cast<std::uint64_t>(v->asInt()) == want;
 }
 
-std::string errorText(const Json& event) {
+std::string errorText(const Json& event, const std::string& label = "RIFE") {
   std::string code = text(event, "code");
   const std::string message = text(event, "message");
-  if (code == "out_of_memory") return "RIFE ran out of memory (" + message + ")";
-  if (code == "no_cuda") return "RIFE needs a CUDA GPU for the cuda backend and none is available";
+  if (code == "out_of_memory") return label + " ran out of memory (" + message + ")";
+  if (code == "no_cuda") return label + " needs a CUDA GPU for the cuda backend and none is available";
   if (code.empty()) code = "?";
-  return "RIFE worker error [" + code + "]: " + message;
+  return label + " worker error [" + code + "]: " + message;
 }
 
 // Exact port of Rust's Duration::try_from_secs_f64 (library/core/src/time.rs,
@@ -384,11 +385,11 @@ RifeProfile parseProfile(const std::string& bytes, Backend backend) {
   return p;
 }
 
-void requireReserve(const RifeProfile& profile) {
+void requireReserve(const RifeProfile& profile, Model model = Model::Rife) {
   const bool cuda = profile.backend == Backend::Cuda;
   const MemoryReading reading = cuda ? freeVram() : availableRam();
   if (reading.measured && reading.bytes >= profile.reserveBytes) return;
-  throw engine(std::string("insufficient ") + (cuda ? "VRAM" : "RAM") + " for RIFE " + backendLabel(profile.backend) +
+  throw engine(std::string("insufficient ") + (cuda ? "VRAM" : "RAM") + " for " + modelLabel(model) + " " + backendLabel(profile.backend) +
                ": reserve " + std::to_string(profile.reserveBytes) + " B, available " +
                (reading.measured ? std::to_string(reading.bytes) + " B" : "unmeasurable (" + reading.reason + ")"));
 }
@@ -677,6 +678,12 @@ private:
 
 const char* backendLabel(Backend backend) { return backend == Backend::Cuda ? "cuda" : "cpu"; }
 
+const char* modelLabel(Model model) {
+  return model == Model::Gimm ? "GIMM-VFI" : model == Model::Bim ? "BiM-VFI" : "RIFE";
+}
+
+const char* modelKey(Model model) { return model == Model::Gimm ? "gimm" : model == Model::Bim ? "bim" : "rife"; }
+
 fs::path defaultDataDir() {
   // The host may have inherited the editor's environment. Never discover
   // interpreters, model files or measured profiles via the editor.
@@ -698,14 +705,15 @@ fs::path defaultDataDir() {
   return dir;
 }
 
-RifeProfile loadRifeProfile(const fs::path& dataDir, Backend backend) {
-  const fs::path path = (dataDir.empty() ? defaultDataDir() : dataDir) / "rife-profiles" /
-                        (std::string(backendLabel(backend)) + ".json");
+RifeProfile loadRifeProfile(const fs::path& dataDir, Backend backend, Model model) {
+  const std::string stem = model == Model::Rife ? std::string(backendLabel(backend))
+                                                : std::string(modelKey(model)) + "-" + backendLabel(backend);
+  const fs::path path = (dataDir.empty() ? defaultDataDir() : dataDir) / "rife-profiles" / (stem + ".json");
   try {
     const std::vector<std::uint8_t> bytes = readBytes(path, kMaxJson);
     return parseProfile(std::string(bytes.begin(), bytes.end()), backend);
   } catch (const std::exception& e) {
-    throw engine(std::string("no qualified RIFE profile for ") + backendLabel(backend) + ": " + e.what() + " (" +
+    throw engine(std::string("no qualified ") + modelLabel(model) + " profile for " + backendLabel(backend) + ": " + e.what() + " (" +
                  path.u8string() + ")");
   }
 }
@@ -713,6 +721,7 @@ RifeProfile loadRifeProfile(const fs::path& dataDir, Backend backend) {
 struct RifeSession::Impl {
   RifeProfile profile;
   RifeIdentity identity;
+  Model model = Model::Rife;
   std::unique_ptr<Worker> worker;
   std::uint64_t nextSeq = 1;
   bool ownsPermit = false;
@@ -752,16 +761,22 @@ struct RifeSession::Impl {
   // The ready event, verified into a typed identity equal to the profile.
   void verifyReady(const fs::path& script, const Digest& scriptSha, std::uint64_t openId, const CancelFn& cancel,
                    Clock::time_point deadline) {
-    const Message m = worker->next(cancel, deadline, "loading the RIFE model");
-    if (m.kind == Message::Kind::Frame) throw engine(worker->withLog("the RIFE worker sent a frame before it was ready"));
+    const Message m = worker->next(cancel, deadline, ("loading the " + std::string(modelLabel(model)) + " model").c_str());
+    const std::string label = modelLabel(model);
+    if (m.kind == Message::Kind::Frame) throw engine(worker->withLog("the " + label + " worker sent a frame before it was ready"));
     const Json& ready = m.event;
-    if (text(ready, "event") == "error") throw engine(worker->withLog(errorText(ready)));
+    if (text(ready, "event") == "error") throw engine(worker->withLog(errorText(ready, label)));
     if (text(ready, "event") != "ready")
-      throw engine(worker->withLog("the RIFE worker sent an unexpected event while opening"));
-    auto wrong = [](const char* what) { return engine(std::string("the RIFE worker identity check failed: ") + what); };
+      throw engine(worker->withLog("the " + label + " worker sent an unexpected event while opening"));
+    auto wrong = [&label](const char* what) { return engine("the " + label + " worker identity check failed: " + what); };
     const std::string backend = backendLabel(profile.backend);
-    if (text(ready, "protocol") != kProtocol || text(ready, "adapter") != kAdapter || text(ready, "backend") != backend)
+    const char* adapter = model == Model::Rife ? kAdapter : kAdapterVfi;
+    if (text(ready, "protocol") != kProtocol || text(ready, "adapter") != adapter || text(ready, "backend") != backend)
       throw wrong("protocol, adapter or backend");
+    // The RIFE worker predates "model" and does not send it; the vfi worker always does.
+    const Json* readyModel = ready.find("model");
+    if (model == Model::Rife ? (readyModel && text(ready, "model") != "rife") : text(ready, "model") != modelKey(model))
+      throw wrong("model");
     if (text(ready, "nonce") != worker->nonce()) throw wrong("nonce");
     if (!isInteger(ready, "id", openId)) throw wrong("open id");
     if (text(ready, "device") != backend) throw wrong("device type");
@@ -781,7 +796,7 @@ struct RifeSession::Impl {
       const std::vector<std::uint8_t> bytes = readBytes(script, 1024 * 1024);
       again = sha256(bytes.data(), bytes.size());
     } catch (const std::exception& e) {
-      throw engine(std::string("the RIFE worker script could not be re-read: ") + e.what());
+      throw engine("the " + label + " worker script could not be re-read: " + e.what());
     }
     if (again != scriptSha) throw wrong("the worker script changed after launch");
     if (scriptSha != profile.workerSha256) throw wrong("the worker script does not match the qualified profile");
@@ -829,7 +844,7 @@ struct RifeSession::Impl {
                    " exceeds the qualified maximum of " + std::to_string(profile.maxPaddedGrid) + " px");
     // The CUDA reserve includes the model and reusable PyTorch allocations.
     // Once admitted, the worker reports actual allocation failures itself.
-    if (profile.backend == Backend::Cpu) requireReserve(profile);
+    if (profile.backend == Backend::Cpu) requireReserve(profile, model);
 
     // Length prefix, 'F', >IId, then both donors as HWC little-endian RGB
     // (every supported host is little-endian).
@@ -906,7 +921,7 @@ struct RifeSession::Impl {
       image.data[i][3] = 0.0f;
     }
     worker->endWrite();
-    if (profile.backend == Backend::Cpu) requireReserve(profile);
+    if (profile.backend == Backend::Cpu) requireReserve(profile, model);
     if (cancel()) throw cancelledError();
     ++nextSeq;
     return image;
@@ -917,6 +932,7 @@ RifeSession::RifeSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 RifeSession::~RifeSession() = default;
 const RifeProfile& RifeSession::profile() const { return impl_->profile; }
 const RifeIdentity& RifeSession::identity() const { return impl_->identity; }
+Model RifeSession::model() const { return impl_->model; }
 
 namespace {
 // One caller at a time. Never retain host worlds, cancellation callbacks or
@@ -1017,6 +1033,15 @@ RetimeWorker& retimer() {
   return instance;
 }
 
+// The warm session serves one model. When another model is asked for, close the
+// warm one (errors as at the idle shutdown) so its permit is released, then reopen.
+void switchRetimeModel(RetimeWorker::Session& session, Model model) {
+  if (!session || session->model() == model) return;
+  try { session->shutdownChecked([] { return false; }); }
+  catch (...) { /* Destruction reaps a spent worker and enforces the permit. */ }
+  session.reset();
+}
+
 std::unique_lock<std::timed_mutex> acquireRetime(const CancelFn& cancel) {
   std::unique_lock<std::timed_mutex> lock(retimer().admission, std::defer_lock);
   do {
@@ -1026,13 +1051,14 @@ std::unique_lock<std::timed_mutex> acquireRetime(const CancelFn& cancel) {
 }
 }  // namespace
 
-Image RifeSession::retimeFrame(const Image& a, const Image& b, double phase, const fs::path& worker, const CancelFn& cancel) {
+Image RifeSession::retimeFrame(const Image& a, const Image& b, double phase, const fs::path& worker, const CancelFn& cancel, Model model) {
   auto guard = acquireRetime(cancel);
   std::atomic<bool> abort{false};
   return retimer().run(RetimeWorker::Task([&](RetimeWorker::Session& session) {
     const CancelFn stopped = [&] { return abort.load(); };
     try {
-      if (!session) session = openExclusive({{}, worker}, Backend::Cuda, stopped);
+      switchRetimeModel(session, model);
+      if (!session) session = openExclusive({{}, worker, model}, Backend::Cuda, stopped);
       return session->interpolate(a, b, phase, stopped);
     } catch (...) {
       session.reset();
@@ -1041,28 +1067,29 @@ Image RifeSession::retimeFrame(const Image& a, const Image& b, double phase, con
   }), abort, cancel);
 }
 
-void RifeSession::warmRetime(const fs::path& worker) {
+void RifeSession::warmRetime(const fs::path& worker, Model model) {
   auto& owner = retimer();
   std::unique_lock<std::timed_mutex> guard(owner.admission, std::try_to_lock);
   if (!guard || owner.started()) return;
   // Speculative startup only. If it fails the first real render retries
   // through the normal checked open and reports the error to the host.
-  owner.submit(RetimeWorker::Task([worker](RetimeWorker::Session& session) {
-    session = openExclusive({{}, worker}, Backend::Cuda, [] { return retimer().stopping(); });
+  owner.submit(RetimeWorker::Task([worker, model](RetimeWorker::Session& session) {
+    session = openExclusive({{}, worker, model}, Backend::Cuda, [] { return retimer().stopping(); });
     return Image{};
   }), true, [] { return false; });
 }
 
-Image RifeSession::retimePreview(Image a, Image b, double phase, const fs::path& worker, const CancelFn& cancel) {
+Image RifeSession::retimePreview(Image a, Image b, double phase, const fs::path& worker, const CancelFn& cancel, Model model) {
   auto guard = acquireRetime(cancel);
   auto obsolete = std::make_shared<std::atomic<bool>>(false);
   // Only owned pixels cross the thread boundary. An AE edit can abandon the
   // future without closing the model or leaving a stale reply in the pipe.
   auto result = retimer().submit(RetimeWorker::Task(
-      [a = std::move(a), b = std::move(b), phase, worker, obsolete](RetimeWorker::Session& session) mutable {
+      [a = std::move(a), b = std::move(b), phase, worker, model, obsolete](RetimeWorker::Session& session) mutable {
         const CancelFn closing = [] { return retimer().stopping(); };
         if (*obsolete || closing()) throw cancelledError();
-        if (!session) session = openExclusive({{}, worker}, Backend::Cuda, closing);
+        switchRetimeModel(session, model);
+        if (!session) session = openExclusive({{}, worker, model}, Backend::Cuda, closing);
         if (*obsolete || closing()) throw cancelledError();
         return retimeWith(std::move(a), std::move(b), phase, [&](const Image& x, const Image& y, double t) {
           if (*obsolete) throw cancelledError();
@@ -1100,23 +1127,34 @@ std::unique_ptr<RifeSession> RifeSession::open(const RifeConfig& config, Backend
 std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config, Backend backend, const CancelFn& cancel) {
   const fs::path dataDir = config.dataDir.empty() ? defaultDataDir() : config.dataDir;
   auto impl = std::make_unique<Impl>();
-  impl->profile = loadRifeProfile(dataDir, backend);  // re-read on every open
+  const Model model = config.model;
+  const std::string label = modelLabel(model);
+  if (model != Model::Rife && backend != Backend::Cuda)
+    throw engine(label + " runs on CUDA only; the CPU backend is not available for " + label);
+  impl->model = model;
+  impl->profile = loadRifeProfile(dataDir, backend, model);  // re-read on every open
 
-  const fs::path runtime = dataDir / "python" / "rife";
+  const fs::path runtime = dataDir / "python" / (model == Model::Rife ? "rife" : "vfi");
+  const fs::path script = model == Model::Rife ? config.workerScript
+                                               : config.workerScript.parent_path() / "vfi_worker.py";
+  const std::string setup = model == Model::Rife ? "RIFE setup" : "setup (python -I runtime/setup.py vfi)";
 #ifdef _WIN32
   const fs::path python = runtime / "venv" / "Scripts" / "python.exe";
 #else
   const fs::path python = runtime / "venv" / "bin" / "python";
 #endif
   std::error_code ec;
-  if (config.workerScript.empty() || !fs::is_regular_file(config.workerScript, ec))
-    throw engine("the RIFE worker tools/rife_worker.py is not installed; run the RIFE setup");
+  if (config.workerScript.empty() || !fs::is_regular_file(script, ec))
+    throw engine(model == Model::Rife ? std::string("the RIFE worker tools/rife_worker.py is not installed; run the RIFE setup")
+                                      : "the " + label + " worker " + script.u8string() + " is not installed");
   if (!fs::is_regular_file(python, ec))
-    throw engine("the RIFE runtime is not set up (" + python.u8string() + " is missing); run the RIFE setup first");
-  if (!fs::is_regular_file(runtime / "manifest.json", ec) ||
-      !fs::is_regular_file(runtime / "source" / "RIFE_HDv3.py", ec) ||
-      !fs::is_regular_file(runtime / "source" / "weights" / "flownet.pkl", ec))
-    throw engine("the staged RIFE runtime is incomplete; run the RIFE setup first");
+    throw engine("the " + label + " runtime is not set up (" + python.u8string() + " is missing); run the " + setup + " first");
+  const bool staged = fs::is_regular_file(runtime / "manifest.json", ec) &&
+                      (model == Model::Rife ? fs::is_regular_file(runtime / "source" / "RIFE_HDv3.py", ec) &&
+                                                  fs::is_regular_file(runtime / "source" / "weights" / "flownet.pkl", ec)
+                                            : fs::is_directory(runtime / "source" / modelKey(model), ec));
+  if (!staged)
+    throw engine("the staged " + label + " runtime is incomplete; run the " + setup + " first");
 
   bool expected = false;
   if (!permitTaken.compare_exchange_strong(expected, true))
@@ -1125,36 +1163,37 @@ std::unique_ptr<RifeSession> RifeSession::openExclusive(const RifeConfig& config
   // From here Impl's destructor settles the child and releases the permit.
   Digest scriptSha{};
   try {
-    const std::vector<std::uint8_t> bytes = readBytes(config.workerScript, 1024 * 1024);
+    const std::vector<std::uint8_t> bytes = readBytes(script, 1024 * 1024);
     scriptSha = sha256(bytes.data(), bytes.size());
   } catch (const std::exception& e) {
-    throw engine(std::string("the RIFE worker script could not be read: ") + e.what());
+    throw engine("the " + label + " worker script could not be read: " + e.what());
   }
   if (cancel()) throw cancelledError();
-  requireReserve(impl->profile);  // R1: nothing is spawned on failure
+  requireReserve(impl->profile, model);  // R1: nothing is spawned on failure
 
   ChildProcess::Options options;
   options.dropPythonPath = true;
   try {
     impl->worker = std::make_unique<Worker>(ChildProcess::spawn(
-        python, {python.u8string(), "-I", config.workerScript.u8string()}, options));
+        python, {python.u8string(), "-I", script.u8string()}, options));
   } catch (const SpawnError& e) {
     if (e.notFound())
-      throw engine("the RIFE python interpreter was not found at " + python.u8string() + "; run the RIFE setup first");
-    throw engine(std::string("the RIFE worker could not be started: ") + e.what());
+      throw engine("the " + label + " python interpreter was not found at " + python.u8string() + "; run the " + setup + " first");
+    throw engine("the " + label + " worker could not be started: " + e.what());
   }
   if (cancel()) throw cancelledError();
   Json op = Json::object();
   op.set("op", Json::string("open"));
   op.set("runtime_dir", Json::string(runtime.u8string()));
   op.set("backend", Json::string(backendLabel(backend)));
+  if (model != Model::Rife) op.set("model", Json::string(modelKey(model)));
   impl->worker->send(op);
   const std::uint64_t openId = impl->worker->lastId();
   Clock::time_point openDeadline{};
   if (!phaseDeadline(impl->profile.openDeadlineSecs, openDeadline))
-    throw engine("the RIFE open deadline is not representable from now");
-  impl->verifyReady(config.workerScript, scriptSha, openId, cancel, openDeadline);
-  if (backend == Backend::Cpu) requireReserve(impl->profile);
+    throw engine("the " + label + " open deadline is not representable from now");
+  impl->verifyReady(script, scriptSha, openId, cancel, openDeadline);
+  if (backend == Backend::Cpu) requireReserve(impl->profile, model);
   return std::unique_ptr<RifeSession>(new RifeSession(std::move(impl)));
 }
 
