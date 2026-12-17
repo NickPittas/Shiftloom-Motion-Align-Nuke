@@ -27,3 +27,14 @@ Two desktop-tester rounds (Haiku, windows-mcp + aftereffectsmcp), sample-copy.ae
 - V7, V11, V13, V10: BLOCKED (no Timeline/Effect Controls).
 - V9: retimer-ae.log tail is all `render checkout_layer_pixels failed: param id 1 host error 517`, plus `host error 1` lines at 16:27:18-16:27:36Z (mode=2, frame 1, fps 24), latest 517 at 16:37:10Z. Build is still pre-0c0cdeb. `host error 1` is not a cancel and is not explained yet.
 - End state: nothing running, AE open with sample-copy.aep, unsaved.
+
+## Round 5 (T19e, 2026-12-17, user connected remotely so the display draws)
+
+- AE exited (Ctrl+Q) and relaunched; panels drew. sample-copy.aep, never saved.
+- V7: PASS. Hand-added Retimer: Source frame 0→12, Interpolator RIFE→GIMM-VFI (2), stopwatch key, eye off/on; MA2 Engine RIFE CUDA↔GIMM-VFI on an MA2 duplicate. Panel followed each within a few seconds, no button.
+- V11: PARTIAL PASS. MA2 enabled + hand-added Retimer, Analyse (GIMM-VFI) 0→50→60→62→88→done ("Custom Mask: empty on 13 frames; General used there."). Result: exactly one "Retimer (Shiftloom)" above MA2 (50 keys), MA2 disabled, hand-added "Shiftloom Retimer" kept name, eye, Interpolator (RIFE). Not observed: panel Retimer tab before Analyse, and select-away-and-back.
+- V13: PASS. Panel picker set own Retimer to BiM-VFI (3); hand-added stayed RIFE (1).
+- V10: PARTIAL. During post-Analyse playback the panel showed "Interpolating frame 32.75 · GIMM-VFI" and "40.50"; a single ruler jump to frame 45 showed only "Ready" in captures 3 s apart (frame likely finished between captures).
+- V9: 4 lines `host error 517` this round (cancels, pre-0c0cdeb build); no `host error 1`; no error dialogs.
+- Tester notes: Tab did not commit a typed value in Effect Controls, Enter did. MCP Chat panel ended docked in the viewer group, Shiftloom panel floating.
+- End: nothing running, status idle, project closed (Don't Save), AE open.
