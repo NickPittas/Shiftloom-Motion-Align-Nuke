@@ -2,6 +2,8 @@
 
 Planner output, revision r3, 2026-12-17. Repo `/home/npittas/.t3/projects/shiftloom-motion-align` (main). Supersedes r2 (`ae-panel-controller-plan-r2.md`) by applying one user correction. Not USER APPROVED: approval is recorded only from the user's explicit approval of this named revision. No further plan review runs (the single review of r1 is used up); the r1 review dispositions are kept at the end, with two rows updated.
 
+**USER APPROVED 2026-12-17** (revision r3, explicit "approved" from the user).
+
 ## Changes from r2
 
 User correction (verbatim): "when I add a retimer from the panel, once I have a motion analysis effect already, the motion analysis should disable itself since now control of the layer has the retimer. If I manually add an extra retimer, not by clicking the generate retimer in the panel, but as an effect on my own, that new retimer should work on top of the motion analysis and not disable it as you said."
