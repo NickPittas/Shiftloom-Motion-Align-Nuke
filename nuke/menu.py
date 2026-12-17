@@ -25,3 +25,16 @@ def _shiftloom_motion_align_defaults():
 
 
 nuke.addOnUserCreate(_shiftloom_motion_align_defaults, nodeClass="ShiftloomMotionAlign")
+
+
+def _shiftloom_engine_pick():
+    # An engine change (dock or the node's own Properties, dock open or closed) writes or clears the memory line in the status.
+    if nuke.thisKnob().name() != "engine":
+        return
+    native = __import__("shiftloom_native.native", fromlist=["apply_status"])
+    node = nuke.thisNode()
+    native.apply_status(node, native.free_mib())
+
+
+nuke.addKnobChanged(_shiftloom_engine_pick, nodeClass="ShiftloomMotionAlign")
+nuke.addKnobChanged(_shiftloom_engine_pick, nodeClass="ShiftloomFrameRepairNDK")

@@ -1,8 +1,14 @@
 """Docked controls for the native Shiftloom nodes. All edits live on the node."""
 
+import json
+import math
+import os
+import subprocess
+import sys
+
 import nuke
 from nukescripts import panels
-from .widgets import C, W, Qt, STYLE, SEA, BLUE, GOLD, ROSE, Strip, button, card, number, row
+from .widgets import C, G, W, Qt, STYLE, SEA, BLUE, GOLD, ROSE, Strip, button, card, number, row
 from .results import Snapshot, frames, groups, pairs, span
 
 PANEL_ID = "com.shiftloom.native.controls"
@@ -10,6 +16,130 @@ MOTION = "ShiftloomMotionAlign"
 REPAIR = "ShiftloomFrameRepairNDK"
 _requested = None
 _panel = None
+
+
+# Engine memory warning (MT1). Warn only: a red engine can still be picked; a real out-of-memory keeps its own error.
+RED = "#ff6b6b"
+WARN = "Not enough graphics memory for "
+_GPU_ENGINES = ("GIMM-VFI", "BiM-VFI", "RIFE CUDA")
+
+
+def free_mib():
+    """Free memory of the NVIDIA card in MiB. None = ambiguous (several cards) or the reading failed or timed out;
+    -1 = no NVIDIA card or no working driver."""
+    try:
+        done = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0)
+    except FileNotFoundError:
+        return -1
+    except Exception:  # timeout or any other start error: never turns everything red
+        return None
+    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    if not lines:
+        return -1
+    try:
+        values = [int(line) for line in lines]
+    except ValueError:
+        return -1
+    return values[0] if len(values) == 1 else None
+
+
+def source_size(node):
+    # The Source the engine interpolates: Motion Align input 1 (Target is input 0), Frame Repair input 0.
+    try:
+        src = node.input(1 if node.Class() == MOTION else 0)
+        if src is None:
+            return None
+        w, h = src.width(), src.height()
+        return (w, h) if w > 0 and h > 0 else None
+    except Exception:
+        return None
+
+
+def rife_reserve_gib():
+    base = os.environ.get("SHIFTLOOM_PLUGIN_RUNTIME")
+    if not base:
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA")
+        else:
+            base = os.environ.get("XDG_DATA_HOME") or (os.path.join(os.environ["HOME"], ".local", "share") if os.environ.get("HOME") else "")
+        base = os.path.join(base, "ShiftloomPlugins", "runtime") if base else ""
+    try:
+        with open(os.path.join(base, "rife-profiles", "cuda.json"), "rb") as f:
+            return int(json.load(f)["reserve_bytes"]) / 1024 ** 3
+    except Exception:
+        return None
+
+
+def need_gib(engine, w, h):
+    # Fits through the measured peak-reserved points (docs/notes/vfi-gimm-memory-result.md); same padding and tile rule as vfi_worker.py.
+    if engine == "GIMM-VFI":
+        pad = 32  # GIMM_PAD
+        return 5.40 + 0.42 * (-(-w // pad) * pad) * (-(-h // pad) * pad) / 1e6
+    if engine == "BiM-VFI":
+        pad = 128  # 2 ** (BIM_PYR_LEVEL + 1)
+        pw, ph = -(-w // pad) * pad, -(-h // pad) * pad
+        n = 1
+        while n * n * (1920 * 1152) < pw * ph:  # BIM_REF_PIXELS
+            n += 1
+        mpx = pw * ph / 1e6
+        return 3.92 * mpx if n == 1 else 0.73 + 2.40 * mpx
+    if engine == "RIFE CUDA":
+        return rife_reserve_gib()
+    return None
+
+
+def is_red(engine, w, h, free):
+    if engine not in _GPU_ENGINES:
+        return False
+    if free is None:
+        return False
+    if free < 0:
+        return True
+    if w is None or h is None:
+        need = rife_reserve_gib() if engine == "RIFE CUDA" else None
+    else:
+        need = need_gib(engine, w, h)
+    if need is None:
+        return False
+    return free / 1024 < need * (1.0 if engine == "RIFE CUDA" else 1.05)
+
+
+def node_red(node, engine, free):
+    size = source_size(node)
+    return is_red(engine, size[0] if size else None, size[1] if size else None, free)
+
+
+def warn_text(engine):
+    return WARN + engine + "."
+
+
+def paint(combo, node, free):
+    """Red items in the engine list; the closed combo is red only while a red engine is selected (selector-scoped, popup stays normal)."""
+    brush = G.QBrush(G.QColor(RED))
+    selected = False
+    for i in range(combo.count()):
+        red = node_red(node, combo.itemText(i), free)
+        combo.setItemData(i, brush if red else None, Qt.ForegroundRole)
+        if red and i == combo.currentIndex():
+            selected = True
+    style = "QComboBox { color: %s; } QComboBox QAbstractItemView { color: #ebeff3; }" % RED if selected else ""
+    if combo.styleSheet() != style:
+        combo.setStyleSheet(style)
+
+
+def apply_status(node, free):
+    # Only an engine change writes or clears the line; nothing else touches the status.
+    engine = node["engine"].value()
+    status = node["status"]
+    if node_red(node, engine, free):
+        text = warn_text(engine)
+        if status.value() != text:
+            status.setValue(text)
+    elif status.value().startswith(WARN):
+        status.setValue("")
 
 
 def open_panel(node):
@@ -145,6 +275,8 @@ class Dock(W.QScrollArea):
         self.setFrameShape(W.QFrame.NoFrame)
         self.node = None
         self.busy = False
+        self.free = None
+        self.painted_size = False
         self.timer = C.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(350)
@@ -195,9 +327,24 @@ class Dock(W.QScrollArea):
         return button(title, lambda: self.invoke(action), style)
 
     def command(self, title, key, style=""):
-        b = self.action(title, lambda: self.node[key].execute(), style)
+        def run():
+            if key in ("analyze", "analyse", "generate"):
+                self.measure()  # right before the run starts
+            self.node[key].execute()
+
+        b = self.action(title, run, style)
         b.setVisible(self.node.knob(key) is not None)
         return b
+
+    def measure(self):
+        self.free = free_mib()
+        self.painted_size = source_size(self.node)
+        self.paint_engine()
+
+    def paint_engine(self):
+        combo = self.controls.get("engine")
+        if combo is not None:
+            paint(combo, self.node, self.free)
 
     def write(self, key, value):
         k = self.node[key]
@@ -377,6 +524,7 @@ class Dock(W.QScrollArea):
             self.command("Clear memory cache", "clearMotionCache") if self.motion else None)
         layout.addStretch()
         self.setWidget(body)
+        self.measure()  # dock open or node change
 
     def create_retimer(self):
         self.sync()
@@ -556,6 +704,8 @@ class Dock(W.QScrollArea):
                 w.setChecked(bool(k.value()))
             elif isinstance(w, W.QComboBox):
                 w.setCurrentText(k.value())
+                if key == "engine" and self.painted_size == source_size(n):
+                    self.paint_engine()  # colour follows the selected engine from the cached reading
             elif not w.hasFocus():
                 if isinstance(w, W.QSpinBox):
                     w.setValue(int(k.value()))
@@ -576,6 +726,8 @@ class Dock(W.QScrollArea):
                 self.controls[key].setVisible(n["shiftloomRange"].value() == "User Defined")
             if "engine" in self.controls:
                 self.controls["engine"].setEnabled(not n["whole_frames"].value())
+        if "engine" in self.controls and self.painted_size != source_size(n):
+            self.measure()  # Source size changed
         k = n.knob("recipe" if self.motion else "repairRecord")
         record = k.getText() if k else ""
         viewer = nuke.activeViewer() if self.motion else None
