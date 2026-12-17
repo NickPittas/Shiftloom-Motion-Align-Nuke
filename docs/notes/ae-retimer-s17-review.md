@@ -32,3 +32,34 @@
 - **Error code propagation (`RetimeAE.inl:150-155, 197-202, 269-272`):** Both `retimePre` (`checkout_layer`) and `retimeRender` (`checkout_layer_pixels`) return the raw host `PF_Err` directly through `EffectMain`'s `switch` without throwing, without calling `setMessage(out, ...)`, without setting `PF_OutFlag_DISPLAY_ERROR_MESSAGE`, and without writing a blank frame.
 - **Log exception safety & silent success path (`RetimeAE.inl:13-32, 150-165, 188-196`):** `retimeLog` wraps its body in `try { ... } catch (...) {}` so it cannot throw into AE, and no log line is emitted on successful frames.
 - **Scope isolation & normal rendering:** `git show --stat 80f3643` touches only `after_effects_fr/RetimeAE.inl`. Frame Repair's shared `LayerPix::get()` (`FrameRepairAE.cpp:1982-1986`), `RetimePiPL.r`, `FrameRepairAE.h`, and effect version/flags are untouched. Normal frame rendering is unchanged.
+
+---
+
+# Round 2
+
+- **Reviewed range:** `80f3643~1..24fdb4b` (`after_effects_fr/RetimeAE.inl`, commits `80f3643` and `24fdb4b`)
+- **Diagnosis reference:** `docs/notes/ae-retimer-s17-debug.md` (`18d274b`)
+- **Verdict:** **PASS**
+
+## Findings
+
+None. All three Round 1 findings are fixed and no new real defects on normal use were introduced.
+
+## Round 1 Finding Dispositions
+
+1. **Empty `result_rect` handling in `retimePre` / `retimeRender` (`after_effects_fr/RetimeAE.inl:11, 161-175, 183-189, 193-195`) — FIXED:**
+   - `RetimeData` now carries `bool empty = false;`.
+   - Both empty-result paths in `retimePre` — empty `r.result_rect` from `checkout_layer` (`:161-175`) and empty final `intersect(available, output_request.rect)` (`:183-185`) — set `data->empty = true` and attach `x->output->pre_render_data = data.release()` with `x->output->delete_pre_render_data_func`.
+   - `retimeRender` checks `if (data && data->empty) return PF_Err_NONE;` at `:194-195`, before `PF_WorldSuite2` lookup, `LayerPix` checkout, or `checkout_output`, preventing both `"Missing RIFE render context"` and `"Missing RIFE output"` dialogs.
+2. **Wide `LOCALAPPDATA` lookup (`after_effects_fr/RetimeAE.inl:24-27`) — FIXED:**
+   - `retimeLog` now reads `LOCALAPPDATA` via `_wgetenv(L"LOCALAPPDATA")`, checks `local && *local` (skipping unset and empty values instead of writing relative to CWD), and constructs `std::filesystem::path(std::wstring(local))` directly in UTF-16. (`_CRT_SECURE_NO_WARNINGS` is set by `shiftloom_ma_apply_policy` in `cmake/Dependencies.cmake:29`, matching `store/Platform.cpp:147`, `nuke/Storage.h:35`, and `framerepair/Rife.cpp:58`.)
+3. **Synchronized log writes under Multi-Frame Rendering (`after_effects_fr/RetimeAE.inl:4, 23, 28-33`) — FIXED:**
+   - Added `#include <mutex>` at global scope (`FrameRepairAE.cpp:2529` includes `RetimeAE.inl` after closing the anonymous namespace).
+   - `static std::mutex logMutex;` + `std::lock_guard<std::mutex> lock(logMutex);` serializes `create_directories`, file open, write, and close (`out` is destroyed before `lock` releases).
+
+## Verified Passing Checks
+
+- **`pre_render_data` ownership & deletion (`RetimeAE.inl:117, 155-190`):** Error return at `:159` destroys `std::unique_ptr<RetimeData>` cleanly with no leak. Both `PF_Err_NONE` exits (`:170-174`, `:186-190`) transfer ownership via `data.release()` paired with `delete_pre_render_data_func`.
+- **Checkin on all exits (`RetimeAE.inl:194-225`, `FrameRepairAE.cpp:1970-1987`):** Empty renders exit before constructing `LayerPix`. `grab` sets `p.held = ce == PF_Err_NONE`, so `~LayerPix()` checks in only layers whose `checkout_layer_pixels` succeeded on every return and exception path.
+- **Error code propagation & logging (`RetimeAE.inl:15-37, 155-160, 203-217`):** Failed `checkout_layer` and `checkout_layer_pixels` log one UTC-timestamped line to `%LOCALAPPDATA%\ShiftloomPlugins\logs\retimer-ae.log` (wrapped in `try/catch(...)`) and return the raw host `PF_Err` unchanged to AE. Successful frames emit no log lines.
+- **Scope isolation:** `git show --stat 80f3643` and `git show --stat 24fdb4b` modify only `after_effects_fr/RetimeAE.inl`. Frame Repair's shared `LayerPix::get()`, `RetimePiPL.r`, `FrameRepairAE.h`, effect version/flags, and normal rendering are untouched.
