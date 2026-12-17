@@ -587,7 +587,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   checkbox("Whole frames", ma2::kParamKeepWhole);
   checkbox("Follow Performance", ma2::kParamFollow, true);
   popup("Priority", "Face|Lips", ma2::kParamPriority, ma2::kPriorityFace, false, false, false, true);
-  popup("Engine", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames|FFmpeg|GIMM-VFI|BiM-VFI", ma2::kParamSampling, ma2::kSamplingRifeCuda, false, false);
+  popup("Engine", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames|FFmpeg|GIMM-VFI|BiM-VFI", ma2::kParamSampling, ma2::kSamplingRifeCuda, false, true);
   checkbox("Hold after frame", ma2::kParamHoldEnable);
   slider("Hold Target frame", ma2::kParamHoldFrame);
 
@@ -2287,22 +2287,27 @@ struct AnalyseOutcome {
   std::string timingKey;  // first 12 hex digits of the timing key; empty when the record has none
 };
 
-// Analyse reads the original Source: an enabled "Shiftloom RIFE Retimer" directly above Motion Align 2 is switched off
-// for the capture. Returns true when it changed the Retimer.
+// The AE effect instance name that marks the Retimer the plug-ins made (D1). A Retimer the user adds by hand keeps AE's
+// default name and is never read, written, moved or switched by the plug-ins.
+constexpr char kOwnRetimerName[] = "RIFE Retimer (Shiftloom)";
+
+// Analyse reads the original Source: the enabled plug-in-made "Shiftloom RIFE Retimer" (found by name, anywhere on the layer) is
+// switched off for the capture. Returns true when it changed the Retimer.
 bool setPairedRetimerEnabled(PF_InData* in, const UiIdentity& ui, A_long maAeIndex, bool enable) {
-  if (maAeIndex < 1) return false;
+  if (maAeIndex < 0) return false;
   SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
   SuiteRef<AEGP_MemorySuite1> memory(in->pica_basicP, kAEGPMemorySuite, kAEGPMemorySuiteVersion1);
   if (!util || !memory) refuse("Missing AE scripting services");
   std::ostringstream js;
   js.imbue(std::locale::classic());
   js << "(function(){var l=app.project.layerByID(" << ui.layerId << "),idx=" << maAeIndex + 1 << ",comp=" << ui.compItemId
-     << ",on=" << (enable ? "true" : "false") << ";" << R"JS(
+     << ",on=" << (enable ? "true" : "false") << ",own=\"" << kOwnRetimerName << "\";" << R"JS(
  if(!l||l.containingComp.id!==comp||l.locked)throw Error("Check the Source layer");
  var fx=l.property("ADBE Effect Parade");
- if(idx<2||fx(idx).matchName!=="Shiftloom Motion Align 2")throw Error("Missing Motion Align 2");
- var r=fx(idx-1);
- if(r.matchName!=="Shiftloom RIFE Retimer"||r.enabled===on)return "0";
+ if(fx(idx).matchName!=="Shiftloom Motion Align 2")throw Error("Missing Motion Align 2");
+ var r=null;
+ for(var i=1;i<=fx.numProperties;i++){var e=fx(i);if(e.matchName==="Shiftloom RIFE Retimer"&&e.name===own){r=e;break;}}
+ if(!r||r.enabled===on)return "0";
  r.enabled=on;
  return "1";})()
 )JS";
@@ -2323,6 +2328,45 @@ bool setPairedRetimerEnabled(PF_InData* in, const UiIdentity& ui, A_long maAeInd
     memory->AEGP_FreeMemHandle(result);
   }
   if (failed) refuse("AE could not switch the RIFE Retimer. Check the installed effect and unlock Source.");
+  return changed;
+}
+
+// Sets the plug-in-made Retimer's Interpolator (1 RIFE, 2 GIMM-VFI, 3 BiM-VFI) when an Engine edit maps to one. No plug-in-made
+// Retimer on the layer is not an error (a hand-added Retimer is never touched). Only the Interpolator value changes.
+bool setPairedRetimerInterpolator(PF_InData* in, const UiIdentity& ui, int model) {
+  if (model < 1 || model > 3) return false;
+  SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite, kAEGPUtilitySuiteVersion6);
+  SuiteRef<AEGP_MemorySuite1> memory(in->pica_basicP, kAEGPMemorySuite, kAEGPMemorySuiteVersion1);
+  if (!util || !memory) refuse("Missing AE scripting services");
+  std::ostringstream js;
+  js.imbue(std::locale::classic());
+  js << "(function(){var l=app.project.layerByID(" << ui.layerId << "),comp=" << ui.compItemId << ",model=" << model
+     << ",own=\"" << kOwnRetimerName << "\";" << R"JS(
+ if(!l||l.containingComp.id!==comp||l.locked)throw Error("Check the Source layer");
+ var fx=l.property("ADBE Effect Parade");
+ var r=null;
+ for(var i=1;i<=fx.numProperties;i++){var e=fx(i);if(e.matchName==="Shiftloom RIFE Retimer"&&e.name===own){r=e;break;}}
+ if(!r||r.numProperties<8||r(8).value===model)return "0";
+ r(8).setValue(model);
+ return "1";})()
+)JS";
+  AEGP_MemHandle result = nullptr, err = nullptr;
+  const A_Err code = util->AEGP_ExecuteScript(g_pluginId, js.str().c_str(), FALSE, &result, &err);
+  bool failed = code != A_Err_NONE, changed = false;
+  AEGP_MemSize size = 0;
+  if (err) {
+    failed = failed || memory->AEGP_GetMemHandleSize(err, &size) != A_Err_NONE || size > 1;
+    memory->AEGP_FreeMemHandle(err);
+  }
+  if (result) {
+    void* p = nullptr;
+    if (memory->AEGP_LockMemHandle(result, &p) == A_Err_NONE && p) {
+      changed = *static_cast<const char*>(p) == '1';
+      memory->AEGP_UnlockMemHandle(result);
+    }
+    memory->AEGP_FreeMemHandle(result);
+  }
+  if (failed) refuse("AE could not set the RIFE Retimer's Interpolator. Check the installed effect and unlock Source.");
   return changed;
 }
 
@@ -3768,6 +3812,17 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
       exportRetime(in,buttonIdentity(in,hs.get()),readHandleText(hs.get(),params[ma2::kParamState]->u.arb_d.value),true);
     } catch (const std::exception& e) { setMessage(out,e.what()); }
     return PF_Err_NONE;
+  }
+  if (ux->param_index == ma2::kParamSampling) {
+    // Engine edited in Effect Controls (the eye does not matter): the plug-in-made Retimer follows at once and keeps its timing.
+    const int model = retimerInterpolatorFor(static_cast<int>(params[ma2::kParamSampling]->u.pd.value));
+    if (model) {
+      try {
+        SuiteRef<PF_HandleSuite1> hs(in->pica_basicP,kPFHandleSuite,kPFHandleSuiteVersion1);
+        if (!hs) refuse("Missing handle suite");
+        setPairedRetimerInterpolator(in, buttonIdentity(in,hs.get()), model);
+      } catch (const std::exception& e) { setMessage(out,e.what()); }
+    }
   }
   if (ux->param_index == ma2::kParamAnalysis) {
     applyAnalysisChoice(in, params);
