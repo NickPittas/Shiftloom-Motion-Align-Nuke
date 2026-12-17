@@ -250,7 +250,7 @@
                 var l=owner();
                 if(!job.cancelled && job.id===3){state.tab=2;readTiming(l,effect(l,rt));}
                 else if(job.id===10||job.id===2||job.id===9){var fx=effect(l,ma);if(fx)settings(l,fx);}
-                state.message=job.result||(job.id===3?"Retimer created":"Ready");
+                state.message=job.result||(job.id===3?"Retimer created":job.id===11?"Retimer reset to analysis":"Ready");
             }catch(e){
                 state.error=e.toString();
                 if((error||job.cancelled) && job.pair){
@@ -345,6 +345,7 @@
                     else if(action==="apply"&&tab===0)queue(l,f,10,input.target,null,wanted(l));
                 }else if(action==="extend"){extend(l);snapshot(l);}
                 else if(action==="export"){if(tab===0)queue(l,f,3);else exportRepairs(l);}
+                else if(action==="resetKeys"&&tab===0)queue(l,f,11);
                 else if(action==="pin"||action==="unpin"){pin(l,action==="unpin");settings(l,f);}
                 else if(action==="mark"||action==="unmark"){changeMarker(l,action==="unmark");markers(l);}
                 else if(action==="speed"||action==="key")writeTiming(l,action==="speed"?2:3,input.value);

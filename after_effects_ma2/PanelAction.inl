@@ -130,6 +130,11 @@ PF_Err panelAction(PF_InData* in, void* extra) {
       exportRetime(in, ui, stateTextForDraw(in), false);
       return;
     }
+    if (job.action == 11) {
+      auto text = stateTextForDraw(in);
+      exportRetime(in, ui, text, true);
+      return;
+    }
     if (job.action == 10) {
       // Apply settings: only the native stream writes (the other controls are written by the dock script).
       SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);

@@ -58,7 +58,7 @@ void invoke() {
   const int fields = std::sscanf(request.c_str(), "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &job.action, &job.comp, &job.layer,
                                  &job.index, &job.target, &job.maskLayer, &job.maskStage, &job.maskChannel,
                                  &job.analysis, &job.holdEnabled, &job.holdFrame);
-  if ((fields != 5 && fields != 9 && fields != 11) || job.index < 1 || job.action < 1 || job.action > 10)
+  if ((fields != 5 && fields != 9 && fields != 11) || job.index < 1 || job.action < 1 || job.action > 11)
     throw std::runtime_error("Select one Shiftloom layer.");
   Suite<AEGP_ItemSuite9> items(kAEGPItemSuite, kAEGPItemSuiteVersion9);
   Suite<AEGP_CompSuite13> comps(kAEGPCompSuite, kAEGPCompSuiteVersion13);
