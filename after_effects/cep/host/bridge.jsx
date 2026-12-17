@@ -89,6 +89,12 @@
         if(shownRetimer(l))a.push(rt);
         return a;
     }
+    // D2: the Retimer Interpolator (1 RIFE, 2 GIMM-VFI, 3 BiM-VFI) an engine maps to; 0 leaves it unchanged.
+    // Motion Align 2: 3 RIFE CUDA, 6 GIMM-VFI, 7 BiM-VFI. Frame Repair: 3 RIFE CUDA, 4 GIMM-VFI, 5 BiM-VFI.
+    function interpolatorFor(tab,value){
+        var m=tab===0?{3:1,6:2,7:3}:{3:1,4:2,5:3};
+        return m[value]||0;
+    }
     function syncRetimer(l){
         var r=shownRetimer(l);
         state.retimer=false;state.retimerOwn=false;
@@ -317,7 +323,21 @@
                     if(tab===2)readTiming(l,f);
                     else{settings(l,f);queue(l,f,tab===0?1:8);}
                 }else if(action==="storage")queue(l,f,tab===0?4:7);
-                else if(action==="apply"||action==="analyse"||action==="generate"){
+                else if(action==="engine"&&tab<2){
+                    // Only the plug-in-made Retimer follows; Mode, keys, fps, enabled state and any hand-added Retimer stay untouched.
+                    var ef=tab===0?9:1;
+                    if(f(ef).value!==input.engine)f(ef).setValue(input.engine);
+                    var own=retimerOf(l,false),model=interpolatorFor(tab,input.engine);
+                    if(own&&model&&own.numProperties>=8&&own(8).value!==model)own(8).setValue(model);
+                    settings(l,f);syncRetimer(l);
+                    state.message="Engine set";
+                }else if(action==="interp"&&tab===2){
+                    var iv=input.value;
+                    if(!(iv===1||iv===2||iv===3))throw Error("Choose an Interpolator.");
+                    if(f.numProperties<8)throw Error("Update the RIFE Retimer effect for the Interpolator choice.");
+                    if(f(8).value!==iv)f(8).setValue(iv);
+                    syncRetimer(l);
+                }else if(action==="apply"||action==="analyse"||action==="generate"){
                     if(tab===0&&action==="analyse")targetIndex(l);
                     apply(l,f);
                     state.applied=true;state.message="Settings applied";
@@ -328,7 +348,16 @@
                     }
                     else if(action==="apply"&&tab===0)queue(l,f,10,input.target,wanted(l));
                 }else if(action==="extend"){extend(l);snapshot(l);}
-                else if(action==="export"){if(tab===0)queue(l,f,3);else exportRepairs(l);}
+                else if(action==="export"){
+                    if(tab===1)exportRepairs(l);
+                    else if(state.rows.length)queue(l,f,3);
+                    else{
+                        // No analysis yet: a plain Retimer to key by hand.
+                        var made=retimerOf(l,true);
+                        state.tab=2;readTiming(l,made);syncRetimer(l);
+                        state.message="Retimer added. Edit its Source frame keys or run Analyse for timing.";
+                    }
+                }
                 else if(action==="resetKeys"&&tab===0)queue(l,f,11);
                 else if(action==="pin"||action==="unpin"){pin(l,action==="unpin");settings(l,f);}
                 else if(action==="mark"||action==="unmark"){changeMarker(l,action==="unmark");markers(l);}
@@ -418,10 +447,14 @@
         if(!runs.length)throw Error("Analyse or add repair markers first.");
         if((runs[0][0]-1)*fd+l.startTime<l.inPoint-0.000001||(runs[runs.length-1][1]+1)*fd+l.startTime>=l.outPoint)
             throw Error("Each repair needs a good frame on both sides.");
-        var fx=l.property("ADBE Effect Parade"),r=fx.addProperty(rt),j=r.propertyIndex;
+        var had=retimerOf(l,false);
+        if(had&&had(1).value===2&&had(3).numKeys)
+            throw Error("This layer's RIFE Retimer already holds timing. Use it from the RIFE Retimer tab.");
+        var r=retimerOf(l,true);
         try{
             r(1).setValue(3);r(4).setValue(1/fd);
-            if(r.numProperties>=8)r(8).setValue(eng===4?2:(eng===5?3:1));
+            var model=interpolatorFor(1,eng);
+            if(model&&r.numProperties>=8)r(8).setValue(model);
             for(i=0;i<runs.length;i++)for(var p=5;p<=6;p++){
                 var k=r(p).addKey(l.startTime+runs[i][0]*fd);
                 r(p).setValueAtKey(k,p===5?runs[i][0]-1:runs[i][1]+1);
@@ -430,9 +463,13 @@
             var mix=mixProperty(r);
             if(mix)for(i=0;i<runs.length;i++)
                 for(var n=runs[i][0];n<=runs[i][1];n++)mixKey(mix,l.startTime+n*fd,-1);
-            r.moveTo(idx);j=idx;fx(idx+1).enabled=false;
-        }catch(e){if(j)fx(j).remove();throw e;}
-        state.message="Created "+runs.length+" repair spans.";state.tab=2;readTiming(l,fx(idx));
+            if(!had)r.moveTo(idx);
+            r=retimerOf(l,false);r.enabled=true;effect(l,fr).enabled=false;
+        }catch(e){
+            if(!had){var bad=retimerOf(l,false);if(bad)bad.remove();}
+            throw e;
+        }
+        state.message="Created "+runs.length+" repair spans.";state.tab=2;readTiming(l,retimerOf(l,false));syncRetimer(l);
     }
     function writeTiming(l,index,value){
         var r=needRetimer(l),t=l.containingComp.time;
