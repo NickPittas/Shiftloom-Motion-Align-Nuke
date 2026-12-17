@@ -238,7 +238,29 @@ class Dock(W.QScrollArea):
             self.action("Output", lambda: self.preview(None)))
         edits = card(layout)
         self.field = "pairs" if self.motion else "frames"
-        edits.addWidget(label("Manual matches" if self.motion else "Repair frames"))
+        if self.motion:
+            # Manual matches folds: header always shown; list and Set/Remove open only on click.
+            toggle = W.QToolButton()
+            toggle.setText("Manual matches")
+            toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+            toggle.setArrowType(Qt.RightArrow)
+            toggle.setCheckable(True)
+            toggle.setAutoRaise(True)
+            toggle.setAccessibleName("Manual matches")
+            pairs_body = W.QWidget()
+            pairs_body.setVisible(False)
+
+            def fold(shown):
+                pairs_body.setVisible(shown)
+                toggle.setArrowType(Qt.DownArrow if shown else Qt.RightArrow)
+
+            toggle.toggled.connect(fold)
+            edits.addWidget(toggle)
+            edits.addWidget(pairs_body)
+            edits = W.QVBoxLayout(pairs_body)
+            edits.setContentsMargins(0, 0, 0, 0)
+        else:
+            edits.addWidget(label("Repair frames"))
         self.edit = self.control(self.field, "Target:Source pairs" if self.motion else "Frames or ranges")
         edits.addWidget(self.edit)
         self.a = number(-2147483648, 2147483647, playhead(), "Target frame" if self.motion else "First frame")
