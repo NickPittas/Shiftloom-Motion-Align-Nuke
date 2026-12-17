@@ -12,7 +12,7 @@
  "open_deadline_secs": 60,
  "request_deadline_secs": 30,
  "cleanup_deadline_secs": 5,
- "reserve_bytes": 11811160064,
+ "reserve_bytes": 9663676416,
  "transport": "f32-extended-1",
  "approved": true
 }
