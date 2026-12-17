@@ -3776,6 +3776,12 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
       setStatus(params, r.uncertain ? ma2::kStUncertain : ma2::kStAnalysed);
       diag(r.message);
       if (!r.notice.empty()) setMessage(out, std::string("Shiftloom Motion Align 2: ") + r.notice);
+      // Like adding RIFE: the paired Retimer is added or updated with the analysed keys. A failure here keeps the saved analysis and Status.
+      try {
+        exportRetime(in, ui, readHandleText(hs.get(), params[ma2::kParamState]->u.arb_d.value), true);
+      } catch (const std::exception& e) {
+        setMessage(out, e.what());
+      }
     } catch (const Aborted&) {
       diag("analyse: cancelled");
       setStatus(params, ma2::kStCancelled);

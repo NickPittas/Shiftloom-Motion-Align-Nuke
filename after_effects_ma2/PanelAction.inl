@@ -143,6 +143,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
     }
     std::string closing;    // dock text sent after the mapping (which overwrites the result text)
     bool analysed = false;
+    std::string text;  // saved result read once after a successful Analyse
     bool cancelled = false;  // set on Cancel; the dock then restores the exported Retimer
     if (job.action == 2 || job.action == 9) {
       SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
@@ -206,6 +207,18 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         const AnalyseOutcome outcome = analyseNow(in, nullptr, ui, job.action == 9);
         analysed = !outcome.timingKey.empty() && job.action == 2;
         if (analysed) closing = outcome.timingKey;
+        if (job.action == 2) {
+          // Like adding RIFE: the paired Retimer is added or updated with the analysed keys.
+          text = stateTextForDraw(in);
+          try {
+            exportRetime(in, ui, text, true);
+          } catch (const std::exception& e) {
+            try {
+              storage::script(in, "$.global.shiftloomDock.notice(" + dockJsString(e.what()) + ");'ok'");
+            } catch (const std::exception&) {
+            }
+          }
+        }
         if (!outcome.notice.empty()) {
           // Engine warnings (frames that used General) go to the dock status line too; a dock without the handler ignores it.
           try {
@@ -225,7 +238,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
       }
     } else if (job.action != 1)
       refuse("Unknown Motion Align action.");
-    auto text = stateTextForDraw(in);
+    if (text.empty()) text = stateTextForDraw(in);
     std::ostringstream data;
     data.imbue(std::locale::classic());
     data.precision(15);
