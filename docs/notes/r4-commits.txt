@@ -1,0 +1,27 @@
+c2d9c369 AE dock: write analysis, mask and hold through the native Apply, Analyse and Render timing actions
+920c2992 AE host fixes: native dock Analysis writes, remembered explicit mode, covT mask recheck, v1 reuse retry, no frame caps, report lines
+e435037c Follow: remove 16,777,216-pixel format cap
+a19ec5c9 Nuke host fixes: persist last explicit analysis mode, Face/Lips mask recheck, C7 out-of-range mask frames, lift size caps, report key and refine lines
+53ed5422 Fix analysis-mode engine review: lock warp rows, clamp margin, coverage/zero-clip, pin key, A23 reports, no size caps
+fac13a4f Verify pose model in Windows installer Face runtime check
+85d215c1 Fix 'Use saved settings' changing analysis knobs on legacy nodes
+5868256a Add Analysis and mask controls to the AE Motion Align panel
+a7b248a9 Package the Motion Align pose worker and model next to Face
+5801b8b0 Wire AE Custom Mask layer, binding rechecks and timing reuse
+c4f7e6f9 Analyse AE layers in composition space with per-tick placements
+a8a9d74c Add AE Analysis mode params with a Use saved settings entry for older projects
+d34285fd Add Analysis and mask channel controls to the Nuke Motion Align dock
+8e8f93b5 Publish, restore and reuse Nuke evaluated-input Motion Align records
+3f0df96d Route Nuke analysis modes through evaluated inputs with canvas and pins
+ff45fc40 Add Nuke evaluated frame reader and mask channel acquisition
+192fb9ce Add Nuke Analysis mode knobs with a Use saved settings entry for older scripts
+6587d9ec Add timing key, reuse groups and restage for engine-only switches
+684d0255 Route analysis modes and refine timing per shot with People and mask evidence
+63eb0462 Add People pose session and per-row People timing cost
+ad1e559b Share worker pipe helpers between Face and upcoming People clients
+4eb964d6 Analyse sampled shots, cuts and Face on the visible canvas
+9811266d Read Fast analysis through the visible canvas with coverage and Custom Mask planes
+c68d9ede Add refineTiming shared timing refinement alongside refineMotion
+1d2a599f Add Motion Align pose worker and provision its model in setup
+bb0928f5 Project analysis images and masks onto the visible canvas
+95dc9895 Add Motion Align analysis modes and versioned canvas records
