@@ -20,7 +20,7 @@ namespace shiftloom::fr {
 
 // ---------------------------------------------------------------- analyse
 
-enum class Engine : std::uint8_t { Ffmpeg, RifeCpu, RifeCuda };
+enum class Engine : std::uint8_t { Ffmpeg, RifeCpu, RifeCuda, GimmCuda, BimCuda };
 struct AnalyseOptions {
   Engine engine = Engine::Ffmpeg;
   std::uint32_t analysisWidth = 480;  // 0 keeps the stored size
@@ -71,7 +71,7 @@ Requests parseFrames(std::string_view text, std::int64_t firstNumber, std::size_
 // ---------------------------------------------------------------- generate
 
 
-const char* engineLabel(Engine engine);  // "FFmpeg", "RIFE CPU", "RIFE CUDA"
+const char* engineLabel(Engine engine);  // "FFmpeg", "RIFE CPU", "RIFE CUDA", "GIMM-VFI", "BiM-VFI"
 
 // One result to stage. `image` is the engine's straight linear RGB with alpha
 // 1; the requested frame's own alpha is restored at render (restoreAlpha).

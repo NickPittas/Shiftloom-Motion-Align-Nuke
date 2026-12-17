@@ -58,6 +58,8 @@ const char* engineLabel(Engine engine) {
     case Engine::Ffmpeg: return "FFmpeg";
     case Engine::RifeCpu: return "RIFE CPU";
     case Engine::RifeCuda: return "RIFE CUDA";
+    case Engine::GimmCuda: return "GIMM-VFI";
+    case Engine::BimCuda: return "BiM-VFI";
   }
   return "?";
 }

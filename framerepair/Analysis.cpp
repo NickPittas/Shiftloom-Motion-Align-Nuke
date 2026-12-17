@@ -141,10 +141,14 @@ struct Call {
       auto cancel = [&c] { return c.job.cancelled(); };
       if (engine == Engine::Ffmpeg)
         ffmpeg::ready(cancel);
-      else
+      else {
+        RifeConfig rife = c.options->rife;
+        rife.model = engine == Engine::GimmCuda ? Model::Gimm
+                   : engine == Engine::BimCuda  ? Model::Bim
+                                                : Model::Rife;
         c.session = RifeSession::open(
-            c.options->rife,
-            engine == Engine::RifeCpu ? Backend::Cpu : Backend::Cuda, cancel);
+            rife, engine == Engine::RifeCpu ? Backend::Cpu : Backend::Cuda, cancel);
+      }
       return 0;
     });
   }
@@ -245,7 +249,9 @@ void detail::execute(Source &source, Job &job, const AnalyseOptions &opts,
   input.requests = ordinals.data();
   input.length = ordinals.size();
   input.proxy = opts.analysisWidth;
-  input.engine = static_cast<uint8_t>(opts.engine);
+  input.engine = (opts.engine == Engine::GimmCuda || opts.engine == Engine::BimCuda)
+                     ? static_cast<uint8_t>(Engine::RifeCuda)  // Rust knows 0-2 only
+                     : static_cast<uint8_t>(opts.engine);
   input.protect = options && options->protectCuts;
   input.cancel = [](void *ctx) {
     return Call::guard(ctx, [](Call &c) {
