@@ -19,3 +19,11 @@ Two desktop-tester rounds (Haiku, windows-mcp + aftereffectsmcp), sample-copy.ae
 - V7 NOT VERIFIED: tester's typed Enter went to the timeline (undone); eye toggle not tested.
 - V9: retimer-ae.log has 5 `host error 517` lines from the new build; diagnosed (docs/notes/ae-retimer-517-debug.md, 7f2a4e4) as PF_Interrupt_CANCEL = AE cancelling a render during edits/scrubbing, no user-visible effect, no dialog seen. Logging of cancels removed in 0c0cdeb (not built yet).
 - V10, V11, V13 NOT RUN (time box). aftereffectsmcp did not see the opened sample project in this round.
+
+## Round 4 (T19d, 2026-12-17)
+
+- Setup: AE had restarted after a crash ("Crash Repair Options", Continue). sample-copy.aep opened, unsaved.
+- AE main window did not repaint its panels (Timeline and Effect Controls not visible). Tester switched Window > Workspace > Standard; no change. Bridge Auto-run found unchecked, later calls failed with "bridge unavailable (Auto-run is disabled)".
+- V7, V11, V13, V10: BLOCKED (no Timeline/Effect Controls).
+- V9: retimer-ae.log tail is all `render checkout_layer_pixels failed: param id 1 host error 517`, plus `host error 1` lines at 16:27:18-16:27:36Z (mode=2, frame 1, fps 24), latest 517 at 16:37:10Z. Build is still pre-0c0cdeb. `host error 1` is not a cancel and is not explained yet.
+- End state: nothing running, AE open with sample-copy.aep, unsaved.
