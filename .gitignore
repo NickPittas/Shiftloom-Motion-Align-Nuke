@@ -1,1 +1,5 @@
 evidence/
+third_party/cargo-home/registry/
+third_party/cargo-home/git/
+third_party/cargo-home/.global-cache
+third_party/cargo-home/.package-cache*

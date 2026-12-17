@@ -1,0 +1,20 @@
+# Offline Cargo home for the Shiftloom Rust bridge (shiftloom-engines + effectcraft-raster).
+# Use by pointing CARGO_HOME / -DSHIFTLOOM_CARGO_HOME at this directory.
+# Relative "directory" paths in $CARGO_HOME/config.toml resolve against the parent of this
+# directory, i.e. third_party/.  See third_party/README.md.
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/NickPittas/craft-libs?rev=3b09a644a560ca526dfd0c7d8a1d107cdde26324"]
+git = "https://github.com/NickPittas/craft-libs"
+rev = "3b09a644a560ca526dfd0c7d8a1d107cdde26324"
+replace-with = "vendored-sources"
+
+[source."git+https://github.com/NickPittas/effectcraft.git?rev=1fc85a0ab5a538a7b7cc44fce59fafd235237a05"]
+git = "https://github.com/NickPittas/effectcraft.git"
+rev = "1fc85a0ab5a538a7b7cc44fce59fafd235237a05"
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "cargo-vendor"

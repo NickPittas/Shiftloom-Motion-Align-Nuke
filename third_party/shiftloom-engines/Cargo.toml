@@ -1,0 +1,15 @@
+[package]
+name = "shiftloom-engines"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+effectcraft-raster = { git = "https://github.com/NickPittas/effectcraft.git", rev = "1fc85a0ab5a538a7b7cc44fce59fafd235237a05" }
+serde = { version = "1", features = ["derive", "rc"] }
+
+# When building the library outside the editor Cargo uses this manifest as root.
+[patch."https://github.com/storytold/craft-libs"]
+craft-exr = { git = "https://github.com/NickPittas/craft-libs", rev = "3b09a644a560ca526dfd0c7d8a1d107cdde26324" }
