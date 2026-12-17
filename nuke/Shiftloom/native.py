@@ -38,6 +38,86 @@ def label(text="", name="", wrap=False):
     return w
 
 
+def motion_mapping(node, active_view=1):
+    node["shiftloomReadMapping"].execute()
+    mapping = {}
+    source_range = None
+    source = None
+    for line in node["shiftloomRows"].getText().splitlines():
+        if line.startswith("@ "):
+            _, start, end, view = line.split(" ", 3)
+            source = int(start), int(end)
+            continue
+        index, t, a, b, method, flag, fraction = line.split()
+        if int(index) != active_view:
+            continue
+        source_range = source
+        mapping[int(t)] = int(a) + (int(b) - int(a)) * float(fraction)
+    return mapping, source_range
+
+
+def retimer_times(node, mapping, source_range):
+    first, last = min(mapping), max(mapping)
+    mode = node["shiftloomRange"].value()
+    if mode == "Source" and source_range:
+        lo, hi = source_range
+    elif mode == "User Defined":
+        lo, hi = int(node["rangeStart"].value()), int(node["rangeEnd"].value())
+    else:
+        lo, hi = first, last
+    if hi < lo or hi - lo > 1000000:
+        raise ValueError("Check the output range.")
+    width = hi - lo
+    times = [(f, mapping[first + ((f-lo)*(last-first)+width//2)//width if width else first])
+             for f in range(lo, hi+1)]
+    return lo, hi, times
+
+
+def place_retimer(node, update, active_view=1):
+    owner = node
+    source = owner.input(1)
+    if source is None:
+        raise ValueError("Connect Source first.")
+    mapping, source_range = motion_mapping(owner, active_view)
+    if not mapping:
+        return None
+    lo, hi, times = retimer_times(owner, mapping, source_range)
+    with (nuke.toNode(owner.fullName().rsplit(".", 1)[0]) if "." in owner.fullName() else nuke.root()):
+        nuke.Undo.begin("Update RIFE Retimer from analysis" if update else "Create RIFE Retimer")
+        try:
+            node = None
+            if update:
+                for candidate in nuke.allNodes("ShiftloomRetime"):
+                    tag = candidate.knob("shiftloomOwner")
+                    if tag is not None and tag.value() == owner.fullName():
+                        node = candidate
+                        break
+            if node is None:
+                node = nuke.nodes.ShiftloomRetime(inputs=[source], xpos=owner.xpos()+150, ypos=owner.ypos())
+                if update:
+                    tag = nuke.String_Knob("shiftloomOwner", "")
+                    tag.setFlag(nuke.INVISIBLE)
+                    node.addKnob(tag)
+                    tag.setValue(owner.fullName())
+            else:
+                node.setInput(0, source)
+            node["mode"].setValue(1)
+            node["first"].setValue(lo)
+            node["last"].setValue(hi)
+            node["useRange"].setValue(True)
+            curve = node["sourceFrame"]
+            curve.clearAnimated()
+            curve.setAnimated()
+            for frame, at in times:
+                curve.setValueAt(at, frame)
+        except Exception:
+            nuke.Undo.cancel()
+            raise
+        else:
+            nuke.Undo.end()
+    return node
+
+
 class Dock(W.QScrollArea):
     def __init__(self):
         super().__init__()
@@ -286,47 +366,34 @@ class Dock(W.QScrollArea):
         if self.motion:
             if not self.rows:
                 raise ValueError("Analyze first.")
-            lo, hi = self.output_range()
-            if hi < lo or hi - lo > 1000000:
-                raise ValueError("Check the output range.")
-            first, last = self.strip.lo, self.strip.hi
-            width = hi - lo
-            times = [(f, self.strip.mapping[first + ((f-lo)*(last-first)+width//2)//width if width else first])
-                     for f in range(lo, hi+1)]
-        else:
-            runs = groups(frames(owner["frames"].getText()))
-            if not runs:
-                raise ValueError("Analyze or enter frames first.")
-            if any(a <= source.firstFrame() or b >= source.lastFrame() for a, b in runs):
-                raise ValueError("Each repair needs a good frame on both sides.")
+            node = place_retimer(owner, False, self.view)
+            if node is not None:
+                node.showControlPanel()
+            return
+        runs = groups(frames(owner["frames"].getText()))
+        if not runs:
+            raise ValueError("Analyze or enter frames first.")
+        if any(a <= source.firstFrame() or b >= source.lastFrame() for a, b in runs):
+            raise ValueError("Each repair needs a good frame on both sides.")
         with (nuke.toNode(owner.fullName().rsplit(".", 1)[0]) if "." in owner.fullName() else nuke.root()):
             nuke.Undo.begin("Create RIFE Retimer")
             try:
                 node = nuke.nodes.ShiftloomRetime(inputs=[source], xpos=owner.xpos()+150, ypos=owner.ypos())
-                node["mode"].setValue(1 if self.motion else 2)
-                if self.motion:
-                    node["first"].setValue(lo)
-                    node["last"].setValue(hi)
-                    node["useRange"].setValue(True)
-                    curve = node["sourceFrame"]
+                node["mode"].setValue(2)
+                for key, offset in (("before", -1), ("after", 1)):
+                    curve = node[key]
                     curve.setAnimated()
-                    for frame, at in times:
-                        curve.setValueAt(at, frame)
-                else:
-                    for key, offset in (("before", -1), ("after", 1)):
-                        curve = node[key]
-                        curve.setAnimated()
-                        for a, b in runs:
-                            curve.setValueAt((a if offset < 0 else b) + offset, a)
-                        anim = curve.animation(0)
-                        anim.changeInterpolation(anim.keys(), nuke.CONSTANT)
-                    percent = node["repairPercent"]
-                    percent.setAnimated()
                     for a, b in runs:
-                        for frame in range(a, b + 1):
-                            percent.setValueAt(-1, frame)
-                    anim = percent.animation(0)
+                        curve.setValueAt((a if offset < 0 else b) + offset, a)
+                    anim = curve.animation(0)
                     anim.changeInterpolation(anim.keys(), nuke.CONSTANT)
+                percent = node["repairPercent"]
+                percent.setAnimated()
+                for a, b in runs:
+                    for frame in range(a, b + 1):
+                        percent.setValueAt(-1, frame)
+                anim = percent.animation(0)
+                anim.changeInterpolation(anim.keys(), nuke.CONSTANT)
                 node.showControlPanel()
             except Exception:
                 nuke.Undo.cancel()
