@@ -13,15 +13,15 @@ for alias in ShiftloomFrameRepairNDK ShiftloomRetime;do ln -s ShiftloomMotionAli
 cp -L "$out"/libopencv_{video,imgproc,core}.so.412 "$node"
 git show HEAD:nuke/menu.py > "$node/menu.py"
 for file in native widgets results;do git show HEAD:nuke/Shiftloom/$file.py > "$node/shiftloom_native/$file.py";done
-cp runtime/{motion_align_face.py,motion-align-face-lock.txt,motion_align_pose.py,motion-align-pose-provenance.txt} framerepair/rife_worker.py "$node/tools"
+cp runtime/{motion_align_face.py,motion-align-face-lock.txt,motion_align_pose.py,motion-align-pose-provenance.txt} framerepair/{rife_worker.py,vfi_worker.py} "$node/tools"
 cp -a --reflink=auto "$data/cpython" "$stage/"
-cp -a --reflink=auto "$data"/runtime/python/{rife,motion-align-face} "$stage/runtime/python/"
+cp -a --reflink=auto "$data"/runtime/python/{rife,vfi,motion-align-face} "$stage/runtime/python/"
 cp -a "$data/runtime/models/motion-align-face" "$stage/runtime/models/"
 cp -a "$data/runtime/models/motion-align-pose" "$stage/runtime/models/"
-cp "$data/runtime/rife-profiles/cuda.json" "$stage/runtime/rife-profiles/"
+cp "$data"/runtime/rife-profiles/{cuda,gimm-cuda,bim-cuda}.json "$stage/runtime/rife-profiles/"
 # Ship libraries and weights, never a build machine's interpreters, profiles of
 # unrelated hardware, activation scripts, cache, user settings or render data.
-for v in "$stage"/runtime/python/{rife,motion-align-face/1.4.0}/venv; do
+for v in "$stage"/runtime/python/{rife,vfi,motion-align-face/1.4.0}/venv; do
     rm -rf "$v/bin" "$v/pyvenv.cfg"
 done
 find "$stage/cpython/bin" -mindepth 1 ! -name python3.12 -delete

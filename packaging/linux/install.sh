@@ -16,7 +16,7 @@ base=${XDG_DATA_HOME:-$HOME/.local/share}/ShiftloomPlugins
 [[ $base = /* && $HOME = /* ]] || die 'HOME and XDG_DATA_HOME must be absolute.'
 idle() {
     if pgrep -u "$UID" -x 'Nuke17\.1|Nuke17\.1.bin' >/dev/null ||
-       pgrep -u "$UID" -f '/(motion_align_face|rife_worker)\.py([[:space:]]|$)' >/dev/null; then
+       pgrep -u "$UID" -f '/(motion_align_face|rife_worker|vfi_worker)\.py([[:space:]]|$)' >/dev/null; then
         die 'Finish all jobs and exit Nuke before installation.'
     fi
 }
@@ -89,7 +89,7 @@ dst.write_bytes(new)
 if src.exists(): dst.chmod(src.stat().st_mode & 0o777)
 PY
 configure() {
-    for v in "$1"/runtime/python/{rife,motion-align-face/1.4.0}/venv; do
+    for v in "$1"/runtime/python/{rife,vfi,motion-align-face/1.4.0}/venv; do
         mkdir -p "$v/bin"
         ln -sfn "$1/cpython/bin/python3.12" "$v/bin/python"
         printf 'home = %s/cpython/bin\ninclude-system-site-packages = false\nversion = 3.12.9\n' "$1" > "$v/pyvenv.cfg"
@@ -114,6 +114,25 @@ image=api['run_model'](model,torch,device,a,1-a,64,64,0.5)
 if image.shape!=(64,64,3) or not torch.isfinite(torch.from_numpy(image)).all(): raise SystemExit('Invalid RIFE output')
 print('RIFE CUDA passed on',ident['device_name'])
 PY
+for vm in gimm bim; do
+    echo "Running $vm CUDA inference..."
+    "$stage/runtime/python/vfi/venv/bin/python" -IB - "$temp/$node/tools/vfi_worker.py" "$stage/runtime" "$vm" <<'PY'
+import hashlib,json,runpy,sys
+from pathlib import Path
+worker,root=map(Path,sys.argv[1:3])
+name=sys.argv[3]
+profile=json.loads((root/f'rife-profiles/{name}-cuda.json').read_text())
+api=runpy.run_path(str(worker))
+model,torch,device,ident=api['load_runtime']({'runtime_dir':str(root/'python/vfi'),'backend':'cuda','model':name})
+ident['worker_sha256']=hashlib.sha256(worker.read_bytes()).hexdigest()
+for k in ('worker_sha256','source_tree_sha256','flownet_sha256','runtime_lock_sha256','manifest_sha256','transport','backend'):
+    if ident[k]!=profile[k]: raise SystemExit(name+' profile mismatch: '+k)
+a=torch.zeros(1,3,256,256)
+image=api['run_model'](model,torch,device,a,1-a,256,256,0.5)
+if image.shape!=(256,256,3) or not torch.isfinite(torch.from_numpy(image)).all(): raise SystemExit('Invalid '+name+' output')
+print(name,'CUDA passed on',ident['device_name'])
+PY
+done
 idle
 backup=$(mktemp -d "$base/backup-$(date +%Y%m%d-%H%M%S)-XXXX")
 echo "Backup: $backup"

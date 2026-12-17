@@ -29,7 +29,9 @@ The installer includes the signed Shiftloom ZXP and installs its contents in the
 
 ## Changing interpolation engines
 
-After a Motion Align analysis with RIFE CUDA, RIFE CPU or FFmpeg, select another of those engines and choose **Render timing**. This checks the saved inputs and renders the fractional frames again with the same timing. It never starts a fresh solve. The previous generation remains active until the replacement finishes.
+GIMM-VFI and BiM-VFI need a one-time setup with a separate 64-bit CPython 3.12.9: `python -I runtime/setup.py vfi`. It downloads about 270 MB of model files and builds a private Python environment of several GB (no 397 MB ImageNet file). The Windows installer carries the runtime and checks both models on the GPU.
+
+After a Motion Align analysis with RIFE CUDA, RIFE CPU, GIMM-VFI, BiM-VFI or FFmpeg, select another of those engines and choose **Render timing**. This checks the saved inputs and renders the fractional frames again with the same timing. It never starts a fresh solve. The previous generation remains active until the replacement finishes.
 
 With the dock closed, change the engine and press **Analyse** in Effect Controls. This reuses matching fractional timing automatically. If the saved inputs or alignment settings no longer match, Analyse can run a fresh solve. Automatic and Whole Frames have different timing requirements.
 

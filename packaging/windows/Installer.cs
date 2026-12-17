@@ -145,7 +145,7 @@ class Installer {
         Require(Path.Combine(support,"AfterFX.exe"));
         var plugins=Path.Combine(support,"Plug-ins","Shiftloom");
         foreach(var name in new[]{"ShiftloomControls.aex","ShiftloomFrameRepairAE.aex","ShiftloomMotionAlign2AE.aex",
-            "ShiftloomRetimeAE.aex","rife_worker.py","tools/rife_worker.py","tools/motion_align_face.py","tools/motion-align-face-lock.txt","tools/motion_align_pose.py","tools/motion-align-pose-provenance.txt"})
+            "ShiftloomRetimeAE.aex","rife_worker.py","vfi_worker.py","tools/rife_worker.py","tools/vfi_worker.py","tools/motion_align_face.py","tools/motion-align-face-lock.txt","tools/motion_align_pose.py","tools/motion-align-pose-provenance.txt"})
             Require(Path.Combine(plugins,name));
         foreach(var name in new[]{"CSXS/manifest.xml","META-INF/signatures.xml","index.html","panel.css","panel.js","host/bridge.jsx"})
             Require(Path.Combine(panel,name));
@@ -174,6 +174,18 @@ class Installer {
             "assert all(hashlib.sha256(open(f,'rb').read()).hexdigest()==profile['worker_sha256'] for f in sys.argv[1:]),'RIFE worker mismatch'; "+
             "x=t.zeros(1,3,64,64); y=w['run_model'](m,t,d,x,x+1,64,64,0.5); assert y.shape==(64,64,3) and np.isfinite(y).all(); print('RIFE CUDA OK')\" \""+
             Path.Combine(plugins,"rife_worker.py")+"\" \""+Path.Combine(plugins,"tools/rife_worker.py")+"\"",runtime);
+        var vfi=Path.Combine(runtime,"python/vfi/venv/Scripts/python.exe");
+        Require(vfi);
+        foreach(var vname in new[]{"gimm","bim"}) {
+            Step("Loading "+(vname=="gimm"?"GIMM-VFI":"BiM-VFI")+" weights and interpolating a frame on the NVIDIA GPU");
+            Run(vfi,"-I -B -c \""+prefix+
+                "import runpy,numpy as np,json,hashlib; profile=json.load(open('rife-profiles/"+vname+"-cuda.json')); w=runpy.run_path(sys.argv[1]); "+
+                "m,t,d,i=w['load_runtime']({'runtime_dir':'python/vfi','backend':'cuda','model':'"+vname+"'}); print(i['device_name']); "+
+                "assert profile['approved'] and all(profile[k]==i[k] for k in ('backend','source_tree_sha256','runtime_lock_sha256','flownet_sha256','manifest_sha256','transport')),'VFI runtime profile mismatch'; "+
+                "assert all(hashlib.sha256(open(f,'rb').read()).hexdigest()==profile['worker_sha256'] for f in sys.argv[1:]),'VFI worker mismatch'; "+
+                "x=t.zeros(1,3,256,256); y=w['run_model'](m,t,d,x,x+1,256,256,0.5); assert y.shape==(256,256,3) and np.isfinite(y).all(); print('"+vname+" CUDA OK')\" \""+
+                Path.Combine(plugins,"vfi_worker.py")+"\" \""+Path.Combine(plugins,"tools/vfi_worker.py")+"\"",runtime);
+        }
     }
     static bool Valid(string path,string hash,long size) {
         if(!File.Exists(path) || new FileInfo(path).Length!=size) return false;
@@ -292,14 +304,14 @@ class Installer {
             Step("Extracting "+Path.GetFileName(file));
             Run(Path.Combine(Environment.SystemDirectory,"tar.exe"),"-xf \""+file+"\"",Path.GetFileName(file)=="ae2026-effects.zip"?appStage:stage);
         }
-        foreach(string env in new[]{"motion-align-face/1.4.0","rife"}) {
+        foreach(string env in new[]{"motion-align-face/1.4.0","rife","vfi"}) {
             string venv=Path.Combine(stage,"runtime","python",env,"venv");
             if(!File.Exists(Path.Combine(venv,"Scripts","python.exe"))) throw new Exception("Missing "+env+" interpreter");
             File.WriteAllText(Path.Combine(venv,"pyvenv.cfg"),"home = "+Path.Combine(runtime,"cpython")+"\ninclude-system-site-packages = false\nversion = 3.12.9\n",new UTF8Encoding(false));
         }
         CheckClosed();
         Step("Installing runtime. Previous files go to "+backup);
-        foreach(var key in new[]{"cpython","models/motion-align-face/float16-1","models/motion-align-pose/e356612","python/motion-align-face/1.4.0","python/rife","rife-profiles/cuda.json","rife-profiles/cpu.json"})
+        foreach(var key in new[]{"cpython","models/motion-align-face/float16-1","models/motion-align-pose/e356612","python/motion-align-face/1.4.0","python/rife","python/vfi","rife-profiles/cuda.json","rife-profiles/cpu.json","rife-profiles/gimm-cuda.json","rife-profiles/bim-cuda.json"})
             Swap("runtime/"+key,Path.Combine(runtime,key),backup);
         CheckClosed();
         Step("Installing effects and panel. Previous files go to "+appBackup);

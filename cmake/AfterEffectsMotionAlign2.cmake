@@ -91,7 +91,7 @@ set(_ma2_ae_staging_dir "${CMAKE_BINARY_DIR}/staging/AfterEffects")
 include(${CMAKE_CURRENT_LIST_DIR}/AfterEffectsResources.cmake)
 shiftloom_ae_set_output_dirs(ShiftloomMotionAlign2AE "${_ma2_ae_staging_dir}")
 shiftloom_ae_stage_tools(ShiftloomMotionAlign2AE "${_ma2_ae_staging_dir}"
-  tools/rife_worker.py tools/motion_align_face.py tools/motion-align-face-lock.txt
+  tools/rife_worker.py tools/vfi_worker.py tools/motion_align_face.py tools/motion-align-face-lock.txt
   tools/motion_align_pose.py tools/motion-align-pose-provenance.txt)
 unset(_ma2_ae_staging_dir)
 

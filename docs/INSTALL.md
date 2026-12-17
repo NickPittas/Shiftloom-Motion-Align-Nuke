@@ -1,6 +1,6 @@
 # Shiftloom for Nuke 17.1 on Linux
 
-Both Linux installers include Motion Align, Frame Repair, RIFE Retimer, the Shiftloom dock, private Python environments, Face, RIFE 4.26 and CUDA libraries. Install the NVIDIA driver and licensed Nuke separately. The Shiftloom editor and a system Python are unnecessary.
+Both Linux installers include Motion Align, Frame Repair, RIFE Retimer, the Shiftloom dock, private Python environments, Face, RIFE 4.26, GIMM-VFI, BiM-VFI and CUDA libraries. Install the NVIDIA driver and licensed Nuke separately. The Shiftloom editor and a system Python are unnecessary.
 
 Use x86-64 Linux, kernel 5.4 or newer with pidfd support, Nuke 17.1 and a CUDA-capable NVIDIA GPU compatible with the bundled PyTorch CUDA 12.8 runtime. The native module was built on glibc 2.28. The installer checks the actual dependencies and runs GPU inference before replacing anything. Allow 10 GiB of free space in your user data directory in addition to the download. The included CUDA profile covers up to 2,088,960 padded pixels. It does not qualify 4K or RIFE CPU.
 
@@ -13,7 +13,7 @@ sha256sum -c Shiftloom-Nuke-17.1-Linux-online.sh.sha256
 bash Shiftloom-Nuke-17.1-Linux-online.sh
 ```
 
-The installer uses curl and GNU tar. It downloads the nodes first, checks the installed runtime against the release and downloads the pinned Python, Face and RIFE CUDA archives only when needed. Allow 13 GiB of free space for a first install. A compatible update downloads only the small nodes archive. The installer still loads Face and runs RIFE on the GPU before switching. Compatible updates leave the existing runtime in place and back up the plug-ins and startup script.
+The installer uses curl and GNU tar. It downloads the nodes first, checks the installed runtime against the release and downloads the pinned Python, Face, RIFE CUDA, GIMM-VFI and BiM-VFI archives only when needed. Allow 13 GiB of free space for a first install, plus several GB more for the private GIMM-VFI/BiM-VFI Python environment and its model files (about 270 MB). A compatible update downloads only the small nodes archive. The installer still loads Face and runs RIFE, GIMM-VFI and BiM-VFI on the GPU before switching. Compatible updates leave the existing runtime in place and back up the plug-ins and startup script.
 
 Run the same command after an interruption to resume. Partial files are kept in the ShiftloomPlugins `.downloads` directory until installation succeeds. The installer checks every archive against its embedded size and SHA-256. A damaged download is discarded. For a studio mirror, append `--base-url https://example.org/shiftloom/version` pointing to the matching release assets. Custom mirrors use curl without GitHub credentials.
 
@@ -54,7 +54,7 @@ Old scripts may open with missing nodes. Keep the originals and avoid saving ove
 
 ## Rebuild the offline Linux package
 
-From the distribution checkout, use a Release build of ShiftloomMotionAlignNuke17_1 with Follow, Frame Repair and Store enabled. Build against the Nuke 17.1 SDK and OpenCV 4.12 on an EL8-compatible toolchain for the same glibc baseline. The output directory must contain the module and its three OpenCV libraries. Use a clean, provisioned runtime with private CPython 3.12.9, Face 1.4.0, RIFE and the matching CUDA profile. The packager reads the committed Nuke menu and dock from HEAD. Keep the module, worker scripts and runtime profile at matching revisions.
+From the distribution checkout, use a Release build of ShiftloomMotionAlignNuke17_1 with Follow, Frame Repair and Store enabled. Build against the Nuke 17.1 SDK and OpenCV 4.12 on an EL8-compatible toolchain for the same glibc baseline. The output directory must contain the module and its three OpenCV libraries. Use a clean, provisioned runtime with private CPython 3.12.9, Face 1.4.0, RIFE, GIMM-VFI (`python/vfi`) and BiM-VFI and the matching CUDA profiles (`cuda.json`, `gimm-cuda.json`, `bim-cuda.json`). The packager reads the committed Nuke menu and dock from HEAD. Keep the module, worker scripts and runtime profile at matching revisions.
 
 ```bash
 bash packaging/linux/payload.sh build/linux17/out "${XDG_DATA_HOME:-$HOME/.local/share}/ShiftloomPlugins" build/linux17/payload.tar.gz

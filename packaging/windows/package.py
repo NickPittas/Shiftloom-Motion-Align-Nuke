@@ -40,7 +40,7 @@ if __name__ == '__main__':
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     plugins = args.support / 'Plug-ins/Shiftloom'
-    app = [(plugins / n, 'plugins/'+n) for n in ('ShiftloomControls.aex','ShiftloomFrameRepairAE.aex','ShiftloomMotionAlign2AE.aex','ShiftloomRetimeAE.aex','rife_worker.py')]
+    app = [(plugins / n, 'plugins/'+n) for n in ('ShiftloomControls.aex','ShiftloomFrameRepairAE.aex','ShiftloomMotionAlign2AE.aex','ShiftloomRetimeAE.aex','rife_worker.py','vfi_worker.py')]
     with zipfile.ZipFile(args.extension) as panel:
         for entry in ['CSXS/manifest.xml','META-INF/signatures.xml','index.html','host/bridge.jsx','panel.js','panel.css']:
             panel.getinfo(entry)
@@ -56,10 +56,10 @@ if __name__ == '__main__':
     groups = [('ae2026-effects.zip', app)]
     runtime = args.data / 'runtime'
     items = list(files(args.data/'cpython/cpython-3.12.9-windows-x86_64-none','runtime/cpython'))
-    for sub in ('python/motion-align-face/1.4.0','models/motion-align-face/float16-1','models/motion-align-pose/e356612','python/rife'):
+    for sub in ('python/motion-align-face/1.4.0','models/motion-align-face/float16-1','models/motion-align-pose/e356612','python/rife','python/vfi'):
         items.extend(files(runtime/sub, 'runtime/'+sub))
-    for backend in ('cuda','cpu'):
-        sub = 'rife-profiles/'+backend+'.json'
+    for name in ('cuda','cpu','gimm-cuda','bim-cuda'):
+        sub = 'rife-profiles/'+name+'.json'
         items.append((runtime/sub,'runtime/'+sub))
     # Keep even incompressible packages below GitHub's per-asset limit.
     size = 0

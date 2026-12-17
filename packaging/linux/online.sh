@@ -60,8 +60,10 @@ download() {
 }
 can_reuse() {
     local v actual
-    cmp -s "$stage/runtime/rife-profiles/cuda.json" "$base/runtime/rife-profiles/cuda.json" || return 1
-    for v in "$base"/runtime/python/{rife,motion-align-face/1.4.0}/venv; do
+    for v in cuda gimm-cuda bim-cuda; do
+        cmp -s "$stage/runtime/rife-profiles/$v.json" "$base/runtime/rife-profiles/$v.json" || return 1
+    done
+    for v in "$base"/runtime/python/{rife,vfi,motion-align-face/1.4.0}/venv; do
         [[ $(readlink "$v/bin/python") == "$base/cpython/bin/python3.12" ]] || return 1
         grep -Fxq "home = $base/cpython/bin" "$v/pyvenv.cfg" || return 1
     done
