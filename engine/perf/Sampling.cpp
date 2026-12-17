@@ -223,7 +223,8 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
     if (a->proof.width != b->proof.width || a->proof.height != b->proof.height || a->proof.originX != b->proof.originX ||
         a->proof.originY != b->proof.originY || a->picture.alpha != b->picture.alpha)
       refuse(at + "the two Source frames differ in geometry or alpha");
-    if (!opaque(a->picture) || !opaque(b->picture)) refuse(at + "RIFE needs opaque Source frames");
+    if (a->picture.alpha == Alpha::Straight && (!opaque(a->picture) || !opaque(b->picture)))
+      refuse(at + "RIFE needs opaque Source frames");
     const std::uint32_t width = a->proof.width, height = a->proof.height;
     const std::uint64_t pixels = static_cast<std::uint64_t>(width) * height;
     if (width < 1 || width > kMaxSide || height < 1 || height > kMaxSide || 17 + 24 * pixels > maxMessageFor(backend) ||
@@ -239,8 +240,12 @@ SamplesData stageSamples(const Inputs& inputs, const std::vector<ResolvedSample>
     if (!ok) broke(at + error);
     if (image.width != width || image.height != height || image.rgba.size() != pixels * 4)
       broke(at + "the synthesized picture has another size");
-    // The worker returns RGB only. Both proved donors are opaque, so the picture between them is too.
-    for (std::size_t i = 3; i < image.rgba.size(); i += 4) image.rgba[i] = 1.0f;
+    // The worker returns RGB only, so alpha is blended from the two donors at the fraction. Donors without an alpha
+    // channel give opaque output.
+    const bool hasAlpha = a->picture.alpha != Alpha::None;
+    for (std::size_t i = 3; i < image.rgba.size(); i += 4)
+      image.rgba[i] = hasAlpha ? static_cast<float>((1.0 - fraction) * a->picture.rgba[i] + fraction * b->picture.rgba[i])
+                               : 1.0f;
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(image.rgba.data());
     const std::size_t size = image.rgba.size() * sizeof(float);
     Slot s;
