@@ -662,7 +662,7 @@ def windows_face(root):
 
 def main():
     parser = argparse.ArgumentParser(description="Install a private plug-in runtime without the Shiftloom editor.")
-    parser.add_argument("component", choices=("face", "rife"))
+    parser.add_argument("component", choices=("face", "rife", "vfi"))
     options = parser.parse_args()
     if (sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("amd64", "x86_64")
             or sys.maxsize <= 2**32 or platform.python_implementation() != "CPython"
@@ -680,6 +680,10 @@ def main():
                 raise SystemExit(f"Face setup failed: {error}") from error
         else:
             face(root)
+    elif options.component == "vfi":
+        tools = Path(__file__).resolve().parent
+        subprocess.run([sys.executable, "-I", tools / "vfi_setup.py", root / "python/vfi"], check=True)
+        print(f"GIMM-VFI and BiM-VFI runtime staged at {root / 'python/vfi'}. Inference still requires qualified backend profiles in {root / 'rife-profiles'}.")
     else:
         tools = Path(__file__).resolve().parent
         subprocess.run([sys.executable, "-I", tools / "rife_setup.py", root / "python/rife"], check=True)
