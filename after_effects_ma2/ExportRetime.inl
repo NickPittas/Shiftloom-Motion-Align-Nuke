@@ -7,6 +7,12 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
   if (text.empty())
     refuse("Analyze before creating a retimer.");
   auto manifest = store::parseManifest(text);
+  int model = 1;  // Retimer Interpolator: 1 RIFE, 2 GIMM-VFI, 3 BiM-VFI
+  for (const auto &setting : manifest.snapshot.settings)
+    if (setting.first == "sampling" && setting.second.size() == 1) {
+      const int sampling = setting.second[0] - '0';
+      model = sampling == ma2::kSamplingGimm ? 2 : sampling == ma2::kSamplingBim ? 3 : 1;
+    }
   std::ostringstream times, values;
   times.imbue(std::locale::classic());
   values.imbue(std::locale::classic());
@@ -59,7 +65,7 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
      << "),idx=" << re.index + 1 << ",comp=" << ui.compItemId << ";"
      << "var t=[" << times.str() << "],v=[" << values.str()
      << "],rate=" << duration.d << "/" << duration.n
-     << ",upd=" << (updateExisting ? "true" : "false") << ";"
+     << ",model=" << model << ",upd=" << (updateExisting ? "true" : "false") << ";"
      << R"JS(
  if(!l||l.containingComp.id!==comp||l.locked)throw Error("Check the Source layer");
  var fx=l.property("ADBE Effect Parade"),name="Shiftloom RIFE Retimer";
@@ -73,7 +79,7 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
    var r=fx(idx-1);
    while(r(3).numKeys)r(3).removeKey(1);
    r.enabled=true;
-   r(1).setValue(2);r(4).setValue(rate);r(3).setValuesAtTimes(t,v);
+   r(1).setValue(2);r(4).setValue(rate);if(r.numProperties>=8)r(8).setValue(model);r(3).setValuesAtTimes(t,v);
    if(r(3).numKeys!==t.length)throw Error("Incomplete Source timing");
    var timing0=r(3),linear0=KeyframeInterpolationType.LINEAR;
    for(var k0=1;k0<=timing0.numKeys;k0++)timing0.setInterpolationTypeAtKey(k0,linear0,linear0);
@@ -81,7 +87,7 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
    return "OK";
   }
   var r=fx.addProperty(name);added=r.propertyIndex;
-  r(1).setValue(2);r(4).setValue(rate);r(3).setValuesAtTimes(t,v);
+  r(1).setValue(2);r(4).setValue(rate);if(r.numProperties>=8)r(8).setValue(model);r(3).setValuesAtTimes(t,v);
   if(r(3).numKeys!==t.length)throw Error("Incomplete Source timing");
   var timing=r(3),linear=KeyframeInterpolationType.LINEAR;
   for(var k=1;k<=timing.numKeys;k++)timing.setInterpolationTypeAtKey(k,linear,linear);
