@@ -133,7 +133,7 @@
         return x.index;
     }
     // Analysis values are the popup numbers: 1 Use saved settings, 2 General, 3 People, 4 Face, 5 Lips, 6 Custom Mask.
-    // The dock never writes the Analysis, mask or hold streams (7, 8, 10, 11, 16-19). Analyse, Render timing and Apply
+    // The dock never writes the Analysis, mask or hold streams (7, 8, 10, 11, 16-19). Analyse and Apply
     // send the wanted values to the native action, which writes them. Mask fields travel only for Custom Mask (else -1);
     // maskStage is -1 because the dock cannot read the layer-parameter stage. Hold fields matter only in Face or Lips.
     function wanted(l){
@@ -149,38 +149,18 @@
         if(a)f(6).setValue(+input.whole);
         settings(l,f);
     }
-    // ExportRetime places the keyed effect directly above Motion Align and
-    // disables Motion Align. Only switch back for an intact exported curve.
-    function exportedRetimer(l,f){
-        if(f.enabled||f.propertyIndex<2)return null;
-        var r=l.property("ADBE Effect Parade")(f.propertyIndex-1);
-        if(r.matchName!==rt||!r.enabled)return null;
-        // The user's edited Source frame keys are rendered as they are; only the Mode 2 / native fps structure is checked.
-        if(r(1).value!==2||r(1).numKeys||r(1).expressionEnabled||
-           r(4).numKeys||r(4).expressionEnabled||
-           Math.abs(r(4).value*l.source.frameDuration-1)>0.0001)
-            throw Error("Check the active RIFE Retimer. Bypass it and enable Motion Align to render saved timing.");
-        return r;
-    }
-    function restoreExport(pair){
-        if(!pair)return;
-        if(pair.ma.enabled)pair.ma.enabled=false;
-        if(!pair.rt.enabled)pair.rt.enabled=true;
-    }
-    function queue(l,f,id,targetId,pair,mask){
-        // Native actions 5–8 belong to Frame Repair. Render timing (9)
-        // always belongs to Motion Align, even when FFmpeg is selected.
+    function queue(l,f,id,targetId,mask){
+        // Native actions 5–8 belong to Frame Repair.
         var expected=ma;
         if(id>=5 && id<=8)expected=fr;
         if(f.matchName!==expected)throw Error("Invalid Shiftloom action "+id+" for "+f.matchName+".");
         var cmd=app.findMenuCommandId("Shiftloom Panel Action");
         if(!cmd)throw Error("Install Shiftloom Controls and restart After Effects.");
         var file=new File(Folder.temp.fsName+"/shiftloom-"+new Date().getTime()+"-"+Math.floor(Math.random()*1e9)+".cancel");
-        job={pair:pair,serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,match:f.matchName,index:f.propertyIndex,target:targetId||0,file:file,mask:mask||null};
+        job={serial:++serial,id:id,layer:l.id,comp:l.containingComp.id,match:f.matchName,index:f.propertyIndex,target:targetId||0,file:file,mask:mask||null};
         job.progressFile=new File(file.fsName+".progress");
         state.busy=true;state.cancelPath=file.fsName;state.percent=0;
         state.message=id===6?"Generating repairs…":id===2||id===5?"Analysing…":"Loading…";
-        if(id===9)state.message="Rendering saved timing…";
         try{app.executeCommand(cmd);app.scheduleTask("if($.global.shiftloomDock)$.global.shiftloomDock.timeout("+serial+")",5000,false);}
         catch(e){job=null;state.busy=false;throw e;}
     }
@@ -198,7 +178,6 @@
     }
     var bridge=$.global.shiftloomDock={
         stamp:function(){return job?"busy":stamp();},
-        useRetimer:function(){return job&&job.pair?"1":"0";},
         request:function(){
             if(!job||job.started)return "";
             try{
@@ -207,7 +186,7 @@
             }catch(e){return "error:"+e.toString();}
             job.started=true;
             var fields=[job.id,job.comp,job.layer,job.index,job.target];
-            // Motion Align actions 2, 9 and 10 append maskLayer, maskStage, maskChannel, analysis, holdEnabled, holdFrame (11 numbers). Other actions stay at five.
+            // Motion Align actions 2 and 10 append maskLayer, maskStage, maskChannel, analysis, holdEnabled, holdFrame (11 numbers). Other actions stay at five.
             if(job.mask)fields.push(job.mask.maskLayer,job.mask.maskStage,job.mask.maskChannel,job.mask.analysis,job.mask.holdEnabled,job.mask.holdFrame);
             return fields.join(",");
         },
@@ -228,7 +207,7 @@
             }
             return "ok";
         },
-        mapping:function(rows){owner();state.rows=rows;job.result=rows.length?rows.length+(job.id===9?" frames rendered from saved timing":" Target frames solved"):"Choose Target and press Analyse.";},
+        mapping:function(rows){owner();state.rows=rows;job.result=rows.length?rows.length+" Target frames solved":"Choose Target and press Analyse.";},
         summary:function(text,cancelled){if(job){job.result=text;if(cancelled)job.cancelled=true;}},
         // Warning text from the native action (for example, General used on some frames). Shown on the status line.
         notice:function(text){state.notice=String(text);},
@@ -245,18 +224,13 @@
             if(!job)return;
             try{
                 if(error)throw Error(error);
-                if(job.cancelled){var pr=job.pair;job.pair=null;restoreExport(pr);}
                 // A cancelled job still re-reads settings: the dock values were already applied to the effect.
                 var l=owner();
                 if(!job.cancelled && job.id===3){state.tab=2;readTiming(l,effect(l,rt));}
-                else if(job.id===10||job.id===2||job.id===9){var fx=effect(l,ma);if(fx)settings(l,fx);}
+                else if(job.id===10||job.id===2){var fx=effect(l,ma);if(fx)settings(l,fx);}
                 state.message=job.result||(job.id===3?"Retimer created":job.id===11?"Retimer reset to analysis":"Ready");
             }catch(e){
                 state.error=e.toString();
-                if((error||job.cancelled) && job.pair){
-                    try{restoreExport(job.pair);}
-                    catch(ex){state.error+=" Check the effect switches. "+ex.toString();}
-                }
             }
             try{if(job.file.exists)job.file.remove();}catch(ignored){}
             try{if(job.progressFile.exists)job.progressFile.remove();}catch(ignored){}
@@ -291,14 +265,7 @@
                     }
                 }
                 var l=selected();
-                if(action==="retime"){
-                    // AE can reload the scripting context independently of the dock.
-                    // Bind the visible result to the current selection before any write.
-                    if(tab!==0||input.sourceLayer!==l.id||input.sourceComp!==l.containingComp.id)
-                        throw Error("Select the Source layer shown in Motion Align to render its timing.");
-                    if(state.tab!==0||state.layer!==l.id||state.comp!==l.containingComp.id)
-                        state={tab:0,rows:[]};
-                }else if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
+                if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
                     throw Error("Selection changed. Read settings for this layer.");
                 snapshot(l);state.error="";state.message="";state.notice="";state.applied=false;
                 if(action!=="read"){app.beginUndoGroup("Shiftloom");undo=true;}
@@ -308,41 +275,16 @@
                     if(tab===2)readTiming(l,f);
                     else{settings(l,f);queue(l,f,tab===0?1:8);}
                 }else if(action==="storage")queue(l,f,tab===0?4:7);
-                else if(action==="apply"||action==="retime"||action==="analyse"||action==="generate"){
-                    if(tab===0&&(action==="analyse"||action==="retime"))targetIndex(l);
-                    var exported=action==="retime"?exportedRetimer(l,f):null;
-                    if(action==="retime"){
-                        settings(l,f);
-                        // Hold is compared only in Face or Lips. Use saved settings counts as Face or Lips when its label says so.
-                        var faceLips=input.analysis===1?(state.savedLabel==="Face"||state.savedLabel==="Lips"):(input.analysis===4||input.analysis===5);
-                        if(state.target!==input.target || state.whole!==input.whole ||
-                           state.cuts!==input.cuts ||
-                           (faceLips && (state.hold!==input.hold || (input.hold && state.at!==input.at))) ||
-                           state.analysis!==input.analysis ||
-                           (input.analysis===6 && (state.maskLayer!==input.maskLayer || state.maskChannel!==input.maskChannel)))
-                            throw Error("Timing controls changed. Restore them or use Analyse.");
-                        if(input.analysis===6)maskIndex(l);
-                        if(f(9).value!==input.engine)f(9).setValue(input.engine);
-                        state.engine=f(9).value;
-                    }else apply(l,f);
+                else if(action==="apply"||action==="analyse"||action==="generate"){
+                    if(tab===0&&action==="analyse")targetIndex(l);
+                    apply(l,f);
                     state.applied=true;state.message="Settings applied";
-                    if(action==="retime"){
-                        var pair=null;
-                        try{
-                            if(exported){
-                                pair={ma:f,rt:exported};
-                                exported.enabled=false;
-                                f.enabled=true;
-                            }
-                            queue(l,f,9,input.target,pair,wanted(l));
-                        }catch(ex){restoreExport(pair);throw ex;}
-                    }
-                    else if(action==="generate")queue(l,f,6);
+                    if(action==="generate")queue(l,f,6);
                     else if(action==="analyse"){
-                        if(tab===0)queue(l,f,2,input.target,null,wanted(l));
+                        if(tab===0)queue(l,f,2,input.target,wanted(l));
                         else queue(l,f,5);
                     }
-                    else if(action==="apply"&&tab===0)queue(l,f,10,input.target,null,wanted(l));
+                    else if(action==="apply"&&tab===0)queue(l,f,10,input.target,wanted(l));
                 }else if(action==="extend"){extend(l);snapshot(l);}
                 else if(action==="export"){if(tab===0)queue(l,f,3);else exportRepairs(l);}
                 else if(action==="resetKeys"&&tab===0)queue(l,f,11);

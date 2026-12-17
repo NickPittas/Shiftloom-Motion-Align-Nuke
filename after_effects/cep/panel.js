@@ -258,19 +258,12 @@ function invoke(action,time){
   if(action!=="inspect"&&action!=="read")kept="";
   if(!host)return message("Open Shiftloom in After Effects.",true);
   const input={time};
-  // Identify the mapping the user actually sees, independently of JSX globals.
-  if(action==="retime"){
-    if(tab!==0 || !state.layer || !state.comp || !points.length)
-      return message("Select the analysed Source layer before rendering timing.",true);
-    input.sourceLayer=state.layer;
-    input.sourceComp=state.comp;
-  }
   try{
-    if(["analyse","retime","apply","generate","extend"].includes(action)){
+    if(["analyse","apply","generate","extend"].includes(action)){
       input.target=number("target"); input.engine=number("engine");
       for(const id of ["cuts","whole","hold"])input[id]=$(id).checked;
       if(tab===0&&input.hold)input.at=number("at");
-      if(tab===0&&["analyse","retime","apply"].includes(action)){
+      if(tab===0&&["analyse","apply"].includes(action)){
         // Analysis mode and mask picker; the bridge validates them against the live effect.
         const mode=Number($("analysis").value);
         if(!(mode>=1&&mode<=6))throw Error("Read settings before choosing an Analysis mode.");
@@ -316,7 +309,7 @@ function invoke(action,time){
   // All arguments are fixed command names, bounded numbers and booleans.
   const go=()=>host.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);
   // Free memory is read right before these start; the run always continues, whatever the reading returns.
-  if(["analyse","retime","generate"].includes(action))measure(go);else go();
+  if(["analyse","generate"].includes(action))measure(go);else go();
 }
 document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.dataset.action));
 document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
