@@ -437,9 +437,11 @@ public:
     Button(f, "clearMotionCache", "Clear memory cache");
     SetFlags(f, Knob::NO_RERENDER);
     Tooltip(f, "Clear Motion Align's cached frames and parsed matches in this Nuke process. Saved matches, files and running renders are preserved.");
+    BeginClosedGroup(f, "manualMatches", "Manual matches");
     String_knob(f, &_pairs, "pairs", "Manual matches");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Enter Target:Source frame numbers separated by spaces, for example 1001:1012 1015:1020. Analyse applies each match only to that Target frame. Clear the matches and analyse again to restore automatic timing.");
+    EndGroup(f);
     String_knob(f, &_panelRows, "shiftloomRows");
     SetFlags(f, Knob::INVISIBLE | Knob::OUTPUT_ONLY | Knob::DO_NOT_WRITE | Knob::NO_UNDO | Knob::NO_RERENDER);
     Button(f, "shiftloomReadMapping", "Read saved mapping");
