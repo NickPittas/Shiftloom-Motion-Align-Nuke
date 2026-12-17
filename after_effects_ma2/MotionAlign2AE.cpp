@@ -587,7 +587,7 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   checkbox("Whole frames", ma2::kParamKeepWhole);
   checkbox("Follow Performance", ma2::kParamFollow, true);
   popup("Priority", "Face|Lips", ma2::kParamPriority, ma2::kPriorityFace, false, false, false, true);
-  popup("Engine", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames|FFmpeg", ma2::kParamSampling, ma2::kSamplingRifeCuda, false, false);
+  popup("Engine", "Automatic|RIFE CPU|RIFE CUDA|Whole Frames|FFmpeg|GIMM-VFI|BiM-VFI", ma2::kParamSampling, ma2::kSamplingRifeCuda, false, false);
   checkbox("Hold after frame", ma2::kParamHoldEnable);
   slider("Hold Target frame", ma2::kParamHoldFrame);
 
@@ -1000,7 +1000,7 @@ store::Edits editsOf(const Options& o) {
 bool engineOnly(const store::Manifest& m, const Options& o, bool allowSame = false) {
   if (m.kind != store::Kind::MotionAlign || o.keepWhole) return false;
   const auto fractional = [](A_long id) {
-    return id == ma2::kSamplingRifeCpu || id == ma2::kSamplingRifeCuda || id == ma2::kSamplingFfmpeg;
+    return id == ma2::kSamplingRifeCpu || id == ma2::kSamplingRifeCuda || id == ma2::kSamplingFfmpeg || id == ma2::kSamplingGimm || id == ma2::kSamplingBim;
   };
   if (!fractional(o.sampling)) return false;
   for (const auto& setting : m.snapshot.settings) {
@@ -2466,7 +2466,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   AnalyzeProgress progress(in);
   progress.pump(0, 1, true);
   const RoleTime tgNative = resolveRole(in->pica_basicP, targetLayer, "target");
-  const bool direct=opt.followPerformance && (opt.sampling==ma2::kSamplingRifeCpu || opt.sampling==ma2::kSamplingRifeCuda || opt.sampling==ma2::kSamplingFfmpeg);
+  const bool direct=opt.followPerformance && (opt.sampling==ma2::kSamplingRifeCpu || opt.sampling==ma2::kSamplingRifeCuda || opt.sampling==ma2::kSamplingFfmpeg || opt.sampling==ma2::kSamplingGimm || opt.sampling==ma2::kSamplingBim);
   RoleTime sg = resolveRole(in->pica_basicP, re.layer, "source",direct);
   if (tgNative.compItemId != sg.compItemId) refuse("the Target layer belongs to another composition");
 
@@ -2520,9 +2520,9 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     request.fastBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
   }
   request.settings.detectCuts = opt.detectCuts;
-  if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingFfmpeg)
+  if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingBim)
     refuse("Choose a supported sampling method.");
-  request.sampleFast = opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda || opt.sampling == ma2::kSamplingFfmpeg;
+  request.sampleFast = opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda || opt.sampling == ma2::kSamplingFfmpeg || opt.sampling == ma2::kSamplingGimm || opt.sampling == ma2::kSamplingBim;
   request.settings.wholeFrames = opt.sampling == ma2::kSamplingWhole ||
                                  (opt.sampling == ma2::kSamplingAuto && opt.keepWhole);
   // The mask is read only in Custom Mask (corrections D3); the engine refuses a Custom Mask without it.
@@ -2546,6 +2546,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   request.settings.performance.sampling = opt.sampling == ma2::kSamplingFfmpeg ? perf::Sampling::Ffmpeg
                                           : opt.sampling == ma2::kSamplingRifeCuda   ? perf::Sampling::RifeCuda
                                           : opt.sampling == ma2::kSamplingRifeCpu ? perf::Sampling::RifeCpu
+                                          : opt.sampling == ma2::kSamplingGimm ? perf::Sampling::Gimm
+                                          : opt.sampling == ma2::kSamplingBim ? perf::Sampling::Bim
                                                                                   : perf::Sampling::Whole;
   request.target = targetT;
   request.source = sourceT;

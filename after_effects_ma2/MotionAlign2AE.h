@@ -60,7 +60,7 @@ inline int pairSourceIndex(int i) { return kParamPairFirst + 3 * i + 2; }
 // Popup values are 1-based in After Effects.
 enum StatusValue : int { kStNotAnalysed = 1, kStAnalysed, kStRefused, kStCancelled, kStPending, kStUncertain };
 enum PriorityValue : int { kPriorityFace = 1, kPriorityLips };
-enum SamplingValue : int { kSamplingAuto = 1, kSamplingRifeCpu, kSamplingRifeCuda, kSamplingWhole, kSamplingFfmpeg };
+enum SamplingValue : int { kSamplingAuto = 1, kSamplingRifeCpu, kSamplingRifeCuda, kSamplingWhole, kSamplingFfmpeg, kSamplingGimm, kSamplingBim };
 // Analysis popup: kAnalysisSaved is the UI-only "Use saved settings" entry (older projects); the others map to the engine
 // modes by kAnalysisGeneral-based offset (General = 0 ... Custom Mask = 4). It is never stored as a mode.
 enum AnalysisValue : int { kAnalysisSaved = 1, kAnalysisGeneral, kAnalysisPeople, kAnalysisFace, kAnalysisLips, kAnalysisCustomMask };

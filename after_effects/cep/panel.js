@@ -31,7 +31,7 @@ function selectTab(index) {
   tab = index;
   document.querySelectorAll("[data-tabs]").forEach(el => el.hidden = !el.dataset.tabs.includes(String(tab)));
   document.querySelectorAll("[data-tab]").forEach(el => el.setAttribute("aria-pressed", Number(el.dataset.tab) === tab));
-  const engines = tab === 0 ? ["Automatic","RIFE CPU","RIFE CUDA","Whole frames","FFmpeg"] : ["FFmpeg","RIFE CPU","RIFE CUDA"];
+  const engines = tab === 0 ? ["Automatic","RIFE CPU","RIFE CUDA","Whole frames","FFmpeg","GIMM-VFI","BiM-VFI"] : ["FFmpeg","RIFE CPU","RIFE CUDA"];
   options("engine", engines.map((name,i) => [i+1,name]),3);
   $("cutsLabel").textContent = tab === 0 ? "Detect cuts" : "Protect cuts";
   $("title").textContent = ["Mapping","Repair markers","Timing"][tab];
