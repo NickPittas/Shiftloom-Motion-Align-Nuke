@@ -12,8 +12,11 @@ using namespace DD::Image;
 namespace mn = shiftloom::ma::nuke;
 namespace fr = shiftloom::fr;
 const char *modes[] = {"Speed", "Source frame", "Repair", nullptr};
+const char *interpolators[] = {"RIFE", "GIMM-VFI", "BiM-VFI", nullptr};
 class Retime final : public PlanarIop {
   int mode = 0, first = 1, last = 100;
+  // 0 RIFE, 1 GIMM-VFI, 2 BiM-VFI; 0 keeps scripts saved before this knob on RIFE.
+  int interpolator = 0;
   bool limit = false;
   double speed = 1, pivot = 1, source = 1, left = 0, right = 0, interpolation = -1;
   // Older scripts have no mapped-time expression. Preserve their original
@@ -43,7 +46,7 @@ public:
   const char *node_help() const override {
     return "RIFE CUDA. Animate Source frame for absolute time remapping. Speed "
            "accumulates from Pivot on new nodes. Repair interpolates between the two good "
-           "boundary frames.";
+           "boundary frames. Interpolator selects RIFE, GIMM-VFI or BiM-VFI.";
   }
   int minimum_inputs() const override { return 1; }
   int maximum_inputs() const override { return 1; }
@@ -73,6 +76,8 @@ public:
     Bool_knob(f, &limit, "useRange", "Set output range");
     Int_knob(f, &first, "first", "First");
     Int_knob(f, &last, "last", "Last");
+    Enumeration_knob(f, &interpolator, interpolators, "interpolator", "Interpolator");
+    SetFlags(f, Knob::NO_ANIMATION | Knob::EARLY_STORE);
   }
   int knob_changed(Knob *k) override {
     if (k && (k == &Knob::showPanel || k->is("mode") || k->is("useRange"))) {
@@ -170,8 +175,11 @@ public:
             px[3] = 1;
         return image;
       };
+      const fr::Model model = interpolator == 1   ? fr::Model::Gimm
+                              : interpolator == 2 ? fr::Model::Bim
+                                                  : fr::Model::Rife;
       auto picture = fr::retime(read(0, p.a), read(1, p.b), p.t,
-                                mn::retimeWorker(), cancel);
+                                mn::retimeWorker(), cancel, model);
       if (!plane.writable())
         throw std::runtime_error("Cannot allocate RIFE plane");
       const auto &b = plane.bounds();
