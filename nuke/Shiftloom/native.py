@@ -303,6 +303,8 @@ class Dock(W.QScrollArea):
             row(main, self.command("Analyze", "analyse"), self.command("Generate", "generate", "main"))
         if node.knob("generate") or node.knob("follow_performance"):
             main.addWidget(self.action("Create RIFE Retimer", self.create_retimer))
+        if self.motion and node.knob("follow_performance"):
+            main.addWidget(self.action("Reset to analysis", self.reset_retimer))
         self.status = label(wrap=True)
         main.addWidget(self.status)
         self.message = label(wrap=True)
@@ -409,6 +411,13 @@ class Dock(W.QScrollArea):
                 raise
             else:
                 nuke.Undo.end()
+
+    def reset_retimer(self):
+        self.sync()
+        node = place_retimer(self.node, True, self.view)
+        if node is None:
+            raise ValueError("Analyze first.")
+        node.showControlPanel()
 
     def choose_analysis(self, index):
         # Use saved settings (index 0) changes nothing: refresh the dock from the node and do not write knobs.
