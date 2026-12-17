@@ -5,6 +5,7 @@ const host = window.__adobe_cep__;
 const palette = ["#50dcca", "#79b4ff", "#ffb947", "#ff7587"];
 let checking = false, editing = false;
 let tab = 0, state = {}, points = [], start = 0, end = 1, locked = false;
+let kept = "";
 function message(text, error = false) {
   $("status").textContent = text;
   $("status").classList.toggle("error", error);
@@ -224,7 +225,11 @@ function render(data,action) {
   draw();
   $("sample").textContent="Read settings to load frames";
   sample(data.time,false);
-  message(data.error||data.notice||data.message||"Ready",!!data.error);
+  // A failed action's error stays until the next action or a layer change; refresh renders keep it.
+  if(data.error&&action!=="inspect"&&action!=="read")kept=data.error;
+  else if(data.layer!==lastLayer)kept="";
+  if((action==="inspect"||action==="read")&&!data.error&&!data.notice&&kept)message(kept,true);
+  else message(data.error||data.notice||data.message||"Ready",!!data.error);
   paint();
   if(data.name){
     // An effect-menu pick on the same layer reaches the status line; errors, notices and finished actions stay.
@@ -250,6 +255,7 @@ function progress(n){
 }
 function invoke(action,time){
   if(locked||seeking||pointer!==null)return;
+  if(action!=="inspect"&&action!=="read")kept="";
   if(!host)return message("Open Shiftloom in After Effects.",true);
   const input={time};
   // Identify the mapping the user actually sees, independently of JSX globals.
