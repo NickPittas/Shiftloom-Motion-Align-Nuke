@@ -432,6 +432,7 @@
         var fx=l.property("ADBE Effect Parade"),r=fx.addProperty(rt),j=r.propertyIndex;
         try{
             r(1).setValue(3);r(4).setValue(1/fd);
+            var eng=original(1).value;if(r.numProperties>=8)r(8).setValue(eng===4?2:(eng===5?3:1));
             for(i=0;i<runs.length;i++)for(var p=5;p<=6;p++){
                 var k=r(p).addKey(l.startTime+runs[i][0]*fd);
                 r(p).setValueAtKey(k,p===5?runs[i][0]-1:runs[i][1]+1);
