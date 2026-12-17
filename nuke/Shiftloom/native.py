@@ -580,7 +580,7 @@ class Dock(W.QScrollArea):
             self.rows = self.read_rows(record, active_view)
         requested = set() if self.motion else frames(n["frames"].getText())
         self.strip.colors = {
-            f: (GOLD if m == "Manual" else BLUE if m in ("Warp", "RIFE", "FFmpeg") or len(d) > 1 else SEA)
+            f: (GOLD if m == "Manual" else BLUE if m in ("Warp", "RIFE", "FFmpeg", "GIMM-VFI", "BiM-VFI") or len(d) > 1 else SEA)
             for f, (d, m, _) in self.rows.items()
         }
         for f in requested - self.rows.keys():

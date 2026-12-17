@@ -472,7 +472,7 @@ public:
             const auto& r = pin == view.pins.end() ? row : pin->second;
             const char* method = pin != view.pins.end() ? "Manual" :
                 r.method == ma::FastMethod::Direct ? "Direct" :
-                view.sampled ? (view.ffmpeg ? "FFmpeg" : "RIFE") : "Warp";
+                view.sampled ? (view.ffmpeg ? "FFmpeg" : view.backend == ma::perf::RifeBackend::Gimm ? "GIMM-VFI" : view.backend == ma::perf::RifeBackend::Bim ? "BiM-VFI" : "RIFE") : "Warp";
             rows << entry.first << ' ' << r.targetFrame << ' ' << r.donorFrame[0] << ' '
                  << (r.method == ma::FastMethod::DoubleWarp ? r.donorFrame[1] : r.donorFrame[0])
                  << ' ' << method << ' ' << r.flagged << ' ' << std::setprecision(17)

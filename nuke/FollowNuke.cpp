@@ -21,6 +21,22 @@
 
 namespace shiftloom::ma::nuke {
 namespace fs = std::filesystem;
+
+// Record tag suffix of a sampled backend; the old Ffmpeg/Cuda tags are unchanged.
+static const char *backendTagName(perf::RifeBackend b) {
+  return b == perf::RifeBackend::Ffmpeg ? "ffmpeg" : b == perf::RifeBackend::Gimm ? "gimm" : b == perf::RifeBackend::Bim ? "bim" : "cuda";
+}
+static bool backendFromTagName(const std::string &name, perf::RifeBackend &b) {
+  if (name == "ffmpeg") b = perf::RifeBackend::Ffmpeg;
+  else if (name == "cuda") b = perf::RifeBackend::Cuda;
+  else if (name == "gimm") b = perf::RifeBackend::Gimm;
+  else if (name == "bim") b = perf::RifeBackend::Bim;
+  else return false;
+  return true;
+}
+static bool sampledBackendOk(perf::RifeBackend b) {
+  return b == perf::RifeBackend::Ffmpeg || b == perf::RifeBackend::Cuda || b == perf::RifeBackend::Gimm || b == perf::RifeBackend::Bim;
+}
 using DD::Image::Iop;
 using DD::Image::Op;
 using DD::Image::Read;
@@ -463,8 +479,8 @@ void solveFollow(FollowCapture &c, HostFrameAcquirer &acq, FollowInputs inputs, 
   require(!reader.pending, "Follow did not finish recording an input.");
   c.budget();
   std::ostringstream header;
-  header << (!result.sampled ? "evaluated-clip-v2" :
-             result.samples.backend == perf::RifeBackend::Ffmpeg ? "evaluated-ffmpeg-v1" : "evaluated-cuda-v1");
+  header << (!result.sampled ? std::string("evaluated-clip-v2") :
+             std::string("evaluated-") + backendTagName(result.samples.backend) + "-v1");
   for (const auto &clip : c.clips) {
     header << " " << clip.display.first << " " << clip.display.last << " " << clip.rate.num << " " << clip.rate.den
            << " " << perf::sha256Hex(clip.file.data(), clip.file.size()) << " " << clip.bytes << " " << clip.modified;
@@ -504,8 +520,11 @@ void restoreFollow(ViewRecord &v, Rational fps) {
   std::istringstream input(v.followRecord.substr(0, pos));
   std::string tag;
   input >> tag;
-  v.ffmpeg = tag == "evaluated-ffmpeg-v1";
-  v.sampled = v.ffmpeg || tag == "evaluated-cuda-v1";
+  perf::RifeBackend tagBackend = perf::RifeBackend::Cuda;
+  v.sampled = tag.size() > 13 && tag.compare(0, 10, "evaluated-") == 0 && tag.compare(tag.size() - 3, 3, "-v1") == 0 &&
+              backendFromTagName(tag.substr(10, tag.size() - 13), tagBackend);
+  v.backend = tagBackend;
+  v.ffmpeg = v.sampled && tagBackend == perf::RifeBackend::Ffmpeg;
   v.sourceFraming = v.sampled || tag == "evaluated-clip-v2";
   require(v.sourceFraming || tag == "evaluated-clip-v1", "Unsupported Follow clip.");
   perf::Rate rates[2];
@@ -533,7 +552,7 @@ void restoreFollow(ViewRecord &v, Rational fps) {
     require(destination.is_absolute() && path.find('\0') == std::string::npos, "Invalid interpolation results directory.");
     require(destination.parent_path().filename() == "motion-align", "Invalid interpolation sample location.");
     if (!perf::parseSampledAnalysis(v.followRecord.substr(end + 1), a, error)) throw HostAcquireError(error);
-    require(a.sampled && a.samples.backend == (v.ffmpeg ? perf::RifeBackend::Ffmpeg : perf::RifeBackend::Cuda), "Invalid interpolation record.");
+    require(a.sampled && a.samples.backend == v.backend, "Invalid interpolation record.");
   } else if (!perf::parseWholeAnalysis(v.followRecord.substr(pos + 1), a, error))
     throw HostAcquireError(error);
   require(a.targetStart == v.targetFirst && a.targetFps == perf::Rate{fps.num, fps.den} && a.sourceRate == rates[1] &&
@@ -612,10 +631,10 @@ bool isEvaluatedFastRecord(const std::string &r) { return r.compare(0, 15, "eval
 std::string evaluatedFastRecord(const ViewRecord &v, const perf::Analysis &a, const std::string &destination) {
   require(a.recordVersion == 2 && !a.settings.followPerformance, "Invalid evaluated-input result.");
   require(a.sampled == !destination.empty(), "Invalid interpolation results directory.");
-  require(!a.sampled || a.samples.backend == perf::RifeBackend::Ffmpeg || a.samples.backend == perf::RifeBackend::Cuda,
+  require(!a.sampled || sampledBackendOk(a.samples.backend),
           "Invalid interpolation record.");
   std::ostringstream header;
-  header << (!a.sampled ? "evaluated-fast-v1" : a.samples.backend == perf::RifeBackend::Ffmpeg ? "evaluated-fast-ffmpeg-v1" : "evaluated-fast-cuda-v1")
+  header << (!a.sampled ? std::string("evaluated-fast-v1") : std::string("evaluated-fast-") + backendTagName(a.samples.backend) + "-v1")
          << ' ' << v.targetFirst << ' ' << v.targetLast << ' ' << v.sourceFirst << ' ' << v.sourceLast << ' '
          << a.targetFps.num << '/' << a.targetFps.den << ' ' << a.sourceRate.num << '/' << a.sourceRate.den;
   require(header.str().size() < 512, "Invalid evaluated record header.");
@@ -647,8 +666,10 @@ void restoreFast(ViewRecord &v, Rational fps) {
   std::istringstream input(v.followRecord.substr(0, pos));
   std::string tag;
   input >> tag;
-  const bool ffmpeg = tag == "evaluated-fast-ffmpeg-v1";
-  const bool sampled = ffmpeg || tag == "evaluated-fast-cuda-v1";
+  perf::RifeBackend tagBackend = perf::RifeBackend::Cuda;
+  const bool sampled = tag.size() > 18 && tag.compare(0, 15, "evaluated-fast-") == 0 && tag.compare(tag.size() - 3, 3, "-v1") == 0 &&
+                       backendFromTagName(tag.substr(15, tag.size() - 18), tagBackend);
+  const bool ffmpeg = sampled && tagBackend == perf::RifeBackend::Ffmpeg;
   require(sampled || tag == "evaluated-fast-v1", "Unsupported evaluated record.");
   std::int64_t tFirst, tLast, sFirst, sLast;
   std::string tText, sText;
@@ -672,7 +693,7 @@ void restoreFast(ViewRecord &v, Rational fps) {
   }
   if (!perf::parseFastAnalysis(v.followRecord.substr(payload), a, error)) throw HostAcquireError(error);
   require(a.recordVersion == 2 && !a.settings.followPerformance && a.sampled == sampled &&
-              (!sampled || a.samples.backend == (ffmpeg ? perf::RifeBackend::Ffmpeg : perf::RifeBackend::Cuda)),
+              (!sampled || a.samples.backend == tagBackend),
           "Invalid evaluated record.");
   require(!a.donorFrames.empty() && !a.recipes.empty(), "The evaluated result and its input ranges disagree.");
   require(a.targetStart == v.targetFirst && a.targetFps == perf::Rate{fps.num, fps.den} && a.targetFps == tRate &&
@@ -732,6 +753,7 @@ void restoreFast(ViewRecord &v, Rational fps) {
   }
   v.sampled = sampled;
   v.ffmpeg = ffmpeg;
+  v.backend = tagBackend;
   v.sourceFraming = true; // the native evaluated Source raster is delivered
   v.evaluated = true;
 }

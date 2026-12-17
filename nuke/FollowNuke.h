@@ -47,7 +47,7 @@ perf::RifeFactory siblingRifeFactory();
 #endif
 void verifyFollowMovies(const RenderJob &job);
 void restoreFollow(ViewRecord &record, Rational fps);
-// Evaluated-input (E) records: header evaluated-fast-v1 / evaluated-fast-ffmpeg-v1 / evaluated-fast-cuda-v1. No movie checks.
+// Evaluated-input (E) records: header evaluated-fast-v1 / evaluated-fast-ffmpeg-v1 / evaluated-fast-cuda-v1 / -gimm-v1 / -bim-v1. No movie checks.
 bool isEvaluatedFastRecord(const std::string &followRecord);
 // The envelope text of one view: header (+ destination line when sampled) + the v2 analysis payload.
 std::string evaluatedFastRecord(const ViewRecord &view, const perf::Analysis &analysis, const std::string &destination);

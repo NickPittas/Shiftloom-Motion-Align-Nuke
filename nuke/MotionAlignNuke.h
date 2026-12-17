@@ -23,6 +23,7 @@
 #include "engine/FastSolve.h"
 #include "engine/Proxy.h"
 #include "engine/perf/Mode.h"
+#include "engine/perf/Sampling.h"
 
 namespace shiftloom::ma::nuke {
 
@@ -280,6 +281,7 @@ struct ViewRecord {
   std::map<std::int64_t, FastRecipe> pins;
   std::string followRecord;
   bool sampled = false, ffmpeg = false, performance = false;
+  perf::RifeBackend backend = perf::RifeBackend::Cuda; // sampled backend of the record (ffmpeg mirrors Ffmpeg)
   // Set by restoreFast: the followRecord is an evaluated-input (E) envelope. It has no movie identity; its proofs are the
   // per-frame hashes and digests above, rechecked exactly as for N records.
   bool evaluated = false;

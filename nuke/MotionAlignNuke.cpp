@@ -1425,7 +1425,7 @@ std::string describeRecord(const RecordState& st) {
     if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
     if (!v.followRecord.empty()) {
       if (v.sampled) {
-        t = std::string(v.performance ? "Follow" : "Fast") + (v.ffmpeg ? " FFmpeg: " : " RIFE CUDA: ") + std::to_string(blend) +
+        t = std::string(v.performance ? "Follow" : "Fast") + (v.backend == perf::RifeBackend::Ffmpeg ? " FFmpeg: " : v.backend == perf::RifeBackend::Gimm ? " GIMM-VFI: " : v.backend == perf::RifeBackend::Bim ? " BiM-VFI: " : " RIFE CUDA: ") + std::to_string(blend) +
             " interpolated, " + std::to_string(direct) + " direct, " + std::to_string(rc.size()) + " Target / " +
             std::to_string(v.sourceHash.size()) + " Source frames";
         if (!v.pins.empty()) t += "; manual matches " + std::to_string(v.pins.size());
