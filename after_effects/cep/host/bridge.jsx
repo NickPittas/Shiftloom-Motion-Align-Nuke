@@ -72,8 +72,16 @@
         state.start=Math.max(0,l.inPoint);
         state.end=Math.max(state.start+c.frameDuration,Math.min(l.outPoint,c.duration)-c.frameDuration);
     }
+    // Motion Align 2 manual-match pairs: pair parameter n (0..23) = enable, Target frame, Source frame of pair k=floor(n/3).
+    // The pairs sit in the topic group at index 20. If ExtendScript exposes them nested under that group, use the group's
+    // children (1..24); otherwise they are flat siblings at 21..44.
+    function pairProp(fx,n){
+        var g=fx.property(20);
+        if(g.propertyType!==PropertyType.PROPERTY||g.numProperties>0)return g.property(n+1);
+        return fx.property(21+n);
+    }
     function settings(l,f){
-        var a=state.tab===0, i, c=l.containingComp;
+        var a=state.tab===0, i, k, c=l.containingComp;
         state.engine=f(a?9:1).value;state.cuts=!!f(a?5:7).value;
         if(!a){markers(l);return;}
         state.targets=[];state.target=0;state.pins=[];
@@ -82,20 +90,20 @@
             state.targets.push([x.id,i+". "+x.name]);if(i===f(1).value)state.target=x.id;
         }
         state.whole=!!f(6).value;
-        state.hold=!!f(34).value;state.at=f(35).value;
-        for(i=10;i<34;i+=3)if(f(i).value)state.pins.push([f(i+1).value,f(i+2).value]);
+        state.hold=!!f(10).value;state.at=f(11).value;
+        for(k=0;k<8;k++)if(pairProp(f,3*k).value)state.pins.push([pairProp(f,3*k+1).value,pairProp(f,3*k+2).value]);
         // Analysis readback (T14d). Raw 1 is "Use saved settings": it stays selectable only while the analysis-set flag
-        // (42) is off. Once the flag is on, the saved entry shows the mode the effect derives for it.
-        state.analysisSet=!!f(42).value;state.analysis=f(39).value;state.savedLabel="";
+        // (19) is off. Once the flag is on, the saved entry shows the mode the effect derives for it.
+        state.analysisSet=!!f(19).value;state.analysis=f(16).value;state.savedLabel="";
         if(state.analysis===1){
             var followOn=!!f(7).value,lipsOn=f(8).value===2;
             state.savedLabel=followOn?(lipsOn?"Lips":"Face"):"General";
             if(state.analysisSet)state.analysis=followOn?(lipsOn?5:4):2;
         }
-        state.maskChannel=f(41).value;state.maskLayer=0;state.maskLayers=[];
+        state.maskChannel=f(18).value;state.maskLayer=0;state.maskLayers=[];
         for(i=1;i<=c.numLayers;i++){
             var y=c.layer(i);if(y.id===l.id)continue;
-            state.maskLayers.push([y.id,i+". "+y.name]);if(i===f(40).value)state.maskLayer=y.id;
+            state.maskLayers.push([y.id,i+". "+y.name]);if(i===f(17).value)state.maskLayer=y.id;
         }
     }
     function markers(l){
@@ -120,7 +128,7 @@
         return x.index;
     }
     // Analysis values are the popup numbers: 1 Use saved settings, 2 General, 3 People, 4 Face, 5 Lips, 6 Custom Mask.
-    // The dock never writes the Analysis, mask or hold streams (7, 8, 34, 35, 39-42). Analyse, Render timing and Apply
+    // The dock never writes the Analysis, mask or hold streams (7, 8, 10, 11, 16-19). Analyse, Render timing and Apply
     // send the wanted values to the native action, which writes them. Mask fields travel only for Custom Mask (else -1);
     // maskStage is -1 because the dock cannot read the layer-parameter stage. Hold fields matter only in Face or Lips.
     function wanted(l){
@@ -402,15 +410,15 @@
 
     }
     function pin(l,remove){
-        var f=effect(l,ma),t=integer(input.pinTarget),s=remove?0:integer(input.pinSource),slot=0;
+        var f=effect(l,ma),t=integer(input.pinTarget),s=remove?0:integer(input.pinSource),slot=-1,k;
         if(t<0||s<0)throw Error("Use non-negative frame numbers.");
-        for(var i=10;i<34;i+=3){
-            if(f(i).value&&f(i+1).value===t){slot=i;break;}
-            if(!f(i).value&&!slot&&!remove)slot=i;
+        for(k=0;k<8;k++){
+            if(pairProp(f,3*k).value&&pairProp(f,3*k+1).value===t){slot=k;break;}
+            if(!pairProp(f,3*k).value&&slot<0&&!remove)slot=k;
         }
-        if(!slot)throw Error(remove?"No matching Target frame.":"All eight matches are in use.");
-        if(!remove){f(slot+1).setValue(t);f(slot+2).setValue(s);}
-        f(slot).setValue(remove?0:1);state.message="Run Analyse to apply matches.";
+        if(slot<0)throw Error(remove?"No matching Target frame.":"All eight matches are in use.");
+        if(!remove){pairProp(f,3*slot+1).setValue(t);pairProp(f,3*slot+2).setValue(s);}
+        pairProp(f,3*slot).setValue(remove?0:1);state.message="Run Analyse to apply matches.";
     }
     function exportRepairs(l){
         var original=effect(l,fr),idx=original.propertyIndex,markers=l.property("ADBE Marker"),fd=l.containingComp.frameDuration;
