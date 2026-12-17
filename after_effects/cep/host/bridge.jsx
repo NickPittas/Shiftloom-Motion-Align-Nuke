@@ -36,33 +36,66 @@
         for(var i=1;i<=group.numProperties;i++)if(group(i).matchName===name){
             if(found)throw Error("Select a layer with one "+name+" effect.");found=group(i);
         }
-        if(!found&&create){
-            found=group.addProperty(name);
-            // Zero is a saved choice to follow the comp rate, not an unset value.
-            if(name===rt&&l.source.frameDuration>0)found(4).setValue(1/l.source.frameDuration);
-        }
+        if(!found&&create)found=group.addProperty(name);
         if(!found&&!optional)throw Error("Use Add / Connect to apply "+name+".");
         return found;
     }
-
-    // A user-initiated read can restore selection after AE drops focus.
-    // Background inspection and render commands must never choose a layer.
-    function recoverSelection(tab){
-        var c=app.project.activeItem;
-        if(!(c instanceof CompItem)||c.selectedLayers.length)return;
-        var match=[ma,fr,rt][tab],candidate=null;
-        for(var i=1;i<=c.numLayers;i++){
-            var l=c.layer(i);
-            if(!l.source||!l.hasVideo||!l.property("ADBE Effect Parade"))continue;
-            if(!effect(l,match,false,true))continue;
-            if(candidate)throw Error("Multiple layers use "+match+". Select one Source layer.");
-            candidate=l;
+    // The Retimer the plug-ins make carries this instance name. A Retimer added by hand keeps AE's default name, is an
+    // extra effect, and is never adopted, moved, keyed, enabled or disabled by the plug-ins or the panel.
+    var ownName="RIFE Retimer (Shiftloom)";
+    function scan(l,name){
+        var g=l.property("ADBE Effect Parade"),a=[],i;
+        for(i=1;i<=g.numProperties;i++)if(g(i).matchName===name)a.push(g(i));
+        return a;
+    }
+    // The plug-in-made Retimer; created and named when create is set. Never throws on several Retimers.
+    function retimerOf(l,create){
+        var all=scan(l,rt),i;
+        for(i=0;i<all.length;i++)if(all[i].name===ownName)return all[i];
+        if(!create)return null;
+        var r=l.property("ADBE Effect Parade").addProperty(rt);
+        r.name=ownName;
+        // Zero is a saved choice to follow the comp rate, not an unset value.
+        if(l.source&&l.source.frameDuration>0)r(4).setValue(1/l.source.frameDuration);
+        return r;
+    }
+    // The Retimer the panel shows: the plug-in-made one, else the only Retimer on a layer without Motion Align 2.
+    function shownRetimer(l){
+        var own=retimerOf(l,false);
+        if(own)return own;
+        var all=scan(l,rt);
+        return all.length===1&&!scan(l,ma).length?all[0]:null;
+    }
+    function needRetimer(l){
+        var r=shownRetimer(l);
+        if(!r)throw Error("Use Add / Connect to apply "+rt+".");
+        return r;
+    }
+    function pick(l,tab,create,optional){
+        if(tab===2){
+            var r=shownRetimer(l);
+            if(!r&&create)r=retimerOf(l,true);
+            if(!r&&!optional)throw Error("Use Add / Connect to apply "+rt+".");
+            return r;
         }
-        if(!candidate)return;
-        if(candidate.locked)throw Error("Unlock "+candidate.name+" to select it.");
-        candidate.selected=true;
-        if(c.selectedLayers.length!==1||c.selectedLayers[0].id!==candidate.id)
-            throw Error("Select "+candidate.name+" in the timeline.");
+        return effect(l,tab===0?ma:fr,create,optional);
+    }
+    function has(a,x){for(var i=0;i<a.length;i++)if(a[i]===x)return true;return false;}
+    // Which Shiftloom effects the selected layer has, by effect name.
+    function present(l){
+        var a=[];
+        if(effect(l,ma,false,true))a.push(ma);
+        if(effect(l,fr,false,true))a.push(fr);
+        if(shownRetimer(l))a.push(rt);
+        return a;
+    }
+    function syncRetimer(l){
+        var r=shownRetimer(l);
+        state.retimer=false;state.retimerOwn=false;
+        if(r&&r.numProperties>=8){
+            state.retimer=true;state.retimerOwn=!!retimerOf(l,false);
+            state.interp=r(8).value;
+        }
     }
 
     function snapshot(l){
@@ -166,7 +199,7 @@
     }
     function owner(){
         var l=selected();
-        if(!job||l.id!==job.layer||l.containingComp.id!==job.comp)throw Error("Layer selection changed. Read settings again.");
+        if(!job||l.id!==job.layer||l.containingComp.id!==job.comp)throw Error("Selection changed. Try again.");
         return l;
     }
     // No effect calls or frame reads here. A completed native action changes
@@ -182,7 +215,7 @@
             if(!job||job.started)return "";
             try{
                 var current=effect(owner(),job.match);
-                if(current.propertyIndex!==job.index)throw Error("Effect order changed. Read settings again.");
+                if(current.propertyIndex!==job.index)throw Error("Selection changed. Try again.");
             }catch(e){return "error:"+e.toString();}
             job.started=true;
             var fields=[job.id,job.comp,job.layer,job.index,job.target];
@@ -226,8 +259,9 @@
                 if(error)throw Error(error);
                 // A cancelled job still re-reads settings: the dock values were already applied to the effect.
                 var l=owner();
-                if(!job.cancelled && job.id===3){state.tab=2;readTiming(l,effect(l,rt));}
+                if(!job.cancelled && job.id===3){state.tab=2;readTiming(l,needRetimer(l));}
                 else if(job.id===10||job.id===2){var fx=effect(l,ma);if(fx)settings(l,fx);}
+                if(job.id===2||job.id===3||job.id===11)syncRetimer(l);
                 state.message=job.result||(job.id===3?"Retimer created":job.id===11?"Retimer reset to analysis":"Ready");
             }catch(e){
                 state.error=e.toString();
@@ -241,7 +275,7 @@
             try{
                 var l=selected(),c=l.containingComp;
                 if(job||l.id!==layer||c.id!==comp||state.layer!==layer||state.comp!==comp)
-                    throw Error("Selection changed. Read settings again.");
+                    throw Error("Selection changed. Try again.");
                 c.time=Math.max(0,Math.min(c.duration-c.frameDuration,Math.round(time/c.frameDuration)*c.frameDuration));
                 state.time=c.time;
                 return String(c.time);
@@ -250,26 +284,34 @@
         call:function(action,tab,data){
             if(job)return encode(state);
             input=data;
-            var undo=false;
+            var undo=false,prevLayer=state.layer;
             try{
                 var inspect=action==="inspect";
-                if(action==="read")recoverSelection(tab);
-                if(inspect)action="read";
-                var read=action==="read"||action==="connect";
+                var read=inspect||action==="connect";
                 if(read)state={tab:tab,rows:[],stamp:stamp()};
                 if(inspect){
                     var comp=app.project.activeItem;
                     if(!(comp instanceof CompItem)||comp.selectedLayers.length!==1){
-                        state.message="Select a footage layer, or use Read settings to select the only matching layer.";
+                        state.message="Select one footage layer.";
                         return encode(state);
                     }
                 }
                 var l=selected();
                 if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
-                    throw Error("Selection changed. Read settings for this layer.");
+                    throw Error("Selection changed. Try again.");
                 snapshot(l);state.error="";state.message="";state.notice="";state.applied=false;
-                if(action!=="read"){app.beginUndoGroup("Shiftloom");undo=true;}
-                var f=effect(l,[ma,fr,rt][tab],action==="connect",inspect);
+                if(!inspect){app.beginUndoGroup("Shiftloom");undo=true;}
+                if(inspect){
+                    // A layer new to the panel opens on a tab whose effect is on it; tab clicks on the same layer stay put.
+                    state.present=present(l);
+                    var names=[ma,fr,rt];
+                    if(prevLayer!==l.id&&state.present.length&&!has(state.present,names[tab])){
+                        for(var q=0;q<3;q++)if(has(state.present,names[q])){tab=q;break;}
+                        state.tab=tab;
+                    }
+                }
+                var f=pick(l,tab,action==="connect",inspect);
+                if(read)syncRetimer(l);
                 if(!f){state.message="Click Add / Connect to apply "+[ma,fr,rt][tab]+".";return encode(state);}
                 if(read){
                     if(tab===2)readTiming(l,f);
@@ -393,7 +435,7 @@
         state.message="Created "+runs.length+" repair spans.";state.tab=2;readTiming(l,fx(idx));
     }
     function writeTiming(l,index,value){
-        var r=effect(l,rt),t=l.containingComp.time;
+        var r=needRetimer(l),t=l.containingComp.time;
         if(t<l.inPoint||t>=l.outPoint)throw Error("Move the playhead inside the layer.");
         if(r(index).expressionEnabled)throw Error("Disable the expression first.");
         if(index===3||r(index).numKeys)r(index).setValueAtTime(t,value);
@@ -401,14 +443,14 @@
         r(1).setValue(index-1);readTiming(l,r);
     }
     function setFPS(l){
-        var r=effect(l,rt),v=input.value;
+        var r=needRetimer(l),v=input.value;
         if(v<0||v>1000)throw Error("Use 0 for comp rate or enter a positive fps up to 1000.");
         if(r(4).expressionEnabled)throw Error("Disable the rate expression first.");
         if(r(4).numKeys)r(4).setValueAtTime(l.containingComp.time,v);else r(4).setValue(v);
         readTiming(l,r);
     }
     function setSpan(l){
-        var a=integer(input.left),b=integer(input.right),r=effect(l,rt),fps=r(4).value||l.containingComp.frameRate;
+        var a=integer(input.left),b=integer(input.right),r=needRetimer(l),fps=r(4).value||l.containingComp.frameRate;
         if(l.timeRemapEnabled||l.stretch!==100||a<0||b<=a+1||b>=l.source.duration*fps-0.000001)
             throw Error("Choose two good Source frames surrounding the damage.");
         var t=l.startTime+(a+1)/fps,c=l.containingComp;
@@ -484,7 +526,7 @@
         state.message="Source rate "+(r(4).value||c.frameRate).toFixed(3)+" fps"+(r(4).value?"":" (comp)");
     }
     function removeKey(l){
-        var r=effect(l,rt),p=r(3),t=l.containingComp.time,k=p.numKeys?p.nearestKeyIndex(t):0;
+        var r=needRetimer(l),p=r(3),t=l.containingComp.time,k=p.numKeys?p.nearestKeyIndex(t):0;
         if(!k||Math.abs(p.keyTime(k)-t)>0.000001)throw Error("No Source key on this frame.");
         p.removeKey(k);readTiming(l,r);
     }
