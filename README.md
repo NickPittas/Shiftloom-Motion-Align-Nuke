@@ -1,52 +1,31 @@
 # Shiftloom Motion Align & Frame Repair
 
-Two OpenFX nodes for Nuke 17.1 that work on the timing of a shot.
+**Motion Align** retimes generated footage to match the movement in an original shot. The generated clip is the Source. The original is the Target.
 
-- **Motion Align** retimes generated footage to match the original shot. Use it when an action happens too early or too late in the generated version.
-- **Frame Repair** finds repeated frames and rebuilds the frames you choose from surrounding footage. Use it when a shot briefly freezes or skips.
+**Frame Repair** finds repeated frames and rebuilds selected frames from surrounding footage. Review the selection before generating to keep intentional holds.
 
-## Install or update on Linux
+## Nuke 17.1
 
-1. Get `Shiftloom-Nuke-Linux.run` from **Releases**. It contains both nodes for Linux x86-64.
-2. Let any jobs finish, save your work and close Nuke.
-3. Open a terminal in the folder containing the installer and run the command below. Enter your Linux password if prompted.
+The OpenFX builds are retired after reports of freezes and repeated errors during playback. Avoid using them in working projects. The [native Linux installer](docs/INSTALL.md) includes Motion Align, Frame Repair, RIFE Retimer and the Shiftloom dock.
 
-   ```bash
-   bash Shiftloom-Nuke-Linux.run
-   ```
+If you installed an earlier version, follow the removal guide for [Linux](docs/INSTALL.md) or [Windows](docs/INSTALL-Nuke-Windows.md). Keep your original scripts and saved results.
 
-4. Reopen Nuke. Hover over the Node Graph, press **Tab** and type **Shiftloom**. Both nodes also appear in the **Shiftloom** toolbar group.
+## After Effects on Windows
 
-Use the same command for updates. It replaces both installed bundles without keeping backups. You don’t need to edit `init.py` or `menu.py`.
+The [Windows installer for After Effects 2026](docs/INSTALL-AE-2026.md) includes Motion Align 2, Frame Repair, RIFE Retimer, the Shiftloom panel, Face and RIFE CUDA. The [earlier Motion Align guide](docs/INSTALL-AE.md) covers the original single effect.
 
-## Motion Align
+## Releases
 
-1. Add `ShiftloomMotionAlign` and double-click it to open Properties.
-2. Connect the **generated clip** to **Source** and the **original shot** to **Target**.
-3. For a first pass, enable **Keep whole Source frames**. Leave **Detect cuts** and **Follow Performance** off.
-4. Click **Analyse**. You can track or cancel the job in Nuke’s **Progress** panel.
-5. When **Status** says **Result ready**, connect the node to the Viewer and compare the timing with Target.
+Published packages belong in **Releases**. Check the host, platform and version there before installing. Older OpenFX packages are affected by the warning above.
 
-**Keep whole Source frames** uses existing frames without warping them. For facial or lip timing, enable **Follow Performance**. This unlocks **Priority**, **Sampling**, **Pairs** and **Hold after frame**.
+## Optional plug-in runtimes
 
-## Frame Repair
+The development package runs independently of the Shiftloom editor. It never starts the editor or connects to an editor service. The Linux installer bundles its own Face and RIFE CUDA runtimes. The following setup is for the Windows After Effects development effects.
 
-1. Add `ShiftloomFrameRepair` and connect the clip to **Source**.
-2. Click **Analyse**. Review the repeated frames it adds to the editable **Frames** list.
-3. Remove any intentional holds. You can also enter individual frames or ranges yourself, for example `32, 48-50`.
-4. Choose **FFmpeg** under **Engine** and click **Generate**. Check **Status**, then scrub through the repaired frames in the Viewer.
+From the staged AfterEffects directory, use a separate 64-bit CPython 3.12.9 installation. Run `python -I runtime/setup.py face` for Follow Performance or `python -I runtime/setup.py rife` to stage the RIFE model and dependencies. These explicit setup commands download files. Neither runs when loading a plug-in or rendering. Keep the interpreter installed for the private virtual environments.
 
-Only the listed frames are candidates for repair. Other frames pass through unchanged.
+The default location is `%LOCALAPPDATA%/ShiftloomPlugins/runtime` on Windows and `$XDG_DATA_HOME/ShiftloomPlugins/runtime` on Linux (defaulting to `~/.local/share/ShiftloomPlugins/runtime`). An absolute `SHIFTLOOM_PLUGIN_RUNTIME` overrides it for both setup and host processes. Use a new directory for a fresh installation. Setup refuses to overwrite an existing runtime.
 
-## Requirements and saved results
+RIFE also needs a measured, approved `rife-profiles/cpu.json` or `rife-profiles/cuda.json` in that directory for the packaged worker and runtime. Setup does not create or copy qualification records. Without a matching record the selected backend remains unavailable. The development builds still require clean-machine provisioning and in-host verification.
 
-- Work at full resolution in a single view.
-- **FFmpeg** needs the `minterpolate` filter and must be on Nuke’s `PATH`.
-- **Follow Performance** needs Shiftloom’s face runtime. **RIFE CPU** and **RIFE CUDA** need the corresponding RIFE setup. These optional runtimes are separate from the plug-ins.
-- Keep the **Results folder** with your project when moving a script. The nodes use files in that folder to render saved results.
-
-## Guides
-
-- [Linux setup, troubleshooting and removal](docs/INSTALL.md)
-- [Nuke on Windows](docs/INSTALL-Nuke-Windows.md)
-- [Motion Align for After Effects on Windows](docs/INSTALL-AE.md)
+New saved effects use the per-user `ShiftloomPlugins/results` directory under the same OS data location. Changing the runtime directory has no effect on saved results. Existing projects continue to read the exact directory stored with each generation. No files are moved or deleted.

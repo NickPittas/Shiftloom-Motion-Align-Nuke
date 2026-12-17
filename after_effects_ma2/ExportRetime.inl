@@ -1,0 +1,94 @@
+// The only substituted script values are integers or finite numbers from the
+// saved mapping.
+void exportRetime(PF_InData *in, const UiIdentity &ui) {
+  if (!ui.valid)
+    refuse("Open Motion Align's Effect Controls first.");
+  auto text = stateTextForDraw(in);
+  if (text.empty())
+    refuse("Analyze before creating a retimer.");
+  auto manifest = store::parseManifest(text);
+  std::ostringstream times, values;
+  times.imbue(std::locale::classic());
+  values.imbue(std::locale::classic());
+  times.precision(17);
+  values.precision(17);
+  Q duration{};
+  int count = 0;
+  for (auto &rec : manifest.snapshot.outputs) {
+    Q start{}, end{};
+    ma::FrameMeta meta{};
+    std::vector<DonorPlan> donors;
+    parseRecipe(rec, start, end, meta, donors);
+    if (donors.empty() || donors.size() > 2 || start.d <= 0 ||
+        donors.front().frameDuration.n <= 0)
+      refuse("Damaged timing record.");
+    double fraction = 0;
+    if (donors.size() == 2) {
+      std::string recipe(rec.recipe.begin(), rec.recipe.end());
+      auto pos = recipe.find("\nfraction=");
+      if (pos == std::string::npos)
+        refuse("Analyze again to save exact timing for export.");
+      fraction = std::stod(recipe.substr(pos + 10));
+      if (!(fraction >= 0 && fraction <= 1))
+        refuse("Invalid saved Source fraction.");
+    }
+    duration = donors.front().frameDuration;
+    if (count++) {
+      times << ',';
+      values << ',';
+    }
+    times << double(start.n) / start.d;
+    values << double(donors.front().ordinal) * (1 - fraction) +
+                  double(donors.back().ordinal) * fraction;
+  }
+  if (!count)
+    refuse("No saved timing.");
+  SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite,
+                                    kAEGPUtilitySuiteVersion6);
+  SuiteRef<AEGP_EffectSuite5> effects(in->pica_basicP, kAEGPEffectSuite,
+                                      kAEGPEffectSuiteVersion5);
+  SuiteRef<AEGP_MemorySuite1> memory(in->pica_basicP, kAEGPMemorySuite,
+                                     kAEGPMemorySuiteVersion1);
+  if (!util || !effects || !memory)
+    refuse("Missing AE scripting services");
+  auto re = reacquire(in->pica_basicP, ui);
+  effects->AEGP_DisposeEffect(re.effect);
+  std::ostringstream js;
+  js.imbue(std::locale::classic());
+  js << "(function(){var l=app.project.layerByID(" << ui.layerId
+     << "),idx=" << re.index + 1 << ",comp=" << ui.compItemId << ";"
+     << "var t=[" << times.str() << "],v=[" << values.str()
+     << "],rate=" << duration.d << "/" << duration.n << ";"
+     << R"JS(
+ if(!l||l.containingComp.id!==comp||l.locked)throw Error("Check the Source layer");
+ var fx=l.property("ADBE Effect Parade"),name="Shiftloom RIFE Retimer";
+ if(fx(idx).matchName!=="Shiftloom Motion Align 2"||!fx.canAddProperty(name))throw Error("Missing RIFE Retimer");
+ app.beginUndoGroup("Create RIFE Retimer");
+ var added=0;
+ try{
+  var r=fx.addProperty(name);added=r.propertyIndex;
+  r(1).setValue(2);r(4).setValue(rate);r(3).setValuesAtTimes(t,v);
+  if(r(3).numKeys!==t.length)throw Error("Incomplete Source timing");
+  var timing=r(3),linear=KeyframeInterpolationType.LINEAR;
+  for(var k=1;k<=timing.numKeys;k++)timing.setInterpolationTypeAtKey(k,linear,linear);
+  r.moveTo(idx);added=idx;
+  fx(idx+1).enabled=false;
+ }catch(e){if(added)fx(added).remove();throw e;}finally{app.endUndoGroup();}
+ return "OK";})()
+)JS";
+  AEGP_MemHandle err = nullptr;
+  auto code = util->AEGP_ExecuteScript(g_pluginId, js.str().c_str(), FALSE,
+                                       nullptr, &err);
+  bool failed = code != A_Err_NONE;
+  if (err) {
+    AEGP_MemSize size = 0;
+    failed = failed ||
+             memory->AEGP_GetMemHandleSize(err, &size) != A_Err_NONE ||
+             size > 1;
+  }
+  if (err)
+    memory->AEGP_FreeMemHandle(err);
+  if (failed)
+    refuse("AE could not create the retimer. Check the installed effect and "
+           "unlock Source.");
+}

@@ -208,6 +208,7 @@ struct FastTimes {  // seconds, monotonic (steady clock)
 enum class FastTimingTier : std::uint8_t { NotRun = 0, Accepted = 1, Timed = 2, Approximate = 3, Interpolated = 4, OpenEnd = 5, Unsupported = 6 };
 
 struct FastTiming {
+  double fractionalPhase = -1.0;  // Unrounded interpolation between adjacent donors, when safe.
   FastTimingTier tier = FastTimingTier::NotRun;
   bool guided = false;  // this Target frame's mask plane was guided (a guide actually steered its timing search)
   // Derived convenience: tier is not Accepted/Timed, the frame is not the first of its paired Target shot, and its effective Source phase
@@ -224,6 +225,7 @@ struct FastSolveResult {
   std::vector<FastRecipe> recipes;           // one per Target ordinal (only on Ok)
   // One per Target ordinal (only on Ok, only when the timing stage ran; empty otherwise, also after parseFastRecipe: not serialized).
   std::vector<FastTiming> timing;
+  std::vector<std::uint8_t> sourceVeto;  // Live solver only. A set bit forbids sampling across the preceding cut.
   std::vector<double> sourceExposure;        // fitted fractional Target position per Source frame (only on Ok)
   std::vector<ShotSpan> targetShots, sourceShots;  // statistic > 20
   FastCounters counters;

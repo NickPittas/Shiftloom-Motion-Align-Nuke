@@ -1,0 +1,507 @@
+"""Docked controls for the native Shiftloom nodes. All edits live on the node."""
+
+import nuke
+from nukescripts import panels
+from .widgets import C, W, Qt, STYLE, SEA, BLUE, GOLD, ROSE, Strip, button, card, number, row
+from .results import Snapshot, frames, groups, pairs, span
+
+PANEL_ID = "com.shiftloom.native.controls"
+MOTION = "ShiftloomMotionAlign"
+REPAIR = "ShiftloomFrameRepairNDK"
+_requested = None
+_panel = None
+
+
+def open_panel(node):
+    global _requested, _panel
+    _requested = node
+    pane = nuke.getPaneFor(PANEL_ID) or nuke.getPaneFor("Properties.1")
+    if _panel is None:
+        _panel = panels.registerWidgetAsPanel(
+            "__import__('shiftloom_native.native', fromlist=['Dock']).Dock",
+            "Shiftloom", PANEL_ID, True)
+    _panel.addToPane(pane)
+
+
+def playhead():
+    frame = nuke.root().knob("frame")
+    return int(frame.value()) if frame is not None else nuke.frame()
+
+
+def label(text="", name="", wrap=False):
+    w = W.QLabel(text)
+    w.setObjectName(name)
+    w.setTextFormat(Qt.PlainText)
+    w.setWordWrap(wrap)
+    if wrap:
+        w.setMinimumWidth(1)
+    return w
+
+
+class Dock(W.QScrollArea):
+    def __init__(self):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setMinimumSize(300, 360)
+        self.setFrameShape(W.QFrame.NoFrame)
+        self.node = None
+        self.busy = False
+        self.timer = C.QTimer(self)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start(350)
+        self.setWidget(label("Select a Motion Align or Frame Repair node."))
+        C.QTimer.singleShot(0, self.refresh)
+
+    def refresh(self):
+        global _requested
+        if self.busy or (self.node is not None and not self.isVisible()):
+            return
+        try:
+            selected = [n for n in nuke.selectedNodes() if n.Class() in (MOTION, REPAIR)]
+            node = _requested or (selected[0] if len(selected) == 1 else self.node)
+            _requested = None
+            if node is None:
+                return
+            if node != self.node:
+                self.build(node)
+            self.sync()
+        except Exception as error:
+            if isinstance(self.widget(), W.QLabel):
+                self.widget().setText(str(error))
+            if hasattr(self, "message"):
+                self.message.show()
+                self.message.setText(str(error))
+            try:
+                self.node.name()
+            except (ValueError, RuntimeError, ReferenceError, AttributeError):
+                self.node = None
+                self.widget().setEnabled(False)
+
+    def invoke(self, action):
+        if self.busy:
+            return
+        self.busy = True
+        self.message.clear()
+        self.message.hide()
+        try:
+            action()
+            self.sync()
+        except Exception as error:
+            self.message.show()
+            self.message.setText(str(error))
+        finally:
+            self.busy = False
+
+    def action(self, title, action, style=""):
+        return button(title, lambda: self.invoke(action), style)
+
+    def command(self, title, key, style=""):
+        b = self.action(title, lambda: self.node[key].execute(), style)
+        b.setVisible(self.node.knob(key) is not None)
+        return b
+
+    def write(self, key, value):
+        k = self.node[key]
+        if k.value() != value:
+            k.setValue(value)
+
+    def control(self, key, title):
+        owner = self.node
+        k = owner.knob(key)
+        if k is None:
+            return None
+        if k.Class() == "Enumeration_Knob":
+            w = W.QComboBox()
+            w.addItems(k.values())
+            w.textActivated.connect(lambda value: self.invoke(lambda: self.write(key, value)))
+        elif k.Class() == "Boolean_Knob":
+            w = W.QCheckBox(title)
+            w.clicked.connect(lambda value: self.invoke(lambda: self.write(key, value)))
+        elif key in ("hold_frame", "rangeStart", "rangeEnd"):
+            w = number(-2147483648, 2147483647, 1, title)
+            w.editingFinished.connect(lambda: owner == self.node and self.invoke(lambda: self.write(key, w.value())))
+        else:
+            w = W.QLineEdit()
+            w.setPlaceholderText(title)
+            w.editingFinished.connect(lambda: owner == self.node and w.isModified() and self.invoke(lambda: self.write(key, w.text())))
+        w.setAccessibleName(title)
+        w.setToolTip(k.tooltip())
+        self.controls[key] = w
+        return w
+
+    def build(self, node):
+        self.node = node
+        self.motion = node.Class() == MOTION
+        self.controls = {}
+        self.record = None
+        self.view = None
+        self.source = None
+        self.rows = {}
+        body = W.QWidget()
+        body.setObjectName("loom")
+        body.setStyleSheet(STYLE + """
+#loom QSpinBox:disabled {color:#82919b;border:1px solid #303a41}
+#loom QCheckBox::indicator {width:12px;height:12px;border:1px solid #536474;background:#141c21;border-radius:3px}
+#loom QCheckBox::indicator:checked {background:#47daca;border-color:#47daca}
+""")
+        layout = W.QVBoxLayout(body)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(7)
+        self.name = label(wrap=True)
+        row(layout, label("Motion Align" if self.motion else "Frame Repair", "heading"), None, self.name)
+        main = card(layout)
+        engine = self.control("engine", "Engine")
+        if self.motion:
+            form = W.QGridLayout()
+            form.setHorizontalSpacing(12)
+            form.setVerticalSpacing(8)
+            form.setColumnStretch(1, 1)
+            main.addLayout(form)
+            if engine:
+                form.addWidget(label("Engine"), 0, 0)
+                form.addWidget(engine, 0, 1)
+
+            options = W.QHBoxLayout()
+            options.addWidget(self.control("detect_cuts", "Detect cuts"))
+            options.addStretch()
+            options.addWidget(self.control("whole_frames", "Whole frames"))
+            self.analysis = None
+            self.mask_channel = None
+            output_row = 4
+            if node.knob("analysis"):
+                # Analysis mode (T13e). The legacy follow/priority knobs stay in the script but are not shown.
+                output_row = 5
+                self.analysis = W.QComboBox()
+                self.analysis.addItems(node["analysis"].values())
+                self.analysis.setAccessibleName("Analysis")
+                self.analysis.setToolTip(node["analysis"].tooltip())
+                self.analysis.activated.connect(lambda index: self.invoke(lambda: self.choose_analysis(index)))
+                self.analysis_active = label()
+                selector = W.QHBoxLayout()
+                selector.addWidget(self.analysis, 1)
+                selector.addWidget(self.analysis_active)
+                form.addWidget(label("Analysis"), 2, 0)
+                form.addLayout(selector, 2, 1)
+                self.mask_channel = self.control("mask_channel", "Mask channel")
+                if self.mask_channel is not None:
+                    self.mask_label = label("Mask channel")
+                    form.addWidget(self.mask_label, 3, 0)
+                    form.addWidget(self.mask_channel, 3, 1)
+                form.addWidget(self.control("hold_enabled", "Hold after"), 4, 0)
+                form.addWidget(self.control("hold_frame", "Target frame"), 4, 1, Qt.AlignLeft)
+            else:
+                follow = self.control("follow_performance", "Follow performance")
+                if follow:
+                    options.addStretch()
+                    options.addWidget(follow)
+                if node.knob("priority"):
+                    self.priority_label = label("Follow priority")
+                    form.addWidget(self.priority_label, 2, 0)
+                    form.addWidget(self.control("priority", "Follow priority"), 2, 1)
+                    form.addWidget(self.control("hold_enabled", "Hold after"), 3, 0)
+                    form.addWidget(self.control("hold_frame", "Target frame"), 3, 1, Qt.AlignLeft)
+            form.addLayout(options, 1, 0, 1, 2)
+
+            form.addWidget(label("Output range"), output_row, 0)
+            output = W.QHBoxLayout()
+            output.addWidget(self.control("shiftloomRange", "Output range"), 1)
+            output.addWidget(self.control("rangeStart", "Output start"))
+            output.addWidget(self.control("rangeEnd", "Output end"))
+            form.addLayout(output, output_row, 1)
+            main.addWidget(self.command("Analyze", "analyze", "main"))
+        else:
+            row(main, "Engine", engine, None, self.control("protectCuts", "Protect cuts"))
+            row(main, self.command("Analyze", "analyse"), self.command("Generate", "generate", "main"))
+        if node.knob("generate") or node.knob("follow_performance"):
+            main.addWidget(self.action("Create RIFE Retimer", self.create_retimer))
+        self.status = label(wrap=True)
+        main.addWidget(self.status)
+        self.message = label(wrap=True)
+        self.message.hide()
+        self.message.setStyleSheet("color:" + ROSE)
+        layout.addWidget(self.message)
+        result = card(layout)
+        self.summary = label()
+        row(result, "Mapping" if self.motion else "Repairs", None, self.summary)
+        self.strip = Strip(self.motion)
+        self.strip.seek.connect(lambda value: self.invoke(lambda: self.seek(value)))
+        result.addWidget(self.strip)
+        if self.motion:
+            legend = label()
+            legend.setTextFormat(Qt.RichText)
+            legend.setText(f'<font color="{SEA}">● Direct</font>　<font color="{BLUE}">● Interpolated</font>　<font color="{GOLD}">● Manual</font>')
+            result.addWidget(legend)
+        self.current = label(wrap=True)
+        result.addWidget(self.current)
+        row(result, self.action("Target" if self.motion else "Original", lambda: self.preview(0)),
+            self.action("Source", lambda: self.preview(1)) if self.motion else None,
+            self.action("Output", lambda: self.preview(None)))
+        edits = card(layout)
+        self.field = "pairs" if self.motion else "frames"
+        edits.addWidget(label("Manual matches" if self.motion else "Repair frames"))
+        self.edit = self.control(self.field, "Target:Source pairs" if self.motion else "Frames or ranges")
+        edits.addWidget(self.edit)
+        self.a = number(-2147483648, 2147483647, playhead(), "Target frame" if self.motion else "First frame")
+        self.b = number(-2147483648, 2147483647, playhead(), "Source frame" if self.motion else "Last frame")
+        row(edits, "Target" if self.motion else "From", self.a, "Source" if self.motion else "To", self.b,
+            self.action("Set" if self.motion else "Add", lambda: self.change(False)),
+            self.action("Remove", lambda: self.change(True)))
+        if self.motion or node.knob("generate"):
+            edits.addWidget(label("Analyze to apply manual matches." if self.motion else "Generate to apply changes."))
+        if node.knob("resultsFolder"):
+            edits.addWidget(self.control("resultsFolder", "Legacy results folder"))
+        row(layout, self.command("Storage…", "shiftloomStorage"),
+            self.command("Clear memory cache", "clearMotionCache") if self.motion else None)
+        layout.addStretch()
+        self.setWidget(body)
+
+    def create_retimer(self):
+        self.sync()
+        owner = self.node
+        source = owner.input(1 if self.motion else 0)
+        if source is None:
+            raise ValueError("Connect Source first.")
+        if self.motion:
+            if not self.rows:
+                raise ValueError("Analyze first.")
+            lo, hi = self.output_range()
+            if hi < lo or hi - lo > 1000000:
+                raise ValueError("Check the output range.")
+            first, last = self.strip.lo, self.strip.hi
+            width = hi - lo
+            times = [(f, self.strip.mapping[first + ((f-lo)*(last-first)+width//2)//width if width else first])
+                     for f in range(lo, hi+1)]
+        else:
+            runs = groups(frames(owner["frames"].getText()))
+            if not runs:
+                raise ValueError("Analyze or enter frames first.")
+            if any(a <= source.firstFrame() or b >= source.lastFrame() for a, b in runs):
+                raise ValueError("Each repair needs a good frame on both sides.")
+        with (nuke.toNode(owner.fullName().rsplit(".", 1)[0]) if "." in owner.fullName() else nuke.root()):
+            nuke.Undo.begin("Create RIFE Retimer")
+            try:
+                node = nuke.nodes.ShiftloomRetime(inputs=[source], xpos=owner.xpos()+150, ypos=owner.ypos())
+                node["mode"].setValue(1 if self.motion else 2)
+                if self.motion:
+                    node["first"].setValue(lo)
+                    node["last"].setValue(hi)
+                    node["useRange"].setValue(True)
+                    curve = node["sourceFrame"]
+                    curve.setAnimated()
+                    for frame, at in times:
+                        curve.setValueAt(at, frame)
+                else:
+                    for key, offset in (("before", -1), ("after", 1)):
+                        curve = node[key]
+                        curve.setAnimated()
+                        for a, b in runs:
+                            curve.setValueAt((a if offset < 0 else b) + offset, a)
+                        anim = curve.animation(0)
+                        anim.changeInterpolation(anim.keys(), nuke.CONSTANT)
+                    percent = node["repairPercent"]
+                    percent.setAnimated()
+                    for a, b in runs:
+                        for frame in range(a, b + 1):
+                            percent.setValueAt(-1, frame)
+                    anim = percent.animation(0)
+                    anim.changeInterpolation(anim.keys(), nuke.CONSTANT)
+                node.showControlPanel()
+            except Exception:
+                nuke.Undo.cancel()
+                raise
+            else:
+                nuke.Undo.end()
+
+    def choose_analysis(self, index):
+        # Use saved settings (index 0) changes nothing: refresh the dock from the node and do not write knobs.
+        if index == 0:
+            self.sync_analysis()
+            return
+        self.node["analysis"].setValue(index)
+        self.node["analysis_set"].setValue(True)
+
+    def sync_analysis(self):
+        n = self.node
+        choice = int(n["analysis"].getValue())
+        active = n["analysis_active"].getText() if n.knob("analysis_active") else ""
+        names = n["analysis"].values()
+        name = active.partition(": ")[2]
+        derived = names.index(name) if name in names[1:] else 0
+        mode = choice or derived  # 1 General, 2 People, 3 Face, 4 Lips, 5 Custom Mask; 0 = unknown
+        self.analysis.blockSignals(True)
+        try:
+            if self.analysis.currentIndex() != choice:
+                self.analysis.setCurrentIndex(choice)
+        finally:
+            self.analysis.blockSignals(False)
+        self.analysis_active.setText(active)
+        self.analysis_active.setVisible(choice == 0)
+        if self.mask_channel is not None:
+            self.mask_label.setVisible(mode == 5)
+            self.mask_channel.setVisible(mode == 5)
+        for key in ("hold_enabled", "hold_frame"):
+            self.controls[key].setVisible(mode in (3, 4))
+        self.controls["hold_frame"].setEnabled(bool(n["hold_enabled"].value()))
+
+    def change(self, remove):
+        a, b = self.a.value(), self.b.value()
+        text = self.node[self.field].getText()
+        if self.motion:
+            values = pairs("\n".join(text.split()))
+            if remove:
+                values.pop(a, None)
+            else:
+                values[a] = b
+            value = " ".join(f"{t}:{s}" for t, s in sorted(values.items()))
+        else:
+            if b < a or b - a >= 4096:
+                raise ValueError("Choose an ordered range of up to 4096 frames.")
+            values = frames(text)
+            if remove:
+                values.difference_update(range(a, b + 1))
+            else:
+                values.update(range(a, b + 1))
+            if len(values) > 4096:
+                raise ValueError("Choose up to 4096 frames.")
+            value = " ".join(span(*g) for g in groups(values))
+        self.write(self.field, value)
+
+    def preview(self, index):
+        # Use the real Viewer and its colour pipeline. Never replace a connected input.
+        viewer = nuke.activeViewer()
+        source = self.node if index is None else self.node.input(index)
+        if not viewer or source is None:
+            raise ValueError("Open a Viewer and connect the requested input.")
+        target = viewer.node()
+        slot = next((i for i in range(10) if target.input(i) == source), None)
+        if slot is None:
+            slot = next((i for i in range(10) if target.input(i) is None), None)
+            if slot is None or not target.setInput(slot, source):
+                raise ValueError("No free Viewer input in this graph.")
+        viewer.activateInput(slot)
+
+    def seek(self, frame):
+        if self.motion and frame in self.rows:
+            self.a.setValue(frame)
+            self.b.setValue(self.rows[frame][0][0])
+        else:
+            self.a.setValue(frame)
+            self.b.setValue(frame)
+        if self.motion and self.rows:
+            lo, hi = self.output_range()
+            width = self.strip.hi - self.strip.lo
+            if hi < lo:
+                raise ValueError("Check the output range.")
+            frame = lo + ((frame - self.strip.lo) * (hi - lo) + width // 2) // width if width else lo
+        nuke.frame(frame)
+
+    def output_range(self):
+        mode = self.node["shiftloomRange"].value()
+        if mode == "Source" and self.source:
+            return self.source
+        if mode == "User Defined":
+            return int(self.node["rangeStart"].value()), int(self.node["rangeEnd"].value())
+        return self.strip.lo, self.strip.hi
+
+    def read_rows(self, record, active_view):
+        if not record:
+            return {}
+        if not self.motion:
+            return Snapshot(record, False).rows
+        self.node["shiftloomReadMapping"].execute()
+        rows = {}
+        source = None
+        for line in self.node["shiftloomRows"].getText().splitlines():
+            if line.startswith("@ "):
+                _, start, end, view = line.split(" ", 3)
+                source = int(start), int(end)
+                continue
+            index, t, a, b, method, flag, fraction = line.split()
+            if int(index) != active_view:
+                continue
+            self.source = source
+            donors = (int(a),) if a == b else (int(a), int(b))
+            self.strip.mapping[int(t)] = int(a) + (int(b) - int(a)) * float(fraction)
+            rows.setdefault(int(t), (donors, method, flag == "0"))
+        if not rows:
+            raise ValueError("No saved mapping for this view.")
+        return rows
+
+    def sync(self):
+        n = self.node
+        self.name.setText(self.name.fontMetrics().elidedText(n.name(), Qt.ElideLeft, 200))
+        self.status.setText(n["status"].getText())
+        for key, w in self.controls.items():
+            k = n[key]
+            if isinstance(w, W.QCheckBox):
+                w.setChecked(bool(k.value()))
+            elif isinstance(w, W.QComboBox):
+                w.setCurrentText(k.value())
+            elif not w.hasFocus():
+                if isinstance(w, W.QSpinBox):
+                    w.setValue(int(k.value()))
+                else:
+                    value = " ".join(k.getText().split()) if key == "frames" else k.getText()
+                    if w.text() != value:
+                        w.setText(value)
+        if self.motion:
+            if self.analysis is not None:
+                self.sync_analysis()
+            elif "priority" in self.controls:
+                follow = bool(n.knob("follow_performance") and n["follow_performance"].value())
+                self.priority_label.setVisible(follow)
+                for key in ("priority", "hold_enabled", "hold_frame"):
+                    self.controls[key].setVisible(follow)
+                self.controls["hold_frame"].setEnabled(bool(n["hold_enabled"].value()))
+            for key in ("rangeStart", "rangeEnd"):
+                self.controls[key].setVisible(n["shiftloomRange"].value() == "User Defined")
+            if "engine" in self.controls:
+                self.controls["engine"].setEnabled(not n["whole_frames"].value())
+        k = n.knob("recipe" if self.motion else "repairRecord")
+        record = k.getText() if k else ""
+        viewer = nuke.activeViewer() if self.motion else None
+        views = nuke.views() if self.motion else []
+        active_view = views.index(viewer.view()) + 1 if viewer and len(views) > 1 else 1
+        first_sync = self.record is None
+        if self.record != record or self.view != active_view:
+            self.rows = {}
+            self.strip.mapping = {}
+            self.strip.colors = {}
+            self.view = active_view
+            self.record = record
+            self.message.hide()
+            self.rows = self.read_rows(record, active_view)
+        requested = set() if self.motion else frames(n["frames"].getText())
+        self.strip.colors = {
+            f: (GOLD if m == "Manual" else BLUE if m in ("Warp", "RIFE", "FFmpeg") or len(d) > 1 else SEA)
+            for f, (d, m, _) in self.rows.items()
+        }
+        for f in requested - self.rows.keys():
+            self.strip.colors[f] = GOLD
+        keys = self.strip.colors
+        self.strip.lo = min(keys) if self.motion and keys else min([int(nuke.root().firstFrame()), *keys])
+        self.strip.hi = max(keys) if self.motion and keys else max([int(nuke.root().lastFrame()), *keys])
+        frame = playhead()
+        if self.motion and self.rows:
+            lo, hi = self.output_range()
+            width = hi - lo
+            if lo <= frame <= hi:
+                frame = self.strip.lo + ((frame - lo) * (self.strip.hi - self.strip.lo) + width // 2) // width if width else self.strip.lo
+            else:
+                frame = self.strip.lo - 1
+        self.strip.frame = frame
+        self.strip.update()
+        self.summary.setText(f"{len(self.rows)} saved" + ("" if self.motion else f"  ·  {len(requested)} selected"))
+        if self.motion and self.rows and frame < self.strip.lo:
+            self.current.setText("Outside output range")
+            return
+        donors, method, ok = self.rows.get(frame, ((), "No saved match" if self.motion else "Original", False))
+        if first_sync and self.motion and donors:
+            self.a.setValue(frame)
+            self.b.setValue(donors[0])
+        text = f"{frame}   ·   {method}"
+        if donors:
+            text += "   ←   " + " / ".join(map(str, donors))
+            if not ok and method != "Manual":
+                text += "   ·   Flagged"
+        self.current.setText(text)

@@ -40,3 +40,59 @@ if(MSVC)
   # Nuke SDK headers (fnVC.h) require C++ exception handling; scoped to this target only.
   target_compile_options(ShiftloomMotionAlignNuke17_1 PRIVATE /EHsc)
 endif()
+
+# Both classes share this module and one capture permit. Fast-only builds
+# have no Rust or Frame Repair dependencies.
+if(SHIFTLOOM_BUILD_FR_CORE)
+  target_sources(ShiftloomMotionAlignNuke17_1 PRIVATE nuke/RepairSource.cpp nuke/FrameRepairNuke.cpp)
+  target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_fr_core)
+endif()
+
+if(TARGET shiftloom_fr_core AND TARGET shiftloom_store)
+  target_sources(ShiftloomMotionAlignNuke17_1 PRIVATE nuke/RepairResults.cpp nuke/Retime.cpp)
+  target_compile_definitions(ShiftloomMotionAlignNuke17_1 PRIVATE SHIFTLOOM_NUKE_REPAIR_RESULTS)
+  if(UNIX AND NOT APPLE)
+    set_property(TARGET ShiftloomMotionAlignNuke17_1 APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/nuke/menu.py")
+    foreach(_node ShiftloomMotionAlign ShiftloomFrameRepairNDK ShiftloomRetime)
+      add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E create_symlink "$<TARGET_FILE_NAME:ShiftloomMotionAlignNuke17_1>"
+          "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/${_node}.so" VERBATIM)
+    endforeach()
+    add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/nuke/menu.py"
+        "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/menu.py" VERBATIM)
+  endif()
+  target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_store)
+  add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/framerepair/rife_worker.py"
+      "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools/rife_worker.py" VERBATIM)
+endif()
+
+if(TARGET shiftloom_ma_perf AND TARGET shiftloom_fr_core)
+  target_sources(ShiftloomMotionAlignNuke17_1 PRIVATE nuke/FollowNuke.cpp)
+  target_link_libraries(ShiftloomMotionAlignNuke17_1 PRIVATE shiftloom_ma_perf)
+  target_compile_definitions(ShiftloomMotionAlignNuke17_1 PRIVATE SHIFTLOOM_NUKE_FOLLOW)
+  set_property(TARGET ShiftloomMotionAlignNuke17_1 APPEND PROPERTY LINK_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion_align_face.py"
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion_align_pose.py")
+  add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion_align_face.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion-align-face-lock.txt"
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion_align_pose.py"
+      "${CMAKE_CURRENT_SOURCE_DIR}/runtime/motion-align-pose-provenance.txt"
+      "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/tools" VERBATIM)
+endif()
+
+# Ship the native dock beside the module on NUKE_PATH. Keep its imports
+# separate from the legacy OFX panel, which may be installed alongside it.
+set(_panel_dir "$<TARGET_FILE_DIR:ShiftloomMotionAlignNuke17_1>/shiftloom_native")
+foreach(_panel_file native.py widgets.py results.py)
+  set(_source "${CMAKE_CURRENT_SOURCE_DIR}/nuke/Shiftloom/${_panel_file}")
+  set_property(TARGET ShiftloomMotionAlignNuke17_1 APPEND PROPERTY LINK_DEPENDS "${_source}")
+  add_custom_command(TARGET ShiftloomMotionAlignNuke17_1 POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_panel_dir}"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_source}" "${_panel_dir}/${_panel_file}" VERBATIM)
+endforeach()

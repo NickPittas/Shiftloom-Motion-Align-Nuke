@@ -1,0 +1,300 @@
+(function () {
+"use strict";
+const $ = id => document.getElementById(id);
+const host = window.__adobe_cep__;
+const palette = ["#50dcca", "#79b4ff", "#ffb947", "#ff7587"];
+let checking = false, editing = false;
+let tab = 0, state = {}, points = [], start = 0, end = 1, locked = false;
+function message(text, error = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", error);
+}
+function options(id, entries, value) {
+  const box = $(id);
+  box.length = 0;
+  entries.forEach(([key, title]) => box.add(new Option(title, key)));
+  box.value = value;
+}
+function visibility() {
+  // Analysis (T14d): the saved entry names the mode it uses; the mask controls exist only for Custom Mask.
+  const mode = Number($("analysis").value);
+  // Hold applies only in Face or Lips. Use saved settings shows the mode it derives in the Saved label.
+  const faceLips = mode === 1 ? ["Face", "Lips"].includes(state.savedLabel) : mode === 4 || mode === 5;
+  $("holdRow").hidden = tab !== 0 || !faceLips;
+  $("hold").disabled = !faceLips;
+  $("at").disabled = !faceLips || !$("hold").checked;
+  $("engine").disabled = tab === 0 && $("whole").checked;
+  $("analysisSaved").hidden = tab !== 0 || mode !== 1;
+  $("maskRow").hidden = tab !== 0 || mode !== 6;
+}
+function selectTab(index) {
+  tab = index;
+  document.querySelectorAll("[data-tabs]").forEach(el => el.hidden = !el.dataset.tabs.includes(String(tab)));
+  document.querySelectorAll("[data-tab]").forEach(el => el.setAttribute("aria-pressed", Number(el.dataset.tab) === tab));
+  const engines = tab === 0 ? ["Automatic","RIFE CPU","RIFE CUDA","Whole frames","FFmpeg"] : ["FFmpeg","RIFE CPU","RIFE CUDA"];
+  options("engine", engines.map((name,i) => [i+1,name]),3);
+  $("cutsLabel").textContent = tab === 0 ? "Detect cuts" : "Protect cuts";
+  $("title").textContent = ["Mapping","Repair markers","Timing"][tab];
+  $("legend").textContent = "";
+  const labels = [["Direct","Interpolated","Manual","Uncertain"],["Repaired","", "Marker","Unresolved"],["Direct","Interpolated","Repair"]];
+  labels[tab].forEach(text => {
+    const span = document.createElement("span");
+    span.textContent = text;
+    span.hidden = !text;
+    $("legend").appendChild(span);
+  });
+  visibility();
+}
+function draw() {
+  const canvas = $("graph"), w = canvas.clientWidth, h = canvas.clientHeight;
+  const dpi = window.devicePixelRatio || 1;
+  canvas.width = w*dpi; canvas.height = h*dpi;
+  const g = canvas.getContext("2d");
+  g.scale(dpi,dpi);
+  let min = Infinity, max = -Infinity;
+  start = state.start || 0; end = state.end || 1;
+  for (const [t,v] of points) {
+    min = Math.min(min,v); max = Math.max(max,v);
+    start = Math.min(t,start); end = Math.max(t,end);
+  }
+  const x = t => 6+(w-12)*(t-start)/Math.max(1e-8,end-start);
+  const y = v => 8+(h-54)*(max-v)/Math.max(1,max-min);
+  g.fillStyle = "#273139";
+  for (let k=0;k<5;k++) g.fillRect(6,8+k*(h-54)/4,w-12,1);
+  if (!state.fd) return;
+  g.font = "11px Segoe UI";g.fillStyle = "#a3b2be";
+  for(let i=0;i<5;i++){
+    const t=start+(end-start)*i/4;
+    g.textAlign=i===0?"left":i===4?"right":"center";
+    g.fillText(Math.round(t/state.fd), x(t),h-3);
+  }
+  let last;
+  for (const point of points) {
+    const [t,v,kind] = point;
+    g.fillStyle = g.strokeStyle = palette[kind];
+    if (last && tab!==1) {
+      g.lineWidth=1.6;g.beginPath();g.moveTo(x(last[0]),y(last[1]));g.lineTo(x(t),y(v));g.stroke();
+    }
+    const size = tab===1?6:3;
+    g.fillRect(x(t)-size/2,y(v)-size/2,size,size);
+    g.fillRect(x(t)-1,h-34,2,14);
+    last = point;
+  }
+  if(state.time>=start && state.time<=end){
+    const u=x(state.time);
+    g.fillStyle="#eff8ff";g.fillRect(u,2,1,h-19);
+    g.beginPath();g.moveTo(u-5,0);g.lineTo(u+5,0);g.lineTo(u,7);g.fill();
+  }
+}
+function sample(t, commit) {
+  if(!state.fd)return;
+  const nearest=points.reduce((best,p)=>!best||Math.abs(p[0]-t)<Math.abs(best[0]-t)?p:best,null);
+  let text="Frame "+Math.round(t/state.fd);
+  if(nearest&&Math.abs(nearest[0]-t)<=state.fd){
+    const [,v,kind,target]=nearest;
+    if(tab===1) text+="   ·   "+["Repaired","","Marker","Unresolved"][kind];
+    else {
+      text+=(tab===0&&target!==undefined?"   ·   Target "+target:"")+"   →   Source "+Number(v.toFixed(4));
+      if(tab===2&&kind===2){
+        text+="   ·   "+(nearest[4]?"Auto ":"")+Number(target.toFixed(3))+"%";
+        if(commit||t===state.time&&document.activeElement!==$("mix"))$("mix").value=Number(target.toFixed(6));
+      }
+      if(commit&&tab===0){$("pinTarget").value=target;$("pinSource").value=Math.round(v);}
+      if(commit&&tab===2)$("position").value=Number(v.toFixed(6));
+    }
+  }
+  $("sample").textContent=text;
+}
+function render(data,action) {
+  state=data;
+  if(data.tab!==undefined&&data.tab!==tab)selectTab(data.tab);
+  $("layer").textContent=data.name||"Select a footage layer";
+  if(data.name) {
+    if(data.targets) options("target",[[0,"Choose Target"],...data.targets],data.target);
+    if(data.analysis!==undefined){
+      const modes=[[1,"Use saved settings"],[2,"General"],[3,"People"],[4,"Face"],[5,"Lips"],[6,"Custom Mask"]];
+      // The saved entry is offered only on older projects, while its analysis-set flag is still off.
+      options("analysis",data.analysisSet===false?modes:modes.slice(1),data.analysis);
+      options("maskLayer",[[0,"Choose a mask layer"],...(data.maskLayers||[])],data.maskLayer);
+      options("maskChannel",[[1,"Alpha"],[2,"Luma"]],data.maskChannel);
+      $("analysisSaved").textContent=data.savedLabel?"Saved: "+data.savedLabel:"";
+    }
+    for(const id of ["engine","at","speed","position","fps","left","right"])
+      if(data[id]!==undefined)$(id).value=data[id];
+    for(const id of ["cuts","whole","hold"])$(id).checked=!!data[id];
+    $("pins").textContent=(data.pins||[]).map(([a,b])=>a+" → "+b).join("    ·    ")||"No manual matches";
+    visibility();
+  }
+  points=data.rows||[];
+  if(tab===1){
+    const markers=data.markers||[];
+    $("count").textContent=markers.length+" marked · "+points.length+" saved";
+    points=markers.map(t=>[t,0,2]).concat(points.map(([t,ok])=>[t,1,ok?0:3]));
+  }else if(tab===0){
+    $("count").textContent=points.length+" saved · "+points.filter(p=>p[2]===1).length+" interpolated";
+  }else $("count").textContent=data.mode?["Speed","Source frame","Repair spans"][data.mode-1]+" · "+data.keys+" keys":"";
+  draw();
+  $("sample").textContent="Read settings to load frames";
+  sample(data.time,false);
+  message(data.error||data.notice||data.message||"Ready",!!data.error);
+}
+function number(id){
+  const field=$(id);
+  if(!field.value.trim()||!Number.isFinite(Number(field.value))||Math.abs(Number(field.value))>1000000)
+    throw Error("Enter a valid number for "+field.parentElement.textContent.trim()+".");
+  return Number(field.value);
+}
+function progress(n){
+  $("monitor").hidden=false;
+  $("percent").textContent=n+"%";
+  $("monitor").querySelector("progress").value=n;
+}
+function invoke(action,time){
+  if(locked||seeking||pointer!==null)return;
+  if(!host)return message("Open Shiftloom in After Effects.",true);
+  const input={time};
+  // Identify the mapping the user actually sees, independently of JSX globals.
+  if(action==="retime"){
+    if(tab!==0 || !state.layer || !state.comp || !points.length)
+      return message("Select the analysed Source layer before rendering timing.",true);
+    input.sourceLayer=state.layer;
+    input.sourceComp=state.comp;
+  }
+  try{
+    if(["analyse","retime","apply","generate","extend"].includes(action)){
+      input.target=number("target"); input.engine=number("engine");
+      for(const id of ["cuts","whole","hold"])input[id]=$(id).checked;
+      if(tab===0&&input.hold)input.at=number("at");
+      if(tab===0&&["analyse","retime","apply"].includes(action)){
+        // Analysis mode and mask picker; the bridge validates them against the live effect.
+        const mode=Number($("analysis").value);
+        if(!(mode>=1&&mode<=6))throw Error("Read settings before choosing an Analysis mode.");
+        input.analysis=mode;input.maskLayer=Number($("maskLayer").value);input.maskChannel=Number($("maskChannel").value);
+      }
+    }
+    if(action==="pin"||action==="unpin"){
+      input.pinTarget=number("pinTarget");
+      if(action==="pin")input.pinSource=number("pinSource");
+    }
+    if(action==="mix")input.value=number("mix");
+    if(action==="span"){input.left=number("left");input.right=number("right");}
+    if(["speed","fps","key"].includes(action))input.value=number(action==="key"?"position":action);
+  }catch(e){return message(e.message,true);}
+  locked=true;$("controls").disabled=true;
+  const bridge="$.global.shiftloomDock";
+  let monitor=null;
+  function reply(raw){
+    try{
+      const data=JSON.parse(raw);
+      if(data.busy){
+        state.cancelPath=data.cancelPath;
+        if(!monitor && data.cancelPath && window.cep && window.cep.fs){
+          monitor=setInterval(()=>{
+            const result=window.cep.fs.readFile(data.cancelPath+".progress");
+            if(!result.err && /^\d{1,3}$/.test(result.data.trim())){
+              const n=Number(result.data.trim());
+              if(n<=100 && n>$("monitor").querySelector("progress").value)progress(n);
+            }
+          },250);
+        }
+        progress(data.percent);message(data.message+"   ·   Esc to cancel");
+        setTimeout(()=>host.evalScript(bridge+".poll()",reply),300);
+        return;
+      }
+      if ((!data.error || data.applied) && action!=="storage")
+        editing=false;
+      render(data,action);
+    }catch(e){message("After Effects could not return the action result. "+String(raw).slice(0,160),true);}
+    clearInterval(monitor);
+    $("monitor").hidden=true;$("controls").disabled=false;$("cancel").disabled=false;locked=false;
+  }
+  // All arguments are fixed command names, bounded numbers and booleans.
+  host.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);
+}
+document.querySelectorAll("[data-action]").forEach(el=>el.onclick=()=>invoke(el.dataset.action));
+document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
+  if(locked||seeking||pointer!==null)return;
+  selectTab(Number(el.dataset.tab));invoke("inspect");
+});
+$("controls").oninput=()=>{editing=true;};
+$("controls").onchange=()=>{editing=true;visibility();};
+$("cancel").onclick=()=>{
+  if(!state.cancelPath||!window.cep||!window.cep.fs||window.cep.fs.writeFile(state.cancelPath,"cancel").err)
+    return message("Press Escape in After Effects to cancel.",true);
+  $("cancel").disabled=true;message("Cancelling…");
+};
+const graph=$("graph");
+function graphTime(event){
+  const rect=graph.getBoundingClientRect();
+  return start+(end-start)*Math.max(0,Math.min(1,(event.clientX-rect.left-6)/(rect.width-12)));
+}
+// Keep a single host seek in flight. A slow preview never queues a trail
+// of intermediate frames ahead of the pointer's most recent position.
+let pointer=null, seeking=false, pendingTime=null;
+function seek(time){
+  if(!host||locked||!state.fd||!state.layer||!Number.isFinite(time))return;
+  pendingTime=Math.round(Math.max(start,Math.min(end,time))/state.fd)*state.fd;
+  state.time=pendingTime;
+  draw();sample(state.time,false);
+  if(seeking)return;
+  seeking=true;
+  const sent=pendingTime;
+  pendingTime=null;
+  host.evalScript("$.global.shiftloomDock.seek("+state.comp+","+state.layer+","+sent+")",raw=>{
+    seeking=false;
+    const actual=Number(raw);
+    if(!raw||!Number.isFinite(actual)){
+      pendingTime=null;pointer=null;
+      message(raw||"After Effects could not move the playhead.",true);
+      return;
+    }
+    if(pendingTime!==null && pendingTime!==sent)return seek(pendingTime);
+    pendingTime=null;
+    state.time=actual;draw();sample(actual,pointer===null);
+  });
+}
+graph.onpointerdown=e=>{
+  if(e.button!==0||pointer!==null||locked||!state.fd)return;
+  e.preventDefault();graph.focus();
+  pointer=e.pointerId;graph.setPointerCapture(pointer);
+  seek(graphTime(e));
+};
+graph.onpointermove=e=>{
+  if(e.pointerId===pointer)seek(graphTime(e));
+  else if(pointer===null)sample(graphTime(e),false);
+};
+graph.onpointerup=e=>{
+  if(e.pointerId!==pointer)return;
+  pointer=null;
+  seek(graphTime(e));
+};
+graph.onpointercancel=graph.onlostpointercapture=e=>{
+  if(e.pointerId===pointer)pointer=null;
+};
+graph.onpointerleave=()=>{if(pointer===null)sample(state.time,false);};
+graph.onkeydown=e=>{
+  if(!state.fd||!["ArrowLeft","ArrowRight"].includes(e.key))return;
+  e.preventDefault();seek(state.time+(e.key==="ArrowLeft"?-state.fd:state.fd));
+};
+window.onresize=draw;
+selectTab(0);
+$("controls").hidden=false;
+draw();
+if(host) {
+  host.addEventListener("com.shiftloom.ae.progress",e=>{
+    if(locked&&Number(e.data)>=0)progress(Number(e.data));
+  });
+  invoke("inspect");
+  const readyToRefresh=()=>!locked&&!seeking&&pointer===null&&!editing&&!document.hidden&&state.stamp&&
+    !document.activeElement.matches("input,select");
+  setInterval(()=>{
+    if(checking||!readyToRefresh())return;
+    checking=true;
+    host.evalScript("$.global.shiftloomDock.stamp()",stamp=>{
+      checking=false;
+      if(readyToRefresh() && stamp!==state.stamp && /^(none|[0-9]+:[0-9]+:[0-9]+)$/.test(stamp))
+        invoke("inspect");
+    });
+  },1500);
+}
+})();

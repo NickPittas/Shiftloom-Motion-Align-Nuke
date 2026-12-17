@@ -1,0 +1,19 @@
+Motion Align pose model provenance
+
+Model:     pose_landmarker_full.task (MediaPipe Pose Landmarker, Full)
+Source:    https://huggingface.co/litert-community/MediaPipe-PoseLandmarker-Full
+Revision:  e356612f3ba14ec42a14f14d0d7d0a14d450de59
+Download:  https://huggingface.co/litert-community/MediaPipe-PoseLandmarker-Full/resolve/e356612f3ba14ec42a14f14d0d7d0a14d450de59/pose_landmarker_full.task
+Size:      9,398,198 bytes
+SHA-256:   4eaa5eb7a98365221087693fcc286334cf0858e2eb6e15b506aa4a7ecdcec4ad
+Installed: <runtime>/models/motion-align-pose/e356612/pose_landmarker_full.task
+
+Licence:   Apache-2.0, as stated on the model card.
+Origin:    BlazePose GHUM Full, FP16 weights, packaged by the MediaPipe Pose Landmarker task.
+Notices:   Neither the model repository listing nor the .task archive contains a separate LICENSE or NOTICE file.
+           The MediaPipe 1.4.0 wheel's dist-info/licenses/LICENSE and dist-info/licenses/NOTICE are shipped
+           unmodified in the locked Face runtime that runs this model.
+Not used:  the Google-hosted float16/1 pose_landmarker_full.task (SHA-256 prefix 5134a3aa, suffix 11b1).
+
+The model is downloaded only by `setup.py face`, verified for exact length and SHA-256, and never replaced
+when a file already exists at the destination.
