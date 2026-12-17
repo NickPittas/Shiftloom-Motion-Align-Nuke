@@ -3763,6 +3763,14 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
     } catch (const std::exception& e) { setMessage(out,e.what()); }
     return PF_Err_NONE;
   }
+  if (ux->param_index == ma2::kParamReset) {
+    try {
+      SuiteRef<PF_HandleSuite1> hs(in->pica_basicP,kPFHandleSuite,kPFHandleSuiteVersion1);
+      if (!hs) refuse("Missing handle suite");
+      exportRetime(in,buttonIdentity(in,hs.get()),readHandleText(hs.get(),params[ma2::kParamState]->u.arb_d.value),true);
+    } catch (const std::exception& e) { setMessage(out,e.what()); }
+    return PF_Err_NONE;
+  }
   if (ux->param_index == ma2::kParamAnalysis) {
     applyAnalysisChoice(in, params);
     refreshAnalysisVisibility(in, readOptions(params));
