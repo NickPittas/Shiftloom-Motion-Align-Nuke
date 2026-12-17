@@ -70,6 +70,7 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
  if(!l||l.containingComp.id!==comp||l.locked)throw Error("Check the Source layer");
  var fx=l.property("ADBE Effect Parade"),name="Shiftloom RIFE Retimer";
  if(fx(idx).matchName!=="Shiftloom Motion Align 2")throw Error("Missing RIFE Retimer");
+ if(!upd&&idx>1&&fx(idx-1).matchName===name)return "OK";
  var reuse=upd&&idx>1&&fx(idx-1).matchName===name;
  if(!reuse&&!fx.canAddProperty(name))throw Error("Missing RIFE Retimer");
  app.beginUndoGroup(reuse?"Update RIFE Retimer from analysis":"Create RIFE Retimer");
