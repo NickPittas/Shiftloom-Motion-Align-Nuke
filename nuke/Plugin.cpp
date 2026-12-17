@@ -386,10 +386,10 @@ public:
     Tooltip(f, "Overrides interpolation when enabled: every Target frame is one unaltered whole Source frame (no warp, no blend); uncertain frames are still listed in Status. Used by the next Analyze; an existing result is not changed.");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-    static const char* const engines[] = {"RIFE CUDA", "FFmpeg", "Warp / blend", nullptr};
+    static const char* const engines[] = {"RIFE CUDA", "FFmpeg", "Warp / blend", "GIMM-VFI", "BiM-VFI", nullptr};
     Enumeration_knob(f, &_engine, engines, "engine", "Engine");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "RIFE CUDA for GPU interpolation, FFmpeg for draft previews, or legacy Fast warp / blend. Keep whole Source frames overrides interpolation.");
+    Tooltip(f, "RIFE CUDA for GPU interpolation, FFmpeg for draft previews, legacy Fast warp / blend, or GIMM-VFI / BiM-VFI for GPU interpolation with those models. Keep whole Source frames overrides interpolation.");
     Obsolete_knob(f, "rife_cuda", "knob engine [expr {$value ? 0 : 2}]");
 #endif
     // Analysis mode (plan T13a). "Use saved settings" is a UI-only sentinel for scripts saved before this knob existed:
@@ -411,7 +411,7 @@ public:
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Bool_knob(f, &_follow, "follow_performance", "Follow Performance");
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Use RIFE CUDA, FFmpeg or Keep whole Source frames to match facial performance. Use a direct Source movie Read for interpolation. Target can use one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
+    Tooltip(f, "Use RIFE CUDA, FFmpeg, GIMM-VFI, BiM-VFI or Keep whole Source frames to match facial performance. Use a direct Source movie Read for interpolation. Target can use one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
     static const char* const priorities[] = {"Face", "Lips", nullptr};
     Enumeration_knob(f, &_priority, priorities, "priority", "Priority");
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
@@ -629,7 +629,7 @@ public:
         int engine = 2;  // no engine knob: Warp / blend
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
         engine = live<int>("engine");
-        if (engine < 0 || engine > 2) throw mn::HostAcquireError("Invalid Motion Align engine.");
+        if (engine < 0 || engine > 4) throw mn::HostAcquireError("Invalid Motion Align engine.");
         sampled = !_runWholeFrames && engine != 2;
 #endif
         const int priority = live<int>("priority");
@@ -647,13 +647,13 @@ public:
         _settings = {};
         _settings.detectCuts = _runDetectCuts;
         if (_movieCapture) {
-          if (!_runWholeFrames && !sampled) throw mn::HostAcquireError("Choose RIFE CUDA, FFmpeg or Keep whole Source frames for Follow.");
+          if (!_runWholeFrames && !sampled) throw mn::HostAcquireError("Choose RIFE CUDA, FFmpeg, GIMM-VFI, BiM-VFI or Keep whole Source frames for Follow.");
           _clip = {};
           _clip.scratch = mn::storageFolder(owner(), false);
           if (sampled) _clip.results = mn::storageFolder(owner(), true);
           for (int i=0;i<2;++i) _clip.clips[i]=mn::snapshotClip(owner(),i);
           _settings.followPerformance = true;
-          if (sampled) _settings.performance.sampling = engine == 0 ? ma::perf::Sampling::RifeCuda : ma::perf::Sampling::Ffmpeg;
+          if (sampled) _settings.performance.sampling = engine == 0 ? ma::perf::Sampling::RifeCuda : engine == 1 ? ma::perf::Sampling::Ffmpeg : engine == 3 ? ma::perf::Sampling::Gimm : ma::perf::Sampling::Bim;
           _settings.wholeFrames = true;
           if (priority<0 || priority>1) throw mn::HostAcquireError("Choose Face or Lips.");
           _settings.performance.priority = _runAnalysis > 0 ? (mode == ma::perf::AnalysisMode::Lips ? ma::perf::Priority::Lips : ma::perf::Priority::Face)
@@ -661,7 +661,7 @@ public:
           if (live<bool>("hold_enabled")) _settings.performance.holdAfter=live<int>("hold_frame");
         } else if (_evaluated) {
           _settings.wholeFrames = _runWholeFrames;
-          if (sampled) _settings.performance.sampling = engine == 0 ? ma::perf::Sampling::RifeCuda : ma::perf::Sampling::Ffmpeg;
+          if (sampled) _settings.performance.sampling = engine == 0 ? ma::perf::Sampling::RifeCuda : engine == 1 ? ma::perf::Sampling::Ffmpeg : engine == 3 ? ma::perf::Sampling::Gimm : ma::perf::Sampling::Bim;
           // The node's saved record, read once here on the main thread, for timing reuse (R4 C4).
           const Knob* saved = owner().knob("recipe");
           const char* savedText = saved ? saved->get_text(&outputContext()) : nullptr;
