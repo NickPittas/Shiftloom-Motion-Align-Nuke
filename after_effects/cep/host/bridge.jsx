@@ -208,12 +208,47 @@
         if(!job||l.id!==job.layer||l.containingComp.id!==job.comp)throw Error("Selection changed. Try again.");
         return l;
     }
-    // No effect calls or frame reads here. A completed native action changes
-    // the project revision even when the selection and playhead stay put.
+    // Change stamp of the selected layer. AE gives no signal for Effect Controls edits, so the stamp also carries a counter
+    // that moves when a signature of the layer's Shiftloom effects changes. The signature reads only the listed value
+    // indices (T1: buttons, groups and storage rows carry no value), each effect's enabled flag and position, every
+    // Retimer's name, and each property's key count and plain value. A keyed property's value counts only while the
+    // playhead has not moved since the previous stamp call, so scrubbing and playback never change the stamp.
+    function range(a,b,out){for(var i=a;i<=b;i++)out.push(i);return out;}
+    var maIdx=range(21,44,range(16,19,range(3,11,[1])));
+    var frIdx=[1,7],rtIdx=range(1,8,[]);
+    function hashText(h,text){
+        for(var i=0;i<text.length;i++)h=(h*31+text.charCodeAt(i))>>>0;
+        return h;
+    }
+    function signature(l){
+        var g=l.property("ADBE Effect Parade"),hb=7,hk=11,i,j,fx,idx,p,n;
+        for(i=1;i<=g.numProperties;i++){
+            fx=g(i);
+            idx=fx.matchName===ma?maIdx:fx.matchName===fr?frIdx:fx.matchName===rt?rtIdx:null;
+            if(!idx)continue;
+            hb=hashText(hb,i+"|"+fx.matchName+"|"+(fx.matchName===rt?fx.name:"")+"|"+(fx.enabled?1:0));
+            for(j=0;j<idx.length;j++){
+                try{
+                    p=fx(idx[j]);n=p.numKeys;
+                    hb=hashText(hb,idx[j]+":"+n+";");
+                    if(n)hk=hashText(hk,idx[j]+"="+String(p.value)+";");
+                    else hb=hashText(hb,String(p.value)+";");
+                }catch(skip){}
+            }
+        }
+        return {b:hb,k:hk};
+    }
+    var lastB=null,lastK=null,lastT=-1,changes=0;
     function stamp(){
         var c=app.project.activeItem;
         if(!(c instanceof CompItem)||c.selectedLayers.length!==1)return "none";
-        return c.id+":"+c.selectedLayers[0].id+":"+app.project.revision;
+        var l=c.selectedLayers[0],sig=null;
+        try{sig=signature(l);}catch(skip){}
+        if(sig){
+            if(lastB===null||sig.b!==lastB||(c.time===lastT&&sig.k!==lastK))changes++;
+            lastB=sig.b;lastK=sig.k;lastT=c.time;
+        }
+        return c.id+":"+l.id+":"+app.project.revision+":"+changes;
     }
     var bridge=$.global.shiftloomDock={
         stamp:function(){return job?"busy":stamp();},

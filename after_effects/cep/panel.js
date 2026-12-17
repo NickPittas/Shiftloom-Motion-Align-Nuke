@@ -420,7 +420,7 @@ if(host) {
     checking=true;
     host.evalScript("$.global.shiftloomDock.stamp()",stamp=>{
       checking=false;
-      if(readyToRefresh() && stamp!==state.stamp && /^(none|[0-9]+:[0-9]+:[0-9]+)$/.test(stamp))
+      if(readyToRefresh() && stamp!==state.stamp && /^(none|[0-9]+:[0-9]+:[0-9]+(:[0-9]+)?)$/.test(stamp))
         invoke("inspect");
     });
   },1500);
