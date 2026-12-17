@@ -59,12 +59,12 @@
         if(l.source&&l.source.frameDuration>0)r(4).setValue(1/l.source.frameDuration);
         return r;
     }
-    // The Retimer the panel shows: the plug-in-made one, else the only Retimer on a layer without Motion Align 2.
+    // The Retimer the panel shows: the plug-in-made one, else the only Retimer on the layer (shown only, never adopted).
     function shownRetimer(l){
         var own=retimerOf(l,false);
         if(own)return own;
         var all=scan(l,rt);
-        return all.length===1&&!scan(l,ma).length?all[0]:null;
+        return all.length===1?all[0]:null;
     }
     function needRetimer(l){
         var r=shownRetimer(l);
@@ -74,7 +74,12 @@
     function pick(l,tab,create,optional){
         if(tab===2){
             var r=shownRetimer(l);
-            if(!r&&create)r=retimerOf(l,true);
+            if(!r&&create){
+                r=retimerOf(l,true);
+                // On a layer with Motion Align 2 the new Retimer sits directly above it and takes over.
+                var m=effect(l,ma,false,true);
+                if(m){r.moveTo(m.propertyIndex);r=retimerOf(l,false);r.enabled=true;effect(l,ma).enabled=false;}
+            }
             if(!r&&!optional)throw Error("Use Add / Connect to apply "+rt+".");
             return r;
         }
@@ -390,7 +395,11 @@
                     else if(state.rows.length)queue(l,f,3);
                     else{
                         // No analysis yet: a plain Retimer to key by hand.
-                        var made=retimerOf(l,true);
+                        var had=retimerOf(l,false),idx=f.propertyIndex,made=retimerOf(l,true);
+                        if(tab===0){
+                            if(!had){made.moveTo(idx);made=retimerOf(l,false);}
+                            made.enabled=true;effect(l,ma).enabled=false;
+                        }
                         state.tab=2;readTiming(l,made);syncRetimer(l);
                         state.message="Retimer added. Edit its Source frame keys or run Analyse for timing.";
                     }

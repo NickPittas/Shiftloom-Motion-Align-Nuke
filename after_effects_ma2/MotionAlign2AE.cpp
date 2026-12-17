@@ -2488,14 +2488,14 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     }
     return pick;
   };
-  // The binding is checked here, before any pixel read, at both entry points: Analyse and the timing-only switch.
+  // The binding is checked here, before any pixel read, at the Analyse entry point.
   MaskPick maskPick;
   if (customMask) maskPick = readMask("analysis");
 
   SuiteRef<AEGP_RenderSuite5> renderClock(in->pica_basicP, kAEGPRenderSuite, kAEGPRenderSuiteVersion5);
   if (!renderClock) refuse("the render timestamp suite is unavailable");
   // The paired Retimer must not affect the captured Source. A re-enable on every exit but success (T4's exportRetime
-  // re-enables it after a successful Analyse; the timing-only switch has no such step, so it re-enables it itself).
+  // re-enables it after a successful Analyse).
   struct RetimerGuard {
     PF_InData* in; const UiIdentity* ui; A_long index; bool armed = false;
     ~RetimerGuard() {

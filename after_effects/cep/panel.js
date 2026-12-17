@@ -324,7 +324,7 @@ function invoke(action,time){
     if(action==="span"){input.left=number("left");input.right=number("right");}
     if(["speed","fps","key"].includes(action))input.value=number(action==="key"?"position":action);
   }catch(e){return message(e.message,true);}
-  locked=true;$("controls").disabled=true;
+  locked=true;endInterpolating();$("controls").disabled=true;
   const bridge="$.global.shiftloomDock";
   let monitor=null;
   function reply(raw){

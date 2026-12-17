@@ -149,7 +149,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
     std::string closing;    // dock text sent after the mapping (which overwrites the result text)
     bool analysed = false;
     std::string text;  // saved result read once after a successful Analyse
-    bool cancelled = false;  // set on Cancel; the dock then restores the exported Retimer
+    bool cancelled = false;  // set on Cancel; the dock then restores the Retimer it switched
     if (job.action == 2) {
       SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
       SuiteRef<AEGP_LayerSuite9> layers(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
@@ -178,7 +178,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
       }
       applyDockAnalysis(in, job, re.effect, re.comp, streams, layers);
       // Custom Mask (C8, D6): the queued values must still be the live ones; the mask layer is then bound at Effects &
-      // Masks exactly like the Target (the stage is set for the current id), at both entry points (Analyse and timing-only).
+      // Masks exactly like the Target (the stage is set for the current id), at the Analyse entry point.
       const Options live = drawOptions(in);
       if (effectiveMode(live) == perf::AnalysisMode::CustomMask) {
         AEGP_StreamRefH maskStream = nullptr;
@@ -213,7 +213,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         analysed = !outcome.timingKey.empty() && job.action == 2;
         if (analysed) closing = outcome.timingKey;
         if (job.action == 2) {
-          // Like adding RIFE: the paired Retimer is added or updated with the analysed keys.
+          // The plug-in-made Retimer is added or updated with the analysed keys.
           text = stateTextForDraw(in);
           try {
             exportRetime(in, ui, text, true);
