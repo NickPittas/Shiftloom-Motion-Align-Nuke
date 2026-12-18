@@ -18,4 +18,11 @@ AreaHulls faceAreaHulls(const std::vector<FaceObservation>& faces, bool lips);
 // The hulls united and filled (255 inside) at width x height; an empty `hulls` gives an empty Mat (no limit on that picture).
 cv::Mat faceAreaPlane(const AreaHulls& hulls, int width, int height);
 
+// Still face rule: how far the face (all landmarks) or the mouth (the 40 lip landmarks) moved between two neighbouring plate pictures, as a
+// share of the face size (square root of the landmark box area); the head's own shift stays in. -1 = no value (no face on one of the two).
+float faceMovement(const std::vector<FaceObservation>& before, const std::vector<FaceObservation>& now, bool lips);
+
+// Per plate row: true where the median of the movement over the rows r-2..r+2 (rows with a value) is under kStillMovement.
+std::vector<char> stillRows(const std::vector<float>& movement);
+
 }  // namespace shiftloom::ma::perf

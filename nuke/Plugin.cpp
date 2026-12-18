@@ -669,8 +669,7 @@ public:
         const auto mode = _runAnalysis > 0 ? modeOf(_runAnalysis)
                                            : ma::perf::deriveAnalysis(legacy, owner().node_input(2, Op::OUTPUT_OP) != nullptr);
         const bool faceLips = mode == ma::perf::AnalysisMode::Face || mode == ma::perf::AnalysisMode::Lips;
-        // Face/Lips keep the movie capture; General, People and Custom Mask always take the evaluated route (solveEvaluated),
-        // whatever engine is chosen. Timing comes from the two-pass method, sampled at Whole.
+        // Every mode takes the evaluated route (solveEvaluated), whatever engine is chosen. Timing comes from the two-pass method, sampled at Whole.
         _movieCapture = false;
         _evaluated = true;
         _settings = {};

@@ -606,6 +606,13 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
         if (!faceResults[i]->ready.load(std::memory_order_acquire)) broke("the face analysis did not deliver every frame");
         faceHulls[i] = faceAreaHulls(faceResults[i]->measurement.faces, lips);
       }
+      // Still face: where the face (Face) or the mouth (Lips) does not move, the row follows the whole picture, as General (empty hull).
+      std::vector<float> movement(nT, -1.0f);
+      for (std::size_t i = 1; i < nT; ++i)
+        movement[i] = faceMovement(faceResults[i - 1]->measurement.faces, faceResults[i]->measurement.faces, lips);
+      const std::vector<char> still = stillRows(movement);
+      for (std::size_t i = 0; i < nT; ++i)
+        if (still[i]) faceHulls[i].clear();
       std::vector<std::shared_ptr<FaceResult>>().swap(faceResults);
       cp.tick();
       cp.rethrow();
