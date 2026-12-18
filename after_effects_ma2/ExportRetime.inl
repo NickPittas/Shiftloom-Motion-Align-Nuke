@@ -26,6 +26,12 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
   values.precision(17);
   Q duration{};
   int count = 0;
+  // Record v3 (the new modes): only the rows whose recipe carries a key= line become Retimer keys, with the AE media
+  // frame number written there. Any other record takes the path below, unchanged.
+  bool hasKeys = false;
+  for (const auto &rec : manifest.snapshot.outputs)
+    if (std::string(rec.recipe.begin(), rec.recipe.end()).find("\nkey=") != std::string::npos)
+      hasKeys = true;
   for (auto &rec : manifest.snapshot.outputs) {
     Q start{}, end{};
     ma::FrameMeta meta{};
@@ -34,24 +40,37 @@ void exportRetime(PF_InData *in, const UiIdentity &ui,
     if (donors.empty() || donors.size() > 2 || start.d <= 0 ||
         donors.front().frameDuration.n <= 0)
       refuse("Damaged timing record.");
-    double fraction = 0;
-    if (donors.size() == 2) {
-      std::string recipe(rec.recipe.begin(), rec.recipe.end());
-      auto pos = recipe.find("\nfraction=");
+    std::string recipe(rec.recipe.begin(), rec.recipe.end());
+    double value = 0;
+    if (hasKeys) {
+      duration = donors.front().frameDuration;
+      const auto pos = recipe.find("\nkey=");
       if (pos == std::string::npos)
-        refuse("Analyze again to save exact timing for export.");
-      fraction = std::stod(recipe.substr(pos + 10));
-      if (!(fraction >= 0 && fraction <= 1))
-        refuse("Invalid saved Source fraction.");
+        continue;  // not a key row
+      std::istringstream keyText(recipe.substr(pos + 5));
+      keyText.imbue(std::locale::classic());
+      if (!(keyText >> value) || !std::isfinite(value) || value < 0)
+        refuse("Damaged timing record.");
+    } else {
+      double fraction = 0;
+      if (donors.size() == 2) {
+        auto pos = recipe.find("\nfraction=");
+        if (pos == std::string::npos)
+          refuse("Analyze again to save exact timing for export.");
+        fraction = std::stod(recipe.substr(pos + 10));
+        if (!(fraction >= 0 && fraction <= 1))
+          refuse("Invalid saved Source fraction.");
+      }
+      duration = donors.front().frameDuration;
+      value = double(donors.front().ordinal) * (1 - fraction) +
+              double(donors.back().ordinal) * fraction;
     }
-    duration = donors.front().frameDuration;
     if (count++) {
       times << ',';
       values << ',';
     }
     times << double(start.n) / start.d;
-    values << double(donors.front().ordinal) * (1 - fraction) +
-                  double(donors.back().ordinal) * fraction;
+    values << value;
   }
   if (!count)
     refuse("No saved timing.");

@@ -210,6 +210,7 @@ struct PublishCallbacks {
   // Writes the manifest text to the project parameter. Return false (or throw) on failure.
   std::function<bool(const std::string& manifestText)> switchManifest;
   std::function<void()> beforeRename;  // optional final host identity check after the last pre-rename progress update
+  bool inputsHeld = false;  // the caller proves its inputs unchanged without reading the pixels again
 };
 
 // One publication attempt with a fresh instance UID and generation UUID (S-4). On unsuccessful publication,

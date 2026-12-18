@@ -998,6 +998,9 @@ store::Edits editsOf(const Options& o) {
 
 bool engineOnly(const store::Manifest& m, const Options& o) {
   if (m.kind != store::Kind::MotionAlign || o.keepWhole) return false;
+  // Only Face and Lips keep a reusable timing; the other modes always analyse again.
+  const perf::AnalysisMode mode = effectiveMode(o);
+  if (mode != perf::AnalysisMode::Face && mode != perf::AnalysisMode::Lips) return false;
   const auto fractional = [](A_long id) {
     return id == ma2::kSamplingRifeCpu || id == ma2::kSamplingRifeCuda || id == ma2::kSamplingFfmpeg || id == ma2::kSamplingGimm || id == ma2::kSamplingBim;
   };
@@ -2560,12 +2563,31 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     available.dwLength = sizeof available;
     if (!GlobalMemoryStatusEx(&available)) refuse("Cannot determine available memory for analysis.");
     request.followBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
-    request.fastBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
+    // The new modes (not Follow Performance) have no 2 GB cap: the engine's whole-frame budget is half the free memory.
+    request.fastBudgetBytes = opt.followPerformance ? std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30)
+                                                    : available.ullAvailPhys / 2;
+  }
+  // The new modes read the project's linear-light state for the timing key (";linear=1|0" below). An unreadable state
+  // counts as not linear. Read on this UI thread before the engine starts.
+  if (!opt.followPerformance) {
+    bool linearLight = false;
+    SuiteRef<AEGP_ColorSettingsSuite6> colourSuite(in->pica_basicP, kAEGPColorSettingsSuite, kAEGPColorSettingsSuiteVersion6);
+    A_Boolean ocio = FALSE;
+    if (colourSuite && colourSuite->AEGP_IsOCIOColorManagementUsed(g_pluginId, &ocio) == A_Err_NONE && ocio) linearLight = true;
+    if (!linearLight) {
+      try {
+        linearLight = storage::script(in, "(app.project.linearizeWorkingSpace===true)?'1':'0'") == "1";
+      } catch (...) {
+        linearLight = false;
+      }
+    }
+    request.linearInput = linearLight;
   }
   request.settings.detectCuts = opt.detectCuts;
   if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingBim)
     refuse("Choose a supported sampling method.");
-  request.sampleFast = opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda || opt.sampling == ma2::kSamplingFfmpeg || opt.sampling == ma2::kSamplingGimm || opt.sampling == ma2::kSamplingBim;
+  // The new modes render no filled-in frames in Analyse, so they never take the fractional sampling path.
+  request.sampleFast = opt.followPerformance && (opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda || opt.sampling == ma2::kSamplingFfmpeg || opt.sampling == ma2::kSamplingGimm || opt.sampling == ma2::kSamplingBim);
   request.settings.wholeFrames = opt.sampling == ma2::kSamplingWhole ||
                                  (opt.sampling == ma2::kSamplingAuto && opt.keepWhole);
   // The mask is read only in Custom Mask (corrections D3); the engine refuses a Custom Mask without it.
@@ -2592,6 +2614,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
                                           : opt.sampling == ma2::kSamplingGimm ? perf::Sampling::Gimm
                                           : opt.sampling == ma2::kSamplingBim ? perf::Sampling::Bim
                                                                                   : perf::Sampling::Whole;
+  // The new modes render no filled-in frames: Analyse always runs whole. The user's engine stays in opt.sampling (settingsOf).
+  if (!opt.followPerformance) request.settings.performance.sampling = perf::Sampling::Whole;
   request.target = targetT;
   request.source = sourceT;
   request.canvas = buildCompCanvas(in->pica_basicP, grid, tgNative, tg, sg, re.layer, perf::legacyDonors(sourceT).frames.size(),
@@ -2606,9 +2630,10 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   if (analysisMode == perf::AnalysisMode::People && !tools.empty())
     request.pose = perf::appPoseProvision(shiftloom::fr::defaultDataDir().u8string(), tools, folders.scratch.empty()?tempDirectory():folders.scratch);
 
-  // Reserve the last quarter for independent input verification and the switch.
+  // Reserve the last quarter for independent input verification and the switch. The new modes read no input again
+  // in publication, so they reserve only the last 1%.
   constexpr std::uint64_t total = 10000;
-  constexpr std::uint64_t solved = 7500;
+  const std::uint64_t solved = opt.followPerformance ? 7500 : 9900;
   std::atomic<bool> cancelFlag{false};
   std::atomic<std::uint64_t> done{0};
   AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, precision.world, progress, cancelFlag, done, total);
@@ -2710,7 +2735,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // engines. A v2 record is reused when the C4 timing key recomputed from the fresh reread equals the saved one.
   bool nativeRows = false;  // the reused record is a v1 record: `tg` holds the Target's native frames, not comp ticks
   bool v2Stale = false;     // a saved v2 record exists but its timing key no longer matches (the engine-only restage is then refused)
-  const std::string colour = colourIdentity(in->pica_basicP, precision.world, re.comp);
+  const std::string colour = colourIdentity(in->pica_basicP, precision.world, re.comp) +
+                             (opt.followPerformance ? std::string() : std::string(request.linearInput ? ";linear=1" : ";linear=0"));
   request.timingKeyInputs.colourIdentity = colour;
   diag("analyseNow: colour identity done");
   perf::AnalysisCanvas liveCanvas = request.canvas;  // the canvas of the analysis; the mask planes use its placements
@@ -2807,6 +2833,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // Load the verified timing payload before writing any new slots. A missing or
   // stale generation must still be recoverable through a fresh Analyse.
   const auto reusableTiming = [&]() -> bool {
+    if (!opt.followPerformance) return false;  // the new modes never reuse timing
     if (!request.sampleFast) return false;
     const auto text = stateTextForDraw(in);
     if (text.empty()) return false;
@@ -2882,7 +2909,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
           fresh.sourceWidth = sourceT.formatWidth;
           fresh.sourceHeight = sourceT.formatHeight;
           fresh.canvas = request.canvas;
-          fresh.timingRevision = opt.followPerformance ? 0 : 1;
+          fresh.timingRevision = opt.followPerformance ? 0 : 2;
           fresh.poseModelSha256 = analysisMode == perf::AnalysisMode::People ? perf::poseModelSha256() : std::string();
           fresh.maskBinding = perf::MaskBinding{};
           fresh.maskRows.clear();
@@ -3011,7 +3038,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     if (failure.workerExitUnconfirmed) refuse(failure.message);
     if (cancelFlag.load() || status == perf::Status::Cancelled) throw Aborted();
     if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the analysis failed") : failure.message);
-    if (analysis.recordVersion == 2) {
+    if (analysis.recordVersion >= 2) {
       // The engine cannot know the AE mask layer id or the recorded native digests; the host completes the binding and
       // recomputes the key from the digests this very analysis recorded (the same values a later reread must reproduce).
       if (analysis.maskBinding.present) {
@@ -3113,6 +3140,22 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
       // The store refuses duplicate required inputs; two proof frames may name the same Source frame.
       if (std::find(rec.required.begin(), rec.required.end(), skey) == rec.required.end()) rec.required.push_back(skey);
     }
+    // Record v3 keyed row: the AE media frame number of its AI time (the Retimer key). keyTime is a position in the donor
+    // table, so the number interpolates between the two donor frames it lies between; a whole position takes that frame.
+    if (analysis.recordVersion == 3 && r.keyed) {
+      const double p = r.keyTime;
+      if (!(p >= 0)) refuse("internal: the key time is not a donor position");
+      const double lo = std::floor(p), f = p - lo;
+      const std::size_t n = analysis.donorFrames.size();
+      if (lo >= double(n)) refuse("internal: the key time is out of the donor range");
+      const std::size_t li = static_cast<std::size_t>(lo);
+      double media = double(analysis.donorFrames[li]);
+      if (f != 0) {
+        if (li + 1 >= n) refuse("internal: the key time is out of the donor range");
+        media = double(analysis.donorFrames[li]) + f * double(analysis.donorFrames[li + 1] - analysis.donorFrames[li]);
+      }
+      recipe << "key=" << media << "\n";
+    }
     // This row's payloads: the analysis first, then only the saved slot(s) this row renders from, each under its
     // original engine slot index. A Direct row (including a held row resolving to one) carries no slot payload.
     rec.files.push_back("analysis.txt");
@@ -3168,7 +3211,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
       throw store::StoreError(store::Code::InputsChanged, "Inputs or settings changed during Generate/Analyse; press again");
     // D6: the composition evidence the analysis used - the mask layer binding, its tick mapping and every placement of the
     // canvas - is read again (streams only, no pixels) and must be the same; otherwise the active result stays.
-    if (analysis.recordVersion == 2 && !nativeRows) {
+    if (analysis.recordVersion >= 2 && !nativeRows) {
       try {
         std::optional<MaskRole> maskFresh;
         if (customMask) {
@@ -3196,6 +3239,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // digest and the present flag of every row must equal the saved maskRows (and, when this very analysis read the rows, the
   // native receipt of every row must be the one it recorded); a mismatch keeps the active result.
   const auto recheckMask = [&] {
+    if (!opt.followPerformance) return;  // the new modes read no mask again: the analysis inputs are held
     if (!customMask) return;
     std::vector<perf::MaskRow> rows;
     std::vector<ma::Digest> receipts;
@@ -3233,6 +3277,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   callbacks.settings = [&] { return settingsOf(drawOptions(in)); };
   callbacks.edits = [&] { return editsOf(drawOptions(in)); };
   callbacks.maskConnected = [] { return false; };
+  callbacks.inputsHeld = !opt.followPerformance;  // the new modes: the analysis inputs are proven unchanged, not read again
   // Every store cancellation check - before and during re-verification, and the final check before the
   // durable rename and the manifest switch - refreshes the dialog on this thread: PF_Interrupt_CANCEL
   // caches the cancellation and returns normally; a genuine dialog failure throws by name. The dialog pump lets

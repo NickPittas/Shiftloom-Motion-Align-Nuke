@@ -330,9 +330,11 @@ Manifest PublishJob::publish(const Snapshot& snapshot, const PublishCallbacks& c
   const std::string text = serializeManifest(next);  // fails before anything is published
 
   // S-3: fresh re-read of every evaluated input, then the settings and edit identity.
-  for (const InputRecord& in : next.inputs) {
-    checkCancel();
-    if (digestInput(in.key, cb.reader) != in.digest) changed();
+  if (!cb.inputsHeld) {
+    for (const InputRecord& in : next.inputs) {
+      checkCancel();
+      if (digestInput(in.key, cb.reader) != in.digest) changed();
+    }
   }
   if (cb.maskConnected && cb.maskConnected() != snapshot.maskConnected) changed();
   if (detail::canonicalSettings(cb.settings()) != detail::canonicalSettings(snapshot.settings)) changed();
