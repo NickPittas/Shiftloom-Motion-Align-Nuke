@@ -62,7 +62,8 @@ add_library(shiftloom_ma_engine STATIC
   engine/twopass/Keys.cpp
   engine/twopass/FirstPass.cpp
   engine/twopass/LineUp.cpp
-  engine/twopass/SecondPass.cpp)
+  engine/twopass/SecondPass.cpp
+  engine/twopass/Run.cpp)
 set_target_properties(shiftloom_ma_engine PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
@@ -76,7 +77,8 @@ shiftloom_ma_apply_policy(shiftloom_ma_engine)
 if(SHIFTLOOM_MA_BUILD_CLI)
   add_executable(shiftloom_motion_align
     cli/MotionAlignCli.cpp
-    cli/RawManifest.cpp)
+    cli/RawManifest.cpp
+    engine/perf/Json.cpp)
   target_include_directories(shiftloom_motion_align PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_include_directories(shiftloom_motion_align SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
   target_link_libraries(shiftloom_motion_align PRIVATE shiftloom_ma_engine ${OpenCV_LIBS})

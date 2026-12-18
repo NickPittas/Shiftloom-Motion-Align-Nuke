@@ -4,6 +4,7 @@
 // discovery. NO reconstruction API is called from here.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -35,6 +37,8 @@
 #include "engine/MotionAlignment.h"
 #include "engine/NativeInput.h"
 #include "engine/Proxy.h"
+#include "engine/perf/Json.h"
+#include "engine/twopass/Run.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -2700,6 +2704,516 @@ int cmdFastSolve(const std::vector<std::string>& args) {
   return 0;
 }
 
+// ------------------------------------------------------------------- two-pass (MA2 reference command, plan r4 D8, T11)
+
+namespace tp = shiftloom::ma::twopass;
+
+// Python's round(value, 4) as repr prints it: shortest form, at most 4 decimals, whole numbers with ".0".
+std::string py4(double v) {
+  char b[64];
+  std::snprintf(b, sizeof b, "%.4f", v);
+  std::string s = b;
+  if (s.find('.') == std::string::npos) return s;
+  while (s.size() > 1 && s.back() == '0') s.pop_back();
+  if (s.back() == '.') s.push_back('0');
+  return s;
+}
+
+double parseDouble(const std::string& s, const char* what) {
+  char* end = nullptr;
+  const double v = std::strtod(s.c_str(), &end);
+  if (s.empty() || end != s.c_str() + s.size() || !std::isfinite(v)) fail(2, std::string("invalid number for ") + what + ": " + s);
+  return v;
+}
+
+int parsePositiveInt(const std::string& s, const char* what) {
+  std::int64_t v = 0;
+  auto r = std::from_chars(s.data(), s.data() + s.size(), v);
+  if (s.empty() || r.ec != std::errc() || r.ptr != s.data() + s.size() || v <= 0 || v > 1000000)
+    fail(2, std::string("invalid positive integer for ") + what + ": " + s);
+  return static_cast<int>(v);
+}
+
+// The tool as given, or the first match on PATH (posix_spawn does not search).
+fs::path findTool(const std::map<std::string, std::vector<std::string>>& a, const char* opt, const char* name) {
+  auto it = a.find(opt);
+  if (it != a.end()) return requireFile(it->second[0], opt);
+  const char* path = std::getenv("PATH");
+  std::string list = path != nullptr ? path : "";
+#ifdef _WIN32
+  const char sep = ';';
+  const std::string file = std::string(name) + ".exe";
+#else
+  const char sep = ':';
+  const std::string file = name;
+#endif
+  for (std::size_t from = 0; from <= list.size();) {
+    std::size_t to = list.find(sep, from);
+    if (to == std::string::npos) to = list.size();
+    if (to > from) {
+      const fs::path cand = P(list.substr(from, to - from)) / file;
+      std::error_code ec;
+      if (fs::is_regular_file(cand, ec)) return fs::absolute(cand);
+    }
+    from = to + 1;
+  }
+  fail(2, std::string(name) + " was not found on PATH; give " + opt + " PATH");
+}
+
+struct VideoInfo {
+  int width = 0, height = 0, frames = 0;
+};
+
+// ma2lib.probe arguments; the frame count from nb_frames, or counted when the file has none.
+VideoInfo probeVideo(const fs::path& ffprobe, const fs::path& file) {
+  const std::string text = runCapture(ffprobe, {"-v", "error", "-select_streams", "v:0", "-show_entries",
+                                                "stream=width,height,nb_frames,r_frame_rate", "-of", "json", file.u8string()});
+  Json j = Json::parse(text);
+  const Json* streams = j.find("streams");
+  if (streams == nullptr || streams->size() != 1) fail(3, "no video stream in " + file.u8string());
+  const Json& s = streams->items()[0];
+  VideoInfo v;
+  v.width = static_cast<int>(s.at("width").asInt());
+  v.height = static_cast<int>(s.at("height").asInt());
+  if (v.width < 16 || v.height < 16) fail(3, "invalid picture size in " + file.u8string());
+  auto number = [](const Json& st, const char* key) -> std::int64_t {
+    const Json* f = st.find(key);
+    if (f == nullptr || f->type() != Json::Type::String) return 0;
+    const std::string t = f->asString();
+    std::int64_t n = 0;
+    auto r = std::from_chars(t.data(), t.data() + t.size(), n);
+    return (t.empty() || r.ec != std::errc() || r.ptr != t.data() + t.size()) ? 0 : n;
+  };
+  std::int64_t n = number(s, "nb_frames");
+  if (n <= 0) {
+    const std::string t2 = runCapture(ffprobe, {"-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                                                "stream=nb_read_frames", "-of", "json", file.u8string()});
+    Json j2 = Json::parse(t2);
+    const Json* s2 = j2.find("streams");
+    if (s2 != nullptr && s2->size() == 1) n = number(s2->items()[0], "nb_read_frames");
+  }
+  if (n <= 0 || n > 10000000) fail(3, "cannot count the frames of " + file.u8string());
+  v.frames = static_cast<int>(n);
+  return v;
+}
+
+// ma2lib.decode arguments (Rec.709 limited range to full range RGB 8 bit), read frame by frame from the pipe.
+class Decoder {
+public:
+  Decoder(const fs::path& ffmpeg, const fs::path& file, int w, int h, int maxFrames)
+      : w_(w), h_(h), child_(ffmpeg, args(file, maxFrames)) {}
+  cv::Mat next() {
+    cv::Mat m(h_, w_, CV_8UC3);
+    readExact(child_, m.data, static_cast<std::size_t>(w_) * static_cast<std::size_t>(h_) * 3, "frame");
+    return m;
+  }
+  void finish() {
+    std::uint8_t extra;
+    if (child_.read(&extra, 1) != 0) die("decoder produced more frames than ffprobe reported");
+    const int rc = child_.wait();
+    if (rc != 0) die("ffmpeg decode failed with status " + std::to_string(rc));
+  }
+
+private:
+  static std::vector<std::string> args(const fs::path& file, int maxFrames) {
+    std::vector<std::string> a = {"-v", "error", "-threads", "8", "-i", file.u8string(), "-vf",
+                                  "scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=accurate_rnd+full_chroma_int+bicubic,format=rgb24"};
+    if (maxFrames > 0) {
+      a.push_back("-frames:v");
+      a.push_back(std::to_string(maxFrames));
+    }
+    for (const char* x : {"-f", "rawvideo", "-pix_fmt", "rgb24", "-"}) a.push_back(x);
+    return a;
+  }
+  int w_, h_;
+  Child child_;
+};
+
+// ---- poses file: {"size":[H,W],"T":[per plate frame [person..]],"A":[per AI file [person..]]}; a person has "points" (18 x [x,y],
+// canvas pixels, index 0 = point 5) and "used" (18 flags). engine/perf/Json.h reads at most a few thousand values per document, so the
+// top level is cut by hand and every frame is parsed on its own.
+
+std::size_t skipSpace(const std::string& s, std::size_t i) {
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) ++i;
+  return i;
+}
+
+// End of the value that starts at i (exclusive): the position of the next ',' or closing bracket at depth 0.
+std::size_t valueEnd(const std::string& s, std::size_t i) {
+  int depth = 0;
+  bool str = false;
+  for (; i < s.size(); ++i) {
+    const char c = s[i];
+    if (str) {
+      if (c == '\\') ++i;
+      else if (c == '"') str = false;
+    } else if (c == '"') {
+      str = true;
+    } else if (c == '[' || c == '{') {
+      ++depth;
+    } else if (c == ']' || c == '}') {
+      if (depth == 0) return i;
+      --depth;
+    } else if (c == ',' && depth == 0) {
+      return i;
+    }
+  }
+  return s.size();
+}
+
+std::string trimmed(const std::string& s) {
+  std::size_t a = skipSpace(s, 0), b = s.size();
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\n' || s[b - 1] == '\r')) --b;
+  return s.substr(a, b - a);
+}
+
+std::map<std::string, std::string> splitObject(const std::string& s) {
+  std::map<std::string, std::string> out;
+  std::size_t i = skipSpace(s, 0);
+  if (i >= s.size() || s[i] != '{') fail(3, "the poses file is not a JSON object");
+  ++i;
+  for (;;) {
+    i = skipSpace(s, i);
+    if (i < s.size() && s[i] == ',') {
+      i = skipSpace(s, i + 1);
+    }
+    if (i >= s.size() || s[i] == '}') break;
+    if (s[i] != '"') fail(3, "the poses file has a bad key");
+    const std::size_t k0 = ++i;
+    while (i < s.size() && s[i] != '"') i += s[i] == '\\' ? 2 : 1;
+    const std::string key = s.substr(k0, i - k0);
+    i = skipSpace(s, i + 1);
+    if (i >= s.size() || s[i] != ':') fail(3, "the poses file has a bad key");
+    i = skipSpace(s, i + 1);
+    const std::size_t e = valueEnd(s, i);
+    out[key] = trimmed(s.substr(i, e - i));
+    i = e;
+  }
+  return out;
+}
+
+std::vector<std::string> splitArray(const std::string& s) {
+  std::vector<std::string> out;
+  std::size_t i = skipSpace(s, 0);
+  if (i >= s.size() || s[i] != '[') fail(3, "the poses file has a list that is not a JSON array");
+  i = skipSpace(s, i + 1);
+  while (i < s.size() && s[i] != ']') {
+    const std::size_t e = valueEnd(s, i);
+    out.push_back(trimmed(s.substr(i, e - i)));
+    i = e;
+    if (i < s.size() && s[i] == ',') i = skipSpace(s, i + 1);
+  }
+  return out;
+}
+
+perf::TrackedPeople parsePeople(const std::string& text) {
+  perf::Json j;
+  if (!perf::Json::parse(text, j) || j.type != perf::Json::Type::Array) fail(3, "the poses file has a bad frame entry");
+  perf::TrackedPeople people;
+  for (const perf::Json& pj : j.items) {
+    const perf::Json* pts = pj.get("points");
+    const perf::Json* used = pj.get("used");
+    if (pts == nullptr || used == nullptr || pts->type != perf::Json::Type::Array || used->type != perf::Json::Type::Array ||
+        pts->items.size() != perf::kTrackPoints || used->items.size() != perf::kTrackPoints)
+      fail(3, "a person in the poses file needs 18 points and 18 used flags");
+    perf::TrackedPerson p;
+    bool any = false;
+    for (std::size_t k = 0; k < perf::kTrackPoints; ++k) {
+      const perf::Json& pt = pts->items[k];
+      if (pt.type != perf::Json::Type::Array || pt.items.size() < 2 || pt.items[0].type != perf::Json::Type::Number ||
+          pt.items[1].type != perf::Json::Type::Number || used->items[k].type != perf::Json::Type::Bool)
+        fail(3, "a point in the poses file is malformed");
+      p.x[k] = static_cast<float>(pt.items[0].number);
+      p.y[k] = static_cast<float>(pt.items[1].number);
+      p.visible[k] = used->items[k].boolean;
+      if (!p.visible[k]) continue;
+      if (!any) {
+        p.x0 = p.x1 = p.x[k];
+        p.y0 = p.y1 = p.y[k];
+        any = true;
+      } else {
+        p.x0 = std::min(p.x0, p.x[k]);
+        p.x1 = std::max(p.x1, p.x[k]);
+        p.y0 = std::min(p.y0, p.y[k]);
+        p.y1 = std::max(p.y1, p.y[k]);
+      }
+    }
+    if (any) people.push_back(p);
+  }
+  return people;
+}
+
+void loadPoses(const fs::path& file, int canvasW, int canvasH, int plateRows, int aiFiles, tp::RunInput& in) {
+  std::ifstream f(file, std::ios::binary);
+  if (!f) fail(4, "cannot open " + file.u8string());
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  const auto top = splitObject(text);
+  for (const char* k : {"size", "T", "A"})
+    if (top.find(k) == top.end()) fail(3, std::string("the poses file has no \"") + k + "\"");
+  perf::Json sz;
+  if (!perf::Json::parse(top.at("size"), sz) || sz.type != perf::Json::Type::Array || sz.items.size() != 2 ||
+      !sz.items[0].isNumber(canvasH) || !sz.items[1].isNumber(canvasW))
+    fail(3, "the poses file size [H,W] does not match --comp");
+  const std::vector<std::string> t = splitArray(top.at("T")), a = splitArray(top.at("A"));
+  if (static_cast<int>(t.size()) < plateRows) fail(3, "the poses file has fewer plate frames than --rows");
+  if (static_cast<int>(a.size()) != aiFiles) fail(3, "the poses file does not have one entry per AI frame");
+  for (int i = 0; i < plateRows; ++i) in.platePeople.push_back(parsePeople(t[static_cast<std::size_t>(i)]));
+  for (const std::string& e : a) in.aiPeople.push_back(parsePeople(e));
+}
+
+const char* actionName(tp::FirstAction a) {
+  switch (a) {
+    case tp::FirstAction::Keep: return "KEEP";
+    case tp::FirstAction::Move: return "MOVE";
+    case tp::FirstAction::Slip: return "SLIP";
+    case tp::FirstAction::Flag: return "FLAG";
+    case tp::FirstAction::BackNew: return "BACK-NEW";
+    case tp::FirstAction::BackCut: return "BACK-CUT";
+    case tp::FirstAction::NoAiFrame: return "NO-AI-FRAME";
+    case tp::FirstAction::Frozen: break;
+  }
+  return "FROZEN";
+}
+
+void writeText(const fs::path& file, const std::string& text) {
+  std::ofstream out(file, std::ios::binary | std::ios::trunc);
+  if (!out) fail(4, "cannot create " + file.u8string());
+  out.write(text.data(), static_cast<std::streamsize>(text.size()));
+  out.flush();
+  if (!out) fail(4, "write failed (disk full?): " + file.u8string());
+}
+
+// The directory or one of its parents holds a git repository: results never go there.
+bool insideRepo(const fs::path& dir) {
+  std::error_code ec;
+  fs::path p = fs::weakly_canonical(dir, ec);
+  if (ec) p = dir;
+  for (; !p.empty(); p = p.parent_path()) {
+    if (fs::exists(p / ".git", ec)) return true;
+    if (p == p.parent_path()) break;
+  }
+  return false;
+}
+
+const char* partEText(tp::PartEState s) { return s == tp::PartEState::Pass ? "Pass" : s == tp::PartEState::Fail ? "Fail" : "NA"; }
+
+void twoPassUsage() {
+  std::fputs(
+      "usage:\n"
+      "  shiftloom_motion_align two-pass --plate FILE --ai FILE --comp W H --rows N --plate-fps F --ai-fps F --scale PERCENT\n"
+      "      --anchor X Y --pos X Y --out DIR --name NAME [--people | --line-up] [--poses FILE] [--live] [--cache-mb N]\n"
+      "      [--ffmpeg PATH] [--ffprobe PATH]\n"
+      "  Runs the MA2 two-pass timing on two video files and writes NAME_first.csv, NAME_keys.csv, NAME_retimer_time.csv,\n"
+      "  NAME_clean_keys.csv and NAME_pass2.txt into DIR (never inside a git repository), and prints the seconds per stage.\n"
+      "  --rows N      plate frames used (at most the frames in the file)\n"
+      "  --scale/--anchor/--pos  layer transform of the AI video on the comp (plate: identity)\n"
+      "  --people      person area for the first pass, line-up only when the mismatch test says so (needs --poses)\n"
+      "  --line-up     line up the AI video by body tracking whenever a clear person is found (needs --poses)\n"
+      "  --poses FILE  tracked points {\"size\":[H,W],\"T\":[...],\"A\":[...]} in comp pixels\n"
+      "  --live        takes the live Difference pictures and prints their count; nothing is written\n"
+      "  --cache-mb N  budget of derived pictures in MB (default 8192)\n"
+      "  ffmpeg/ffprobe are found on PATH unless given. rc: 0 ok, 2 usage, 3 bad input, 4 I/O, 130 cancelled, 1 other.\n",
+      stdout);
+}
+
+int cmdTwoPass(const std::vector<std::string>& args) {
+  for (const auto& x : args)
+    if (x == "--help" || x == "-h") {
+      twoPassUsage();
+      return 0;
+    }
+  ArgMap a;
+  try {
+    a = parseArgs(args,
+                  {{"--plate", 1}, {"--ai", 1}, {"--comp", 2}, {"--rows", 1}, {"--plate-fps", 1}, {"--ai-fps", 1}, {"--scale", 1},
+                   {"--anchor", 2}, {"--pos", 2}, {"--out", 1}, {"--name", 1}, {"--people", 0}, {"--line-up", 0}, {"--poses", 1},
+                   {"--live", 0}, {"--cache-mb", 1}, {"--ffmpeg", 1}, {"--ffprobe", 1}},
+                  {}, {"--people", "--line-up", "--poses", "--live", "--cache-mb", "--ffmpeg", "--ffprobe"});
+  } catch (const std::exception& e) {
+    fail(2, e.what());
+  }
+  if (!littleEndianHost()) fail(1, "big-endian hosts are not supported");
+  const bool people = a.count("--people") != 0, lineUp = a.count("--line-up") != 0, live = a.count("--live") != 0;
+  if (people && lineUp) fail(2, "--people and --line-up cannot be used together");
+  if ((people || lineUp) && !a.count("--poses")) fail(2, "--people and --line-up need --poses");
+  const int W = parsePositiveInt(a["--comp"][0], "--comp W"), H = parsePositiveInt(a["--comp"][1], "--comp H");
+  if (W < 16 || H < 16) fail(2, "--comp must be at least 16 x 16");
+  const int rows = parsePositiveInt(a["--rows"][0], "--rows");
+  const double plateFps = parseDouble(a["--plate-fps"][0], "--plate-fps"), aiFps = parseDouble(a["--ai-fps"][0], "--ai-fps");
+  const double scale = parseDouble(a["--scale"][0], "--scale");
+  if (!(plateFps > 0) || !(aiFps > 0) || !(scale > 0)) fail(2, "--plate-fps, --ai-fps and --scale must be above zero");
+  const double ax = parseDouble(a["--anchor"][0], "--anchor X"), ay = parseDouble(a["--anchor"][1], "--anchor Y");
+  const double px = parseDouble(a["--pos"][0], "--pos X"), py = parseDouble(a["--pos"][1], "--pos Y");
+  const int cacheMb = a.count("--cache-mb") ? parsePositiveInt(a["--cache-mb"][0], "--cache-mb") : 8192;
+  const std::string name = a["--name"][0];
+  if (name.empty() || name.find_first_of("/\\") != std::string::npos) fail(2, "--name must be a plain file name prefix");
+  const fs::path plateFile = requireFile(a["--plate"][0], "--plate"), aiFile = requireFile(a["--ai"][0], "--ai");
+  const fs::path outDir = fs::absolute(P(a["--out"][0]));
+  if (insideRepo(outDir)) fail(2, "--out is inside a git repository; results are not written there");
+  const fs::path ffmpeg = findTool(a, "--ffmpeg", "ffmpeg"), ffprobe = findTool(a, "--ffprobe", "ffprobe");
+
+  const auto tStart = std::chrono::steady_clock::now();
+  auto since = [](std::chrono::steady_clock::time_point t) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+  };
+  const VideoInfo pi = probeVideo(ffprobe, plateFile), ai = probeVideo(ffprobe, aiFile);
+  if (rows > pi.frames) fail(2, "--rows is larger than the " + std::to_string(pi.frames) + " frames of the plate");
+
+  tp::RunInput in;
+  in.canvas = cv::Size(W, H);
+  in.plateRows = rows;
+  in.aiFiles = ai.frames;
+  in.filesPerRow = aiFps / plateFps;
+  in.rowName = [](int t) { return std::to_string(t); };
+  in.lineUp = people ? tp::LineUpMode::People : lineUp ? tp::LineUpMode::Option : tp::LineUpMode::Off;
+  if (people || lineUp) loadPoses(requireFile(a["--poses"][0], "--poses"), W, H, rows, ai.frames, in);
+
+  // Layer transform of the AI video. Affine2 is canvas = [a b; c d] p + t with pixel centres at +0.5; Frames::indexMatrix adds
+  // 0.5 * (a + b - 1) and 0.5 * (c + d - 1) to t. ma2lib.place_matrix has the index form [s 0 px - s*ax + 0.5*(s-1); ...], so
+  // a = d = s, b = c = 0, tx = px - s*ax, ty = py - s*ay. Scale 100 with anchor = position is the identity (pixel exact).
+  const double s = scale / 100.0;
+  perf::Affine2 aiPlace;
+  aiPlace.a = s;
+  aiPlace.b = 0;
+  aiPlace.c = 0;
+  aiPlace.d = s;
+  aiPlace.tx = px - s * ax;
+  aiPlace.ty = py - s * ay;
+  const perf::Affine2 platePlace;
+  const perf::ClipPoly noClip;
+
+  const perf::CancelFn cancel = [] { return cancelFlag().load(); };
+  tp::RowPool pool(cancel);
+  tp::LookSink sink;
+  std::atomic<double> fraction{0.0};
+  tp::LookHooks hooks;
+  hooks.look = &sink;
+  hooks.fraction = &fraction;
+  std::size_t liveCount = 0;
+  if (live)
+    pool.setPump([&] {
+      tp::LookPicture pic;
+      if (sink.take(pic)) ++liveCount;
+    });
+  tp::Frames frames(W, H, rows, ai.frames, static_cast<std::size_t>(cacheMb) * 1024u * 1024u, pool, cancel);
+
+  tp::RunResult res;
+  double secondsDecode = 0;
+  try {
+    const auto tDecode = std::chrono::steady_clock::now();
+    Decoder pd(ffmpeg, plateFile, pi.width, pi.height, rows), ad(ffmpeg, aiFile, ai.width, ai.height, 0);
+    for (int i = 0, j = 0; i < rows || j < ai.frames;) {
+      if (i < rows) {
+        frames.addPlate(i, pd.next(), platePlace, noClip);
+        ++i;
+      }
+      if (j < ai.frames) {
+        frames.addAi(j, ad.next(), aiPlace, noClip);
+        ++j;
+      }
+    }
+    pd.finish();
+    ad.finish();
+    secondsDecode = since(tDecode);
+    res = tp::run(frames, in, pool, live ? &hooks : nullptr);
+  } catch (const perf::Error& e) {
+    if (e.status == perf::Status::Cancelled) throw Cancelled{};
+    fail(e.status == perf::Status::InvalidInput ? 3 : 1, e.what());
+  }
+  if (live) {
+    tp::LookPicture pic;
+    if (sink.take(pic)) ++liveCount;
+  }
+
+  // ---- result tables. Nothing is written with --live.
+  if (!live) {
+    std::error_code ec;
+    fs::create_directories(outDir, ec);
+    if (ec || !fs::is_directory(outDir)) fail(4, "cannot create " + outDir.u8string());
+    const int n = rows;
+    std::string first = "t,status,B_file,B_action,B_shift\n", keys = "t,source,decision,ai_file\n",
+                curve = "t,ai_time,has_key\n", clean = "t,ai_time\n";
+    for (int t = 0; t < n; ++t) {
+      const tp::FirstRow& fr = res.first.rows[static_cast<std::size_t>(t)];
+      if (fr.action == tp::FirstAction::Frozen) {
+        first += std::to_string(t) + ",FROZEN,,,\n";
+        continue;
+      }
+      first += std::to_string(t) + ",real," + (fr.file >= 0 ? std::to_string(fr.file) : std::string()) + "," +
+               actionName(fr.action) + "," +
+               (fr.slot >= 0 ? std::to_string(fr.slot - (t - res.first.slotOffset)) : std::string()) + "\n";
+    }
+    int lastWithAi = -1;
+    for (int t = 0; t < n; ++t) {
+      const tp::RowKind k = res.rows[static_cast<std::size_t>(t)].kind;
+      if (k != tp::RowKind::Frozen && k != tp::RowKind::NoAi) lastWithAi = t;
+    }
+    for (int t = 0; t < n; ++t) {
+      const tp::RunRow& r = res.rows[static_cast<std::size_t>(t)];
+      if (r.kind == tp::RowKind::Frozen) continue;
+      const tp::SecondPassRow& sp = res.second.rows[static_cast<std::size_t>(t)];
+      const char* src = sp.source == tp::RowSource::Manual ? "manual"
+                        : (sp.source == tp::RowSource::SecondPass && !sp.candidates.empty()) ? "second_pass" : "first_pass";
+      const bool keep = r.kind == tp::RowKind::Keep;
+      keys += std::to_string(t) + "," + src + "," + (keep ? "KEEP" : "INTERPOLATE") + "," +
+              (keep ? std::to_string(static_cast<long long>(std::llround(r.aiTime))) : std::string()) + "\n";
+      if (t > lastWithAi) continue;  // after the last usable AI picture
+      curve += std::to_string(t) + "," + py4(r.aiTime) + "," + (r.fullKey ? "1" : "0") + "\n";
+      if (r.key) clean += std::to_string(t) + "," + py4(r.aiTime) + "\n";
+    }
+
+    // pass2.txt: every check, every tested row, the line-up and the notices.
+    auto certainFile = [&](int r) {
+      auto m = in.manual.find(r);
+      if (m != in.manual.end() && res.rows[static_cast<std::size_t>(r)].kind != tp::RowKind::Frozen) return m->second;
+      const tp::FirstRow& fr = res.checked.rows[static_cast<std::size_t>(r)];
+      return fr.certain() ? fr.file : -1;
+    };
+    std::string p2 = "# check of certain rows: row, file, block share, failed\n";
+    for (const tp::CertainCheck& c : res.checks)
+      p2 += "check row " + std::to_string(c.row) + " file " + std::to_string(c.file) + " share " + py4(c.share) + " failed " +
+            (c.failed ? "yes" : "no") + "\n";
+    p2 += "# tested rows\n";
+    for (int t = 0; t < n; ++t) {
+      const tp::SecondPassRow& sp = res.second.rows[static_cast<std::size_t>(t)];
+      if (sp.source != tp::RowSource::SecondPass) continue;
+      int tl = -1, tr = -1;
+      for (int q = t - 1; q >= 0 && tl < 0; --q)
+        if (certainFile(q) >= 0) tl = q;
+      for (int q = t + 1; q < n && tr < 0; ++q)
+        if (certainFile(q) >= 0) tr = q;
+      p2 += "row " + std::to_string(t) + " left " + (tl >= 0 ? std::to_string(tl) + ":" + std::to_string(certainFile(tl)) : "-") +
+            " right " + (tr >= 0 ? std::to_string(tr) + ":" + std::to_string(certainFile(tr)) : "-") + "\n";
+      for (const tp::CandidateResult& c : sp.candidates)
+        p2 += "  file " + std::to_string(c.file) + " timing " + std::to_string(c.timingTiles) + " usable " +
+              std::to_string(c.usableTa) + " usableShare " + py4(c.usableShare) + " silence " + (c.silence ? "Y" : "N") + " lag " +
+              (c.lag ? "Y" : "N") + " medAlongPx " + py4(c.medAlongPx) + " medAlongFrac " + py4(c.medAlongFrac) + " block " +
+              py4(c.blockShare) + " E " + partEText(c.partE) + " side " + c.partESide + " broken " + c.partEBroken + " score " +
+              py4(c.partEScore) + " ref " + py4(c.partERef) + " ratio " + py4(c.partERatio) + " ratioL " + py4(c.partERatioL) +
+              " ratioR " + py4(c.partERatioR) + " passed " + (c.passed ? "Y" : "N") + "\n";
+      p2 += "  decision " + (sp.file >= 0 ? "file " + std::to_string(sp.file) : std::string("none")) + " reason " + sp.reason + "\n";
+    }
+    p2 += "# line-up\nused " + std::string(res.lineUp.used ? "yes" : "no") + " found " + (res.lineUp.found ? "yes" : "no") + " offset " +
+          std::to_string(res.lineUp.offset) + " size " + py4(res.lineUp.size) + " shift " + py4(res.lineUp.shift.x) + " " +
+          py4(res.lineUp.shift.y) + " usable " + py4(res.lineUp.usableShare) + " jointChanges " + std::to_string(res.joint.size()) +
+          "\n# notices\n";
+    for (const std::string& note : res.notices) p2 += note + "\n";
+
+    writeText(outDir / (name + "_first.csv"), first);
+    writeText(outDir / (name + "_keys.csv"), keys);
+    writeText(outDir / (name + "_retimer_time.csv"), curve);
+    writeText(outDir / (name + "_clean_keys.csv"), clean);
+    writeText(outDir / (name + "_pass2.txt"), p2);
+  }
+
+  std::printf("two-pass ok\nseconds: decode+place %.3f finish %.3f line-up %.3f first-pass %.3f check %.3f second-pass %.3f total %.3f\n",
+              secondsDecode, res.secondsFinish, res.secondsLineUp, res.secondsFirst, res.secondsCheck, res.secondsSecond, since(tStart));
+  std::printf("%d kept, %d filled in\n", res.kept, res.filled);
+  for (const std::string& note : res.notices) std::printf("%s\n", note.c_str());
+  if (live) std::printf("live pictures taken: %zu\n", liveCount);
+  return 0;
+}
+
 void usage() {
   std::fputs(
       "usage:\n"
@@ -2715,6 +3229,9 @@ void usage() {
       "  shiftloom_motion_align fast-solve --ffmpeg PATH --target MOVIE --source MOVIE --out FILE.json [--opencv-lib-dir DIR]\n"
       "      (shared fast CPU solver: 640x360 area-gray planes via ffmpeg -> one native render recipe per Target frame; rc 5 = OpenCV\n"
       "       binding/policy refused, 3 = refused input such as unequal shot counts, prior output preserved)\n"
+      "  shiftloom_motion_align two-pass --plate FILE --ai FILE --comp W H --rows N --plate-fps F --ai-fps F --scale PERCENT\n"
+      "      --anchor X Y --pos X Y --out DIR --name NAME [--people | --line-up] [--poses FILE] [--live] [--cache-mb N]\n"
+      "      [--ffmpeg PATH] [--ffprobe PATH]   (MA2 two-pass timing reference; `two-pass --help` lists the outputs)\n"
       "  shiftloom_motion_align dump-proxy --manifest FILE --out-dir DIR\n"
       "      (diagnostic: byte-exact stored Q/F Y8 + Yf32 planes per frame and role, dump-proxy.json index)\n"
       "  shiftloom_motion_align calibrate --residuals FILE --environment FILE --out FILE\n"
@@ -2746,6 +3263,7 @@ int realMain(const std::vector<std::string>& argv) {
     if (argv[1] == "calibrate") return cmdCalibrate(rest);
     if (argv[1] == "dump-proxy") return cmdDumpProxy(rest);
     if (argv[1] == "fast-solve") return cmdFastSolve(rest);
+    if (argv[1] == "two-pass") return cmdTwoPass(rest);
     std::fprintf(stderr, "unknown command: %s\n", argv[1].c_str());
     usage();
     return 2;

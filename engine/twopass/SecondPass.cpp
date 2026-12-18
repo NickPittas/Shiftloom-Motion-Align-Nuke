@@ -1195,10 +1195,16 @@ SecondPassResult runSecondPass(const Frames& frames, Tiles& tiles, const FirstPa
     ki.groupOfFile[static_cast<std::size_t>(f)] = frames.groupOfFile(f);
     ki.rawFile[static_cast<std::size_t>(f)] = frames.rawFile(f);
   }
+  // Rows before the AI video starts (slot offset above 0, no AI frame, not manual) go to the key builder like frozen rows: no key,
+  // no spacing. They are marked NoAi afterwards and reported as a stretch without an AI picture.
+  std::vector<char> beforeAi(static_cast<std::size_t>(n), 0);
+  for (int t = 0; t < first.slotOffset && t < n; ++t)
+    if (first.rows[static_cast<std::size_t>(t)].action == FirstAction::NoAiFrame && !isManual[static_cast<std::size_t>(t)])
+      beforeAi[static_cast<std::size_t>(t)] = 1;
   for (int t = 0; t < n; ++t) {
     KeyInput::Row& kr = ki.rows[static_cast<std::size_t>(t)];
     SecondPassRow& row = result.rows[static_cast<std::size_t>(t)];
-    kr.frozen = frames.frozen(t);
+    kr.frozen = frames.frozen(t) || beforeAi[static_cast<std::size_t>(t)];
     if (isManual[static_cast<std::size_t>(t)]) {
       kr.manual = true;
       kr.file = manual.at(t);
@@ -1214,10 +1220,24 @@ SecondPassResult runSecondPass(const Frames& frames, Tiles& tiles, const FirstPa
       kr.file = row.file;
     } else {
       row.source = RowSource::None;
-      row.reason = kr.frozen ? "frozen copy of the frame before" : "no AI frame";
+      row.reason = frames.frozen(t) ? "frozen copy of the frame before" : "no AI frame";
     }
   }
   result.keys = buildKeys(ki);
+  std::vector<std::pair<int, int>> stretches = result.keys.noAi;
+  for (int t = 0; t < n; ++t) {
+    if (!beforeAi[static_cast<std::size_t>(t)]) continue;
+    result.keys.rows[static_cast<std::size_t>(t)].kind = RowKind::NoAi;
+    stretches.emplace_back(t, t);  // merged below with its neighbours and with the builder's own stretches
+  }
+  std::sort(stretches.begin(), stretches.end());
+  result.keys.noAi.clear();
+  for (const auto& s : stretches) {
+    if (!result.keys.noAi.empty() && s.first <= result.keys.noAi.back().second + 1)
+      result.keys.noAi.back().second = std::max(result.keys.noAi.back().second, s.second);
+    else
+      result.keys.noAi.push_back(s);
+  }
   return result;
 }
 
