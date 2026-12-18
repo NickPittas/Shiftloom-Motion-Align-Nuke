@@ -143,7 +143,8 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
     refuse("Check Source fps.");
   const double now = double(in->current_time) * fps / in->time_scale;
   double at = mode == 1 ? now * get(2) / 100 : mode == 2 ? get(3) : now;
-  if (std::abs(at - std::round(at)) < 1e-7)
+  // Source frame: the line between two keys lands a hair off a whole frame. Such a frame stays the untouched original.
+  if (std::abs(at - std::round(at)) < (mode == 2 ? 1e-3 : 1e-7))
     at = std::round(at);
   double a = std::floor(at), b = std::ceil(at);
   if (mode == 3) {
