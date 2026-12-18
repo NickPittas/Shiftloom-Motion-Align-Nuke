@@ -112,23 +112,57 @@ class Installer {
     }
     static string log, step="Starting setup";
     static readonly object logLock=new object();
+    // Lines written before the window exists; they are shown in the window once it is created.
+    static readonly List<string> early=new List<string>();
+    static readonly object progressLock=new object();
+    static double done;
+    static int shownPercent=-1;
+    static string shownText;
     static void Report(string format,params object[] args) {
         string line=args.Length==0?format:String.Format(format,args);
         lock(logLock) {
-
             if(log!=null) try { File.AppendAllText(log,line+Environment.NewLine); }
             catch(IOException) { log=null; }
             catch(UnauthorizedAccessException) { log=null; }
+            if(wizard!=null) wizard.AddLog(line);
+            else if(!quiet) early.Add(line);
         }
     }
-    static void Step(string text) { step=text; Report(text); if(wizard!=null) wizard.UpdateStep(text,-1); }
-    static void Run(string program,string args,string cwd) {
+    // Keeps the highest overall percentage; the window is updated only when the shown number or text changes.
+    static void Progress(double percent,string text) {
+        lock(progressLock) {
+            if(percent>done) done=percent;
+            if(wizard==null) return;
+            int whole=(int)done;
+            if(whole==shownPercent && text==shownText) return;
+            shownPercent=whole;
+            shownText=text;
+            wizard.UpdateStep(text,whole);
+        }
+    }
+    static void Step(string text) { step=text; Report(text); Progress(done,text); }
+    static void StepAt(string text,double percent) { step=text; Report(text); Progress(percent,text); }
+    static void ReportDownload(string name,long received,long bytes,long before,long total,int number,int count) {
+        Progress(60.0*(before+received)/total,"Downloading "+name+"   "+(received/1048576)+" of "+(bytes/1048576)+" MB"+Environment.NewLine+"Package "+number+" of "+count);
+    }
+    // onLine, when set, receives every output and error line; lines that do not start with "x " are also logged and kept as detail.
+    static void Run(string program,string args,string cwd,Action<string> onLine=null) {
         var info = new ProcessStartInfo(program,args){UseShellExecute=false,WorkingDirectory=cwd,
             RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true};
         string detail=null;
         using(var p = new Process { StartInfo=info }) {
-            p.OutputDataReceived+=(sender,e)=>{if(e.Data!=null)Report(e.Data);};
-            p.ErrorDataReceived+=(sender,e)=>{if(!String.IsNullOrWhiteSpace(e.Data)){detail=e.Data;Report(e.Data);}};
+            p.OutputDataReceived+=(sender,e)=>{
+                if(e.Data==null) return;
+                if(onLine==null) { Report(e.Data); return; }
+                onLine(e.Data);
+                if(!e.Data.StartsWith("x ",StringComparison.Ordinal)) { detail=e.Data; Report(e.Data); }
+            };
+            p.ErrorDataReceived+=(sender,e)=>{
+                if(String.IsNullOrWhiteSpace(e.Data)) return;
+                if(onLine==null) { detail=e.Data; Report(e.Data); return; }
+                onLine(e.Data);
+                if(!e.Data.StartsWith("x ",StringComparison.Ordinal)) { detail=e.Data; Report(e.Data); }
+            };
             p.Start();
             p.BeginOutputReadLine();
             p.BeginErrorReadLine();
@@ -140,8 +174,10 @@ class Installer {
         if(!File.Exists(path)||new FileInfo(path).Length==0)
             throw new Exception("Missing or empty file: "+path+". Run the online installer again as the Windows user who runs AE.");
     }
-    static void Verify() {
-        Step("Checking the installed effects and panel");
+    // Seven steps share the range from..100; each step shows its start value.
+    static void Verify(double from) {
+        double share=(100-from)/7;
+        StepAt("Checking the installed effects and panel",from);
         Require(Path.Combine(support,"AfterFX.exe"));
         var plugins=Path.Combine(support,"Plug-ins","Shiftloom");
         foreach(var name in new[]{"ShiftloomControls.aex","ShiftloomFrameRepairAE.aex","ShiftloomMotionAlign2AE.aex",
@@ -149,22 +185,22 @@ class Installer {
             Require(Path.Combine(plugins,name));
         foreach(var name in new[]{"CSXS/manifest.xml","META-INF/signatures.xml","index.html","panel.css","panel.js","host/bridge.jsx"})
             Require(Path.Combine(panel,name));
-        Step("Checking bundled FFmpeg interpolation");
+        StepAt("Checking bundled FFmpeg interpolation",from+share*1);
         Run(Path.Combine(plugins,"tools","ffmpeg.exe"),"-hide_banner -loglevel error -h filter=minterpolate",plugins);
         if(!String.IsNullOrEmpty(Environment.GetEnvironmentVariable("SHIFTLOOM_PLUGIN_RUNTIME")))
             throw new Exception("A custom SHIFTLOOM_PLUGIN_RUNTIME overrides the installed runtime.");
         var runtime=Path.Combine(root,"runtime");
-        Step("Checking bundled Python 3.12.9");
+        StepAt("Checking bundled Python 3.12.9",from+share*2);
         Require(Path.Combine(runtime,"cpython/python.exe"));
         const string prefix="import sys,os; print(sys.executable,sys.version); assert sys.version_info[:3]==(3,12,9) and os.path.samefile(sys.base_prefix,'cpython'),'Wrong Python environment'; ";
         Run(Path.Combine(runtime,"cpython/python.exe"),"-I -B -c \""+prefix+"print('Python OK')\"",runtime);
-        Step("Loading the Face and pose models in the bundled environment");
+        StepAt("Loading the Face and pose models in the bundled environment",from+share*3);
         Require(Path.Combine(runtime,"python/motion-align-face/1.4.0/ready.json"));
         Require(Path.Combine(runtime,"models/motion-align-pose/e356612/pose_landmarker_full.task"));
         var face=Path.Combine(runtime,"python/motion-align-face/1.4.0/venv/Scripts/python.exe");
         Require(face);
         Run(face,"-I -B -c \""+prefix+"import mediapipe as m; m.tasks.vision.FaceLandmarker.create_from_model_path('models/motion-align-face/float16-1/face_landmarker.task').close(); m.tasks.vision.PoseLandmarker.create_from_model_path('models/motion-align-pose/e356612/pose_landmarker_full.task').close(); print('Face and pose models loaded')\"",runtime);
-        Step("Loading RIFE weights and interpolating a frame on the NVIDIA GPU");
+        StepAt("Loading RIFE weights and interpolating a frame on the NVIDIA GPU",from+share*4);
         var rife=Path.Combine(runtime,"python/rife/venv/Scripts/python.exe");
         Require(rife);
         Run(rife,"-I -B -c \""+prefix+
@@ -176,8 +212,9 @@ class Installer {
             Path.Combine(plugins,"rife_worker.py")+"\" \""+Path.Combine(plugins,"tools/rife_worker.py")+"\"",runtime);
         var vfi=Path.Combine(runtime,"python/vfi/venv/Scripts/python.exe");
         Require(vfi);
+        int index=5;
         foreach(var vname in new[]{"gimm","bim"}) {
-            Step("Loading "+(vname=="gimm"?"GIMM-VFI":"BiM-VFI")+" weights and interpolating a frame on the NVIDIA GPU");
+            StepAt("Loading "+(vname=="gimm"?"GIMM-VFI":"BiM-VFI")+" weights and interpolating a frame on the NVIDIA GPU",from+share*index++);
             Run(vfi,"-I -B -c \""+prefix+
                 "import runpy,numpy as np,json,hashlib; profile=json.load(open('rife-profiles/"+vname+"-cuda.json')); w=runpy.run_path(sys.argv[1]); "+
                 "m,t,d,i=w['load_runtime']({'runtime_dir':'python/vfi','backend':'cuda','model':'"+vname+"'}); print(i['device_name']); "+
@@ -192,7 +229,7 @@ class Installer {
         using(var sha=SHA256.Create()) using(var f=File.OpenRead(path))
             return BitConverter.ToString(sha.ComputeHash(f)).Replace("-","").ToLowerInvariant()==hash;
     }
-    static string Fetch(string name,string hash,long bytes) {
+    static string Fetch(string name,string hash,long bytes,long before,long total,int number,int count) {
         // An embedded effects archive lets a trial use the public runtime
         // without ever substituting a previous release's effects.
         using(var embedded=typeof(Installer).Assembly.GetManifestResourceStream(name)) {
@@ -225,17 +262,12 @@ class Installer {
                 using(var input=client.OpenRead(url+name))
                 using(var output=File.Create(tmp)) {
                     var buffer=new byte[131072];
-                    int n,last=-1; long received=0;
+                    int n; long received=0;
                     while((n=input.Read(buffer,0,buffer.Length))>0) {
                         output.Write(buffer,0,n);
                         received+=n;
                         if(received>bytes) throw new InvalidDataException("Unexpected download size for "+name);
-                        int percent=(int)(100*received/bytes);
-                        if(wizard!=null && last!=percent) {
-                            last=percent;
-                            wizard.UpdateStep("Downloading "+name+"   "+percent+"%"+Environment.NewLine+
-                                (received/1048576)+" of "+(bytes/1048576)+" MB",percent);
-                        }
+                        ReportDownload(name,received,bytes,before,total,number,count);
                     }
                 }
             }
@@ -245,10 +277,18 @@ class Installer {
                     throw new Exception("Could not download "+name+" ("+e.Status+"). "+e.Message,e);
                 // Retry using the Windows downloader without user config or credentials.
                 Report("Retrying "+name+" with Windows HTTPS ("+e.Status+").");
+                System.Threading.Timer poll=null;
                 try {
+                    poll=new System.Threading.Timer(delegate {
+                        try { ReportDownload(name,Math.Min(new FileInfo(tmp).Length,bytes),bytes,before,total,number,count); }
+                        catch(IOException) {}
+                        catch(UnauthorizedAccessException) {}
+                    },null,500,500);
                     Run(curl,"-q --silent --show-error --fail --location --proto =https --proto-redir =https --retry 2 --output "+name+" "+url+name,stage);
                 } catch(Exception retry) {
                     throw new Exception("Could not download "+name+". "+e.Message+" "+retry.Message,retry);
+                } finally {
+                    if(poll!=null) poll.Dispose();
                 }
             }
         }
@@ -291,18 +331,46 @@ class Installer {
             Directory.CreateDirectory(appStage);
         }
         var runtime=Path.Combine(root,"runtime");
-        Step("Downloading and verifying packages");
-        var packages=new List<string>();
+        StepAt("Downloading and verifying packages",0);
+        var rows=new List<string[]>();
         using(var sr=new StreamReader(typeof(Installer).Assembly.GetManifestResourceStream("assets.txt"))) {
             string line;
-            while((line=sr.ReadLine())!=null) {
-                var row=line.Split(' ');
-                packages.Add(Fetch(row[0],row[2],long.Parse(row[1])));
-            }
+            while((line=sr.ReadLine())!=null) rows.Add(line.Split(' '));
         }
-        foreach(var file in packages) {
-            Step("Extracting "+Path.GetFileName(file));
-            Run(Path.Combine(Environment.SystemDirectory,"tar.exe"),"-xf \""+file+"\"",Path.GetFileName(file)=="ae2026-effects.zip"?appStage:stage);
+        long total=0;
+        foreach(var row in rows) total+=long.Parse(row[1]);
+        var packages=new List<string>();
+        var sizes=new List<long>();
+        long before=0;
+        for(int i=0;i<rows.Count;i++) {
+            var row=rows[i];
+            long bytes=long.Parse(row[1]);
+            packages.Add(Fetch(row[0],row[2],bytes,before,total,i+1,rows.Count));
+            sizes.Add(bytes);
+            before+=bytes;
+            Progress(60.0*before/total,"Verified "+row[0]);
+        }
+        // Unpacking spans 60-88, split by package size. Each "x " line from tar moves the bar by one entry.
+        long unpacked=0;
+        for(int i=0;i<packages.Count;i++) {
+            string file=packages[i], name=Path.GetFileName(file);
+            double start=60.0+28.0*unpacked/total, end=60.0+28.0*(unpacked+sizes[i])/total;
+            unpacked+=sizes[i];
+            int count;
+            using(var zip=System.IO.Compression.ZipFile.OpenRead(file)) count=zip.Entries.Count;
+            int n=0;
+            var gate=new object();
+            Action<string> onLine=delegate(string data) {
+                if(!data.StartsWith("x ",StringComparison.Ordinal)) return;
+                lock(gate) {
+                    if(n<count) n++;
+                    Progress(start+(end-start)*n/count,"Unpacking "+name+"   "+n+" of "+count+" files");
+                }
+            };
+            Step("Extracting "+name);
+            Run(Path.Combine(Environment.SystemDirectory,"tar.exe"),"-xvf \""+file+"\"",name=="ae2026-effects.zip"?appStage:stage,onLine);
+            Progress(end,"Unpacked "+name+"   "+n+" of "+count+" files");
+            Report("Unpacked "+name+" ("+n+" files)");
         }
         foreach(string env in new[]{"motion-align-face/1.4.0","rife","vfi"}) {
             string venv=Path.Combine(stage,"runtime","python",env,"venv");
@@ -310,15 +378,15 @@ class Installer {
             File.WriteAllText(Path.Combine(venv,"pyvenv.cfg"),"home = "+Path.Combine(runtime,"cpython")+"\ninclude-system-site-packages = false\nversion = 3.12.9\n",new UTF8Encoding(false));
         }
         CheckClosed();
-        Step("Installing runtime. Previous files go to "+backup);
+        StepAt("Installing runtime. Previous files go to "+backup,88);
         foreach(var key in new[]{"cpython","models/motion-align-face/float16-1","models/motion-align-pose/e356612","python/motion-align-face/1.4.0","python/rife","python/vfi","rife-profiles/cuda.json","rife-profiles/cpu.json","rife-profiles/gimm-cuda.json","rife-profiles/bim-cuda.json"})
             Swap("runtime/"+key,Path.Combine(runtime,key),backup);
         CheckClosed();
-        Step("Installing effects and panel. Previous files go to "+appBackup);
+        StepAt("Installing effects and panel. Previous files go to "+appBackup,90);
         Swap("plugins",Path.Combine(support,"Plug-ins","Shiftloom"),appBackup,appStage);
         var oldPanel=Path.Combine(support,"Scripts","ScriptUI Panels","Shiftloom.jsx");
         if(File.Exists(oldPanel)) Move(oldPanel,Path.Combine(appBackup,"Shiftloom.jsx"));
-        Step("Installing the signed Shiftloom extension");
+        StepAt("Installing the signed Shiftloom extension",91);
         var cepBackup=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonProgramFilesX86),"Shiftloom","Backups",id);
         var cepStage=Path.Combine(cepBackup,"staging");
         Directory.CreateDirectory(cepStage);
@@ -332,7 +400,7 @@ class Installer {
         } finally {
             try {Directory.Delete(cepStage,true);} catch(Exception) {Report("Retained staging folder: "+cepStage);}
         }
-        Verify();
+        Verify(92);
         undo.Clear();
     }
     [STAThread] static int Main(string[] args) {
@@ -365,7 +433,7 @@ class Installer {
             bool first;
             using(var m=new Mutex(true,@"Global\Shiftloom-AE2026-Setup",out first)) {
                 if(!first) throw new Exception("Another Shiftloom installer is running.");
-                try { if(checkOnly) Verify(); else Install(); }
+                try { if(checkOnly) Verify(0); else Install(); }
                 catch {
                     if(undo.Count>0) Report("Restoring previous installation");
                     while(undo.Count>0) {
@@ -387,7 +455,13 @@ class Installer {
                 }
             };
             if(!quiet) {
-                using(wizard=new Wizard(checkOnly,version,support,log,perform))return wizard.RunWizard();
+                using(wizard=new Wizard(checkOnly,version,support,log,perform)) {
+                    lock(logLock) {
+                        foreach(var line in early) wizard.AddLog(line);
+                        early.Clear();
+                    }
+                    return wizard.RunWizard();
+                }
             }
             perform();
             return 0;
