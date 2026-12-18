@@ -338,3 +338,5 @@ Confirmed, no change: the two parts of the duplicate rule and the freeze rule of
 | Clean keys | M6.6, D4, D5, T4, T14, T15; whole-frame tolerance M6.7 so that no frame inside a run is blended |
 | Live Difference picture that goes away, bar as overall percentage, no strip | D12, T0.7, T8, T13, T16b |
 | Graphics card | measured and not needed (section 0.2, D2) |
+
+**User verdict on the picture (2026-12-18, releases 2026.12.18):** "this is perfect. it works extremely well." T18's picture gate is passed.
