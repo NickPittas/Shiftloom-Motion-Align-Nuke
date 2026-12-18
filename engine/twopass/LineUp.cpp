@@ -26,6 +26,8 @@ namespace {
 
 namespace lim = limits;
 
+// Rounds of refitting until the inliers stop changing, so the result does not depend on the random draw.
+inline constexpr int kRansacSettleRounds = 50;
 constexpr int kPts = lim::kLineUpEndPoint - lim::kLineUpFirstPoint;  // mp_line.py:5 (J = range(5,23)): 18 points
 static_assert(kPts == static_cast<int>(perf::kTrackPoints), "line-up points are the tracker points 5..22");
 constexpr int kSlips = 2 * lim::kFollowTimeWindow + 1;                // mp_follow.py:29 (2R+1)
@@ -92,8 +94,10 @@ bool fitSimilarity(const std::vector<Pt>& P, const std::vector<Pt>& Q, const std
   return true;
 }
 
-// RANSAC with 2-point samples, then least squares on the inliers of the best model. inl = the inliers of the best model.
-// Best model = most inliers, first one wins a tie (as OpenCV). Degenerate samples are skipped (they still count as an iteration).
+// RANSAC with 2-point samples, then least squares on the inliers of the best model. That fit is refitted on its own inliers
+// until the inliers stop changing (at most kRansacSettleRounds rounds), so the result does not depend on the random draw.
+// inl = the inliers of the last accepted fit. Best model = most inliers, first one wins a tie (as OpenCV). Degenerate samples
+// are skipped (they still count as an iteration).
 bool ransacSimilarity(const std::vector<Pt>& P, const std::vector<Pt>& Q, double thr, Sim& result, std::vector<char>& inl) {
   const std::size_t n = P.size();
   if (n < 2) return false;
@@ -133,7 +137,26 @@ bool ransacSimilarity(const std::vector<Pt>& P, const std::vector<Pt>& Q, double
     const double ex = best.errX(P[k], Q[k]), ey = best.errY(P[k], Q[k]);
     inl[k] = (ex * ex + ey * ey <= thr2) ? 1 : 0;
   }
-  return fitSimilarity(P, Q, inl, result);
+  if (!fitSimilarity(P, Q, inl, result)) return false;
+  // Settle: mark the inliers of the current fit, refit on them, and repeat until the marks stop changing.
+  std::vector<char> marks(n, 0);
+  for (int round = 0; round < kRansacSettleRounds; ++round) {
+    std::size_t marked = 0;
+    bool same = true;
+    for (std::size_t k = 0; k < n; ++k) {
+      const double ex = result.errX(P[k], Q[k]), ey = result.errY(P[k], Q[k]);
+      marks[k] = (ex * ex + ey * ey <= thr2) ? 1 : 0;
+      if (marks[k]) ++marked;
+      if (marks[k] != inl[k]) same = false;
+    }
+    if (same) break;
+    if (marked < 2) break;  // keep the previous fit and inliers
+    Sim refit;
+    if (!fitSimilarity(P, Q, marks, refit)) break;  // keep the previous fit and inliers
+    inl = marks;
+    result = refit;
+  }
+  return true;
 }
 
 struct OffsetResult {
