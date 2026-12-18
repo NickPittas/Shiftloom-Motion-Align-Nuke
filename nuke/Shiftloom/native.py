@@ -405,8 +405,9 @@ class Dock(W.QScrollArea):
         caption = data[-48:].decode("ascii", "ignore").strip()
         self.live_picture.setPixmap(pixmap)
         self.live_picture.setFixedHeight(pixmap.height())
-        self.live_caption.setText(caption if caption.startswith("Plate") else "")
+        self.live_caption.setText(caption.replace(" - AI ", " \u00b7 AI ") if caption.startswith("Plate") else "")
         self.live.show()
+        self.widget().layout().activate()  # place it now: the event loop does not run during the analysis
         self.live.repaint()
 
     def hide_live(self):

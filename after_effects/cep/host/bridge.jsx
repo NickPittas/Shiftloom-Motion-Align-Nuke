@@ -196,8 +196,12 @@
         if(a&&input.target){var idx=targetIndex(l);if(f(1).value!==idx)f(1).setValue(idx);}
         f(a?9:1).setValue(input.engine);f(a?5:7).setValue(+input.cuts);
         if(a)f(6).setValue(+input.whole);
-        // Missing property: write nothing.
-        if(a){var lu=f.property("Line up by body tracking");if(lu)lu.setValue(input.lineUp?1:0);}
+        // Written only when it differs: the stream is hidden in People, Face and Lips, and AE refuses a write to a hidden one.
+        // settings() below shows the value the effect really holds.
+        if(a){
+            var lu=f.property("Line up by body tracking");
+            if(lu&&!!lu.value!==!!input.lineUp){try{lu.setValue(input.lineUp?1:0);}catch(ignored){}}
+        }
         settings(l,f);
     }
     function queue(l,f,id,targetId,mask){
