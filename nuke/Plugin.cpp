@@ -1618,7 +1618,8 @@ private:
       _workerUnsettled = true;
       throw mn::UnsettledWorker(failure.message);
     }
-    if (status == ma::perf::Status::Cancelled || (status == ma::perf::Status::Ok && analysisStopped())) throw ma::Cancelled{};
+    // A cancel while a frame is read leaves the engine as a failure; the host's own state decides.
+    if (status == ma::perf::Status::Cancelled || analysisStopped()) throw ma::Cancelled{};
     if (status != ma::perf::Status::Ok) throw mn::HostAcquireError(failure.message.empty() ? std::string("the analysis failed") : failure.message);
     if (reader.receiptPending()) throw mn::HostAcquireError("The analysis did not finish recording an input.");
     if (vj.eResult.recordVersion >= 2) {

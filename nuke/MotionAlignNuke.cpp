@@ -243,7 +243,7 @@ HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t fram
                      contextDiagnostic(op, isTarget, opInput, frame, view, "error/abort state") + ")", op);
   const OutputContext& ctx = op->outputContext();
   if ((ctx.frame() != static_cast<double>(frame) &&
-       (layout_ != Layout::RepairSource || !op->haveHash() || !std::isfinite(ctx.frame()) ||
+       (layout_ == Layout::Follow || !op->haveHash() || !std::isfinite(ctx.frame()) ||
         ctx.frame() != std::floor(ctx.frame()))) || ctx.view() != view) {
     char v[160];
     std::snprintf(v, sizeof v, "%s: requested %.17g returned %.17g", ctx.view() != view ? "view" : "frame",
@@ -529,12 +529,13 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   Iop* iop = op->iop();
   if (!iop) throw diagnostic("host acquisition: the generated op is not an image op");
 
-  // Nuke can share a hashed Op across identical retimed frames. Repair
-  // compares the evaluated pixels at each requested timeline position,
+  // Nuke can share a hashed Op across identical frames, for example the
+  // first frame and a playhead before the clip. Repair compares the
+  // evaluated pixels at each requested timeline position,
   // then verifies every capture again before publishing.
   const OutputContext& ctx = op->outputContext();
   representative = ctx.frame() != static_cast<double>(req.frame);
-  if ((representative && !expected && layout_ != Layout::RepairSource) || ctx.view() != req.view || !std::isfinite(ctx.frame()) ||
+  if ((representative && !expected && layout_ == Layout::Follow) || ctx.view() != req.view || !std::isfinite(ctx.frame()) ||
       ctx.frame() != std::floor(ctx.frame())) {
     // Diagnostic only: values already held by the returned op; no extra frames, rows or graph changes.
     char v[160];
