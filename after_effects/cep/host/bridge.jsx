@@ -194,8 +194,10 @@
     function apply(l,f){
         var a=state.tab===0;
         if(a&&input.target){var idx=targetIndex(l);if(f(1).value!==idx)f(1).setValue(idx);}
-        f(a?9:1).setValue(input.engine);f(a?5:7).setValue(+input.cuts);
-        if(a)f(6).setValue(+input.whole);
+        // Only changed values are written: each write makes the effect react.
+        function put(i,v){if(+f(i).value!==v)f(i).setValue(v);}
+        put(a?9:1,input.engine);put(a?5:7,+input.cuts);
+        if(a)put(6,+input.whole);
         // Written only when it differs: the stream is hidden in People, Face and Lips, and AE refuses a write to a hidden one.
         // settings() below shows the value the effect really holds.
         if(a){

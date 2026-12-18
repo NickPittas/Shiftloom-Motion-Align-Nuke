@@ -26,9 +26,10 @@ constexpr float kAlphaFloor = 1e-6f;
 float linearToSrgb(float v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f; }
 }  // namespace
 
-Picture readFrame(FrameReader& reader, Role role, std::int64_t frame) {
+Picture readFrame(FrameReader& reader, Role role, std::int64_t frame, Picture reuse) {
   const char* what = role == Role::Target ? "Target" : role == Role::Source ? "Source" : "Match mask";
   Picture out;
+  out.rgba = std::move(reuse.rgba);
   std::string error;
   if (!reader.read(role, frame, out, error)) refuse(std::string(what) + ": " + error);
   if (!out.wellFormed()) refuse(std::string(what) + ": frame " + std::to_string(frame) + " is not a complete picture");

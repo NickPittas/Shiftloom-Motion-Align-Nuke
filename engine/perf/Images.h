@@ -9,7 +9,8 @@
 namespace shiftloom::ma::perf {
 
 // Reads one frame and checks it is well formed.
-Picture readFrame(FrameReader& reader, Role role, std::int64_t frame);
+// `reuse`: a picture no longer needed; the reader may take over its memory.
+Picture readFrame(FrameReader& reader, Role role, std::int64_t frame, Picture reuse = Picture());
 // Premultiplied RGBA placed on the format grid, zero outside.
 std::vector<float> formatFloats(const Picture& picture);
 // Coverage at the format grid: scalar channel, else real alpha, else Rec.709 luminance; clamped, nonfinite zero.

@@ -78,6 +78,8 @@ class InputIdentity {
   virtual ~InputIdentity() = default;
   // Analysis: every full evaluated frame the result depends on.
   virtual bool record(Role role, std::int64_t frame, const Picture& picture, std::string& error) = 0;
+  // true: record() of a Target or Source frame may run on another thread, one call at a time, while the next frame is read.
+  virtual bool recordsAside() const { return false; }
   // Render: whether the full frame still matches what record() saw.
   virtual bool verify(Role role, std::int64_t frame, const Picture& picture) = 0;
 };

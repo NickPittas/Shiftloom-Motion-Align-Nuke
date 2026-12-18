@@ -1726,7 +1726,7 @@ void worldToPicture(AEGP_WorldType type, const void* base, std::int64_t rowbytes
   out.originX = 0;
   out.originY = 0;
   out.alpha = perf::Alpha::Premultiplied;
-  out.rgba.assign(static_cast<std::size_t>(w) * h * 4, 0.0f);
+  out.rgba.resize(static_cast<std::size_t>(w) * h * 4);  // every float is written below
   // One pixel is four lanes: ARGB in the host, RGBA here (SSE2, part of every x64 processor).
   const __m128i zero = _mm_setzero_si128();
   const __m128 white8 = _mm_set1_ps(255.0f), white16 = _mm_set1_ps(32768.0f);
@@ -1843,6 +1843,7 @@ class AeIdentity : public perf::InputIdentity {
  public:
   AeIdentity(const RoleTime& target, const RoleTime& source, const MaskRole* mask = nullptr)
       : target_(target), source_(source), mask_(mask) {}
+  bool recordsAside() const override { return true; }  // digests only, no host call
   // Role::Mask receipts live in their own per-tick map: never in the store's keys, never in the Source key space.
   std::map<std::int64_t, ma::Digest> maskExpected;
   // RIFE checks its donors against the first analysis read. Smart Render
@@ -3921,7 +3922,10 @@ PF_Err userChangedParam(PF_InData* in, PF_OutData* out, PF_ParamDef* params[], v
         SuiteRef<PF_HandleSuite1> hs(in->pica_basicP,kPFHandleSuite,kPFHandleSuiteVersion1);
         if (!hs) refuse("Missing handle suite");
         setPairedRetimerInterpolator(in, buttonIdentity(in,hs.get()), model);
-      } catch (const std::exception& e) { setMessage(out,e.what()); }
+      } catch (const std::exception& e) {
+        // No dialog: the panel writes this value inside its own action, and Analyse updates the Retimer itself.
+        diag(std::string("engine choice not passed to the Retimer: ") + e.what());
+      }
     }
   }
   if (ux->param_index == ma2::kParamAnalysis) {

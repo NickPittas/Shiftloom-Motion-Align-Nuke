@@ -9,6 +9,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <exception>
+#include <future>
 #include <limits>
 #include <map>
 #include <memory>
@@ -457,20 +458,43 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       }
     };
 
+    // Identity of a frame. A host that allows it has the frame identified while the next one is read; then two pictures take
+    // turns and their memory is used again for every frame.
+    const bool recordsAside = hooks.identity->recordsAside();
+    Picture spare;
+    std::future<Picture> aside;
+    const auto settle = [&]() {
+      if (aside.valid()) spare = aside.get();
+    };
+    const auto recordNow = [&](Role role, std::int64_t frame, const Picture& p) {
+      if (!recordsAside) record(hooks, role, frame, p);
+    };
+    const auto retire = [&](Role role, std::int64_t frame, Picture&& p) {
+      if (!recordsAside) {
+        p = Picture();
+        return;
+      }
+      settle();  // one record() at a time
+      aside = std::async(std::launch::async, [&hooks, role, frame, picture = std::move(p)]() mutable {
+        record(hooks, role, frame, picture);
+        return std::move(picture);
+      });
+    };
+
     // ---- reading: every frame once, on this thread; Source donors first, then the Target rows
     progress(Stage::Reading, 0.0f);
     for (std::size_t i = 0; i < nS; ++i) {
       checkCancel(cancel);
-      Picture p = readFrame(*hooks.reader, Role::Source, donors[i]);
+      Picture p = readFrame(*hooks.reader, Role::Source, donors[i], std::move(spare));
       sameFormat(p, source, "Source");
-      record(hooks, Role::Source, donors[i], p);
+      recordNow(Role::Source, donors[i], p);
       if (cuts) {  // D1: Source Q is always the native analysis, read once per donor.
         const std::vector<std::uint8_t> q = analysisQ(p, "Source frame " + std::to_string(donors[i]));
         std::copy(q.begin(), q.end(), sourceQ.begin() + static_cast<std::ptrdiff_t>(i * kQ));
       }
       cv::Mat rgb = encodePicture(p, linear, pool);
       const bool onCanvas = p.formatWidth == cw && p.formatHeight == ch;
-      p = Picture();  // the float picture is dropped: only the 8-bit one is kept
+      retire(Role::Source, donors[i], std::move(p));  // only the 8-bit picture is kept
       submit(true, i, std::move(rgb), placementAt(canvas.sourceNominal, i), onCanvas);
       ++readDone;
       pump();
@@ -478,9 +502,9 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
     for (std::size_t i = 0; i < nT; ++i) {
       checkCancel(cancel);
       const std::int64_t frame = target.start + static_cast<std::int64_t>(i);
-      Picture p = readFrame(*hooks.reader, Role::Target, frame);
+      Picture p = readFrame(*hooks.reader, Role::Target, frame, std::move(spare));
       sameFormat(p, target, "Target");
-      record(hooks, Role::Target, frame, p);
+      recordNow(Role::Target, frame, p);
       const std::string label = "Target frame " + std::to_string(frame);
       const Placement placement = placementAt(canvas.target, i);
       // The proxy planes: the shot search needs the Q plane, the Custom Mask rule the coverage plane (255 everywhere = empty).
@@ -500,8 +524,9 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       }
       cv::Mat rgb = encodePicture(p, linear, pool);
       const bool onCanvas = p.formatWidth == cw && p.formatHeight == ch;
-      p = Picture();
+      retire(Role::Target, frame, std::move(p));
       if (customMask) {
+        settle();
         const Picture m = readFrame(*hooks.reader, Role::Mask, frame);
         if (legacy && (m.formatWidth != target.formatWidth || m.formatHeight != target.formatHeight))
           refuse("The Match mask must have the Target's size and frames");
@@ -539,6 +564,8 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       ++readDone;
       pump();
     }
+    settle();
+    spare = Picture();
     cp.tick();
     cp.rethrow();
 
