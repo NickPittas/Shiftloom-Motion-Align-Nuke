@@ -6,6 +6,7 @@ const palette = ["#50dcca", "#79b4ff", "#ffb947", "#ff7587"];
 let checking = false, applyTimer = null;
 let tab = 0, state = {}, points = [], start = 0, end = 1, locked = false;
 let kept = "";
+let keptNote = "";
 function message(text, error = false) {
   $("status").textContent = text;
   $("status").classList.toggle("error", error);
@@ -229,7 +230,9 @@ function render(data,action) {
   // A failed action's error stays until the next action or a layer change; refresh renders keep it.
   if(data.error&&action!=="inspect")kept=data.error;
   else if(data.layer!==lastLayer)kept="";
+  if(action==="native"&&!data.error)keptNote=data.message;
   if(action==="inspect"&&!data.error&&!data.notice&&kept)message(kept,true);
+  else if(action==="inspect"&&!data.error&&!data.notice&&keptNote)message(keptNote);
   else message(data.error||data.notice||data.message||"Ready",!!data.error);
   paint();
   if(data.name){
@@ -298,7 +301,7 @@ function cancelApply(){
 function invoke(action,time){
   if(locked||seeking||pointer!==null)return;
   cancelApply();
-  if(action!=="inspect")kept="";
+  if(action!=="inspect"){kept="";keptNote="";}
   if(!host)return message("Open Shiftloom in After Effects.",true);
   const input={time};
   try{

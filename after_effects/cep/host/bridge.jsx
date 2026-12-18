@@ -359,6 +359,27 @@
                         return encode(state);
                     }
                 }
+                if(action==="native"){
+                    var nc=app.project.activeItem,nonly=null,ndeep,nacc={layers:0,nests:0,ids:[]},nk,ntext;
+                    if(!(nc instanceof CompItem)){state.error="Open a composition.";return encode(state);}
+                    if(nc.selectedLayers.length){
+                        nonly=[];
+                        for(nk=0;nk<nc.selectedLayers.length;nk++)nonly[nc.selectedLayers[nk].index]=true;
+                    }
+                    ndeep=!(nc.usedIn.length>0);
+                    nativeWalk(nc,nonly,ndeep,nacc);
+                    if(!nacc.layers){state.error="No layer with a Shiftloom effect.";return encode(state);}
+                    if(!nonly){
+                        ntext="Nothing is selected. Convert all "+pluralOf(nacc.layers,"layer","layers")+" with Shiftloom effects"+
+                            (ndeep?", in this comp"+(nacc.nests?" and "+pluralOf(nacc.nests,"precomp","precomps"):""):" in this precomp only")+"?";
+                        if(!confirm(ntext,true,"Shiftloom"))return encode(state);
+                    }
+                    state={tab:tab,rows:[],stamp:stamp()};
+                    app.beginUndoGroup("Shiftloom");undo=true;
+                    state.error="";state.message="";state.notice="";state.applied=false;
+                    nativeCopy(nc,nonly,ndeep);
+                    return encode(state);
+                }
                 var l=selected();
                 if(!read&&(tab!==state.tab||state.layer!==l.id||state.comp!==l.containingComp.id))
                     throw Error("Selection changed. Try again.");
@@ -752,5 +773,249 @@
         var r=needRetimer(l),p=r(3),t=l.containingComp.time,k=p.numKeys?p.nearestKeyIndex(t):0;
         if(!k||Math.abs(p.keyTime(k)-t)>0.000001)throw Error("No Source key on this frame.");
         p.removeKey(k);readTiming(l,r);
+    }
+    // Make native copy: a copy of the open comp whose Shiftloom timing is plain After Effects timing. Only copies are written.
+    var nativeNames=["","Red","Yellow","Aqua","Pink","Lavender","Peach","Sea Foam","Blue","Green","Purple","Orange","Brown","Fuchsia","Cyan","Sandstone","Dark Green"];
+    function nativeOn(l){
+        var g=l.property("ADBE Effect Parade"),i,m;
+        if(!g)return false;
+        for(i=1;i<=g.numProperties;i++){m=g(i).matchName;if((m===ma||m===fr||m===rt)&&g(i).enabled)return true;}
+        return false;
+    }
+    function nativeHolds(c,seen){
+        var i,ly;
+        if(has(seen,c.id))return false;
+        seen.push(c.id);
+        for(i=1;i<=c.numLayers;i++){
+            ly=c.layer(i);
+            if(nativeOn(ly))return true;
+            if(ly.source instanceof CompItem&&nativeHolds(ly.source,seen))return true;
+        }
+        return false;
+    }
+    function nativeWalk(c,only,deep,acc){
+        var i,ly;
+        for(i=1;i<=c.numLayers;i++){
+            if(only&&!only[i])continue;
+            ly=c.layer(i);
+            if(nativeOn(ly))acc.layers++;
+            if(deep&&ly.source instanceof CompItem&&nativeHolds(ly.source,[])&&!has(acc.ids,ly.source.id)){
+                acc.ids.push(ly.source.id);acc.nests++;
+                nativeWalk(ly.source,null,true,acc);
+            }
+        }
+    }
+    // 0 no Shiftloom effect, 1 only switched-off ones, 2 converted, 3 left as it is.
+    function nativeKind(l){
+        var g=l.property("ADBE Effect Parade"),i,m,any=false,n={},r;
+        n[ma]=0;n[fr]=0;n[rt]=0;
+        if(!g)return 0;
+        for(i=1;i<=g.numProperties;i++){
+            m=g(i).matchName;
+            if(m===ma||m===fr||m===rt){any=true;if(g(i).enabled)n[m]++;}
+        }
+        if(!any)return 0;
+        if(!(n[ma]+n[fr]+n[rt]))return 1;
+        r=shownRetimer(l);
+        if(n[ma]||n[fr]||n[rt]!==1||!r||!r.enabled||l.stretch!==100||!l.source||!l.source.hasVideo||!(l.source.frameDuration>0))return 3;
+        if(l.timeRemapEnabled&&!(r.numProperties>=10&&r(10).value>0))return 3;
+        return 2;
+    }
+    function nativeDrop(l){
+        var g=l.property("ADBE Effect Parade"),i,m;
+        for(i=g.numProperties;i>=1;i--){m=g(i).matchName;if(m===ma||m===fr||m===rt)g(i).remove();}
+    }
+    // Twin of readTiming and retimePre: the source position of comp frame i, in frames at the Retimer's rate.
+    // m: the frame shows a source frame as it is. For a repaired frame t is the amount between left and right.
+    function nativePos(l,r,mix,i,own){
+        var c=l.containingComp,t=i*c.frameDuration,fps=r(4).valueAtTime(t,false)||c.frameRate;
+        var mode=r(1).valueAtTime(t,false),now=(t-l.startTime)*fps,at,o={fps:fps,rep:false},F,g,left,right,pc;
+        if(mode===1)at=now*r(2).valueAtTime(t,false)/100;
+        else if(mode===2)at=r(3).valueAtTime(t,false);
+        else at=now;
+        if(mode===4){F=r(9).valueAtTime(t,false);at=F>0?now*fps/F:now;}
+        if(Math.abs(at-Math.round(at))<(mode===2||mode===4?1e-3:1e-7))at=Math.round(at);
+        o.p=at;
+        if(mode===3){
+            g=Math.floor(at);left=r(5).valueAtTime(t,false);right=r(6).valueAtTime(t,false);
+            o.p=g;
+            if(g>left&&g<right){
+                pc=mix?mix.valueAtTime(t,false):-1;
+                o.rep=true;o.left=left;o.right=right;
+                o.t=pc>=100?1:pc>=0?pc/100:(g-left)/(right-left);
+            }
+        }
+        o.m=Math.abs(fps-own)<0.001&&(o.rep?(o.t<1e-9||o.t>1-1e-9):Math.abs(o.p-Math.round(o.p))<1e-6);
+        return o;
+    }
+    // Keeps start, in and out as they were; in first, out last.
+    function nativeFix(l,st){
+        var i;
+        for(i=0;i<2;i++){
+            if(Math.abs(l.startTime-st[0])<1e-6&&Math.abs(l.inPoint-st[1])<1e-6&&Math.abs(l.outPoint-st[2])<1e-6)return;
+            if(i===0){l.startTime=st[0];l.inPoint=st[1];l.outPoint=st[2];}
+        }
+        throw Error("A layer's timing changed.");
+    }
+    function nativeSwap(l,src){
+        var st=[l.startTime,l.inPoint,l.outPoint],nm=l.name,lk=l.locked;
+        l.locked=false;
+        l.replaceSource(src,false);
+        l.name=nm;
+        nativeFix(l,st);
+        l.locked=lk;
+    }
+    // Linear keys at the first and last frame and where the slope changes; v[j] is the value at comp frame first+j.
+    function nativeKeys(p,fd,first,v,clean){
+        var t=[],x=[],j,q,kt,own,n=v.length;
+        for(j=0;j<n;j++)if(j===0||j===n-1||Math.abs(v[j+1]-2*v[j]+v[j-1])>1e-9){t.push((first+j)*fd);x.push(v[j]);}
+        p.setValuesAtTimes(t,x);
+        // AE's own keys inside the visible range go after ours are written; keys outside it stay.
+        if(clean)for(j=p.numKeys;j>=1;j--){
+            kt=p.keyTime(j);own=false;
+            for(q=0;q<t.length;q++)if(Math.abs(kt-t[q])<=fd*0.01)own=true;
+            if(!own&&kt>=t[0]-fd*0.01&&kt<=t[t.length-1]+fd*0.01)p.removeKey(j);
+        }
+        for(j=1;j<=p.numKeys;j++)p.setInterpolationTypeAtKey(j,KeyframeInterpolationType.LINEAR,KeyframeInterpolationType.LINEAR);
+    }
+    // The clean comp (frames in rm removed) or, with nothing removed, the wrapper comp: at the main comp's rate, one clip frame
+    // per comp frame, padded to what the layer needs.
+    function nativeClean(l,rm,need,fps,ctx){
+        var c=l.containingComp,fd=c.frameDuration,src=l.source,N=Math.ceil(src.duration*fps-0.000001);
+        var cl=[],runs=[],run=null,rb=0,g,k,j,a,b,ta,tb,pl,tr,cc;
+        for(g=0;g<N;g++){
+            cl[g]=g-rb;
+            if(rm[g]){rb++;run=null;}
+            else if(run&&run.b===g-1)run.b=g;
+            else{run={a:g,b:g};runs.push(run);}
+        }
+        cc=app.project.items.addComp(l.name+(rb?" clean":" wrap"),src.width,src.height,src.pixelAspect,
+            Math.max(N-rb,Math.ceil(need/fd-0.000001))*fd,c.frameRate);
+        cc.parentFolder=c.parentFolder;
+        ctx.made.push(cc);
+        for(k=0;k<runs.length;k++){
+            a=runs[k].a;b=runs[k].b;ta=cl[a]*fd;tb=cl[b]*fd;
+            pl=cc.layers.add(src);
+            pl.frameBlendingType=FrameBlendingType.NO_FRAME_BLEND;
+            pl.timeRemapEnabled=true;
+            tr=pl.property("ADBE Time Remapping");
+            tr.setValueAtTime(ta,(a+0.5)/fps);
+            if(b>a)tr.setValueAtTime(tb,(b+0.5)/fps);
+            for(j=tr.numKeys;j>=1;j--){
+                if(Math.abs(tr.keyTime(j)-ta)>fd*0.01&&!(b>a&&Math.abs(tr.keyTime(j)-tb)<=fd*0.01))tr.removeKey(j);
+            }
+            for(j=1;j<=tr.numKeys;j++)tr.setInterpolationTypeAtKey(j,KeyframeInterpolationType.LINEAR,KeyframeInterpolationType.LINEAR);
+            // In first, out last: AE moves the out point whenever a script sets the in point.
+            pl.inPoint=ta;
+            pl.outPoint=tb+fd;
+        }
+        return {comp:cc,cl:cl,N:N,count:N-rb};
+    }
+    function nativeConvert(l,ctx){
+        var c=l.containingComp,fd=c.frameDuration,r=shownRetimer(l),mix=mixProperty(r),src=l.source,main=c.frameRate;
+        var st=[l.startTime,l.inPoint,l.outPoint],own=1/src.frameDuration,need=l.outPoint-l.startTime;
+        var first=Math.max(0,Math.ceil(l.inPoint/fd-0.000001)),last=Math.ceil(Math.min(l.outPoint,c.duration)/fd-0.000001)-1;
+        var P=[],v=[],rm={},nrm=0,rep=0,fresh=0,i,k,o,x,cc=null,count,g,fx,method=null,adjust=null,n,fps0;
+        for(i=first;i<=last;i++){
+            o=nativePos(l,r,mix,i,own);P.push(o);
+            if(!o.m)fresh++;
+            if(o.rep){rep++;for(k=o.left+1;k<o.right;k++)if(!rm[k]){rm[k]=true;nrm++;}}
+        }
+        fps0=P[0].fps;
+        if(rep>0||(src instanceof CompItem&&fresh>0)){
+            // Timewarp way.
+            if(!rep&&src instanceof CompItem&&src.duration>=need-0.000001&&Math.abs(src.frameRate-main)<0.001&&Math.abs(fps0-main)<0.001)
+                count=Math.round(src.duration/fd);
+            else{cc=nativeClean(l,rm,need,fps0,ctx);count=cc.count;}
+            for(i=0;i<P.length;i++){
+                o=P[i];
+                if(o.rep)x=cc.cl[Math.max(0,Math.min(cc.N-1,o.left))]+o.t;
+                else if(cc&&nrm)x=cc.cl[Math.max(0,Math.min(cc.N-1,Math.round(o.p)))];
+                else x=o.p;
+                v.push(Math.max(0,Math.min(count-1,x)));
+            }
+            if(cc)nativeSwap(l,cc.comp);
+            if(l.timeRemapEnabled)l.timeRemapEnabled=false;
+            nativeFix(l,st);
+            g=l.property("ADBE Effect Parade");
+            g.addProperty("ADBE Timewarp").moveTo(1);
+            fx=g(1);
+            for(i=1;i<=fx.numProperties;i++){
+                if(fx(i).name==="Method")method=fx(i);
+                else if(fx(i).name==="Adjust Time By")adjust=fx(i);
+            }
+            // Method and Adjust Time By before the keys.
+            method.setValue(3);adjust.setValue(2);
+            nativeKeys(fx.property("ADBE Timewarp-0004"),fd,first,v,false);
+            l.frameBlendingType=FrameBlendingType.NO_FRAME_BLEND;
+        }else{
+            // Time Remap way.
+            for(i=0;i<P.length;i++){
+                o=P[i];n=Math.ceil(src.duration*o.fps-0.000001);
+                v.push(Math.max(0,Math.min((n-1)/o.fps,o.p/o.fps)));
+            }
+            if(!l.timeRemapEnabled)l.timeRemapEnabled=true;
+            nativeKeys(l.property("ADBE Time Remapping"),fd,first,v,true);
+            if(fresh>0){
+                if(!ctx.pm[c.id]){
+                    ctx.pm[c.id]=true;
+                    if(!c.frameBlending)for(k=1;k<=c.numLayers;k++)if(c.layer(k).frameBlending)c.layer(k).frameBlendingType=FrameBlendingType.NO_FRAME_BLEND;
+                    c.frameBlending=true;
+                }
+                l.frameBlendingType=FrameBlendingType.PIXEL_MOTION;
+            }else l.frameBlendingType=FrameBlendingType.NO_FRAME_BLEND;
+            nativeFix(l,st);
+        }
+        ctx.newF+=fresh;
+    }
+    function nativeLayer(c,idx,ctx){
+        var l=c.layer(idx),kind=nativeKind(l),lk;
+        if(kind===0||kind===3)return;
+        lk=l.locked;l.locked=false;
+        if(kind===2)nativeConvert(l,ctx);
+        nativeDrop(l);
+        if(kind===2){l.label=ctx.label;ctx.done++;}
+        l.locked=lk;
+    }
+    // Copies the comp (and, in a main comp, the nested comps that hold Shiftloom effects, once each).
+    function nativeDup(orig,only,deep,ctx){
+        var cp=orig.duplicate(),i,ly,n;
+        cp.name=orig.name+" native";cp.parentFolder=orig.parentFolder;
+        ctx.made.push(cp);ctx.sets.push({comp:cp,only:only});
+        if(deep)for(i=1;i<=cp.numLayers;i++){
+            if(only&&!only[i])continue;
+            ly=cp.layer(i);
+            if(!(ly.source instanceof CompItem)||!nativeHolds(ly.source,[]))continue;
+            n=ctx.map[ly.source.id];
+            if(!n){n=nativeDup(ly.source,null,true,ctx);ctx.map[ly.source.id]=n;}
+            nativeSwap(ly,n);
+        }
+        return cp;
+    }
+    function nativeRemove(ctx){
+        var i;
+        for(i=ctx.made.length-1;i>=0;i--){try{ctx.made[i].remove();}catch(e){}}
+    }
+    function nativeCopy(comp,only,deep){
+        var ctx={made:[],sets:[],map:{},pm:{},done:0,newF:0,label:16},top,s,i,n,used=[],left=0,m;
+        try{
+            top=nativeDup(comp,only,deep,ctx);
+            // One label colour for the whole action: the first that no layer in the copies uses.
+            for(s=0;s<ctx.sets.length;s++)for(i=1;i<=ctx.sets[s].comp.numLayers;i++)used[ctx.sets[s].comp.layer(i).label]=true;
+            for(n=1;n<=16;n++)if(!used[n]){ctx.label=n;break;}
+            for(s=0;s<ctx.sets.length;s++)for(i=1;i<=ctx.sets[s].comp.numLayers;i++)
+                if(!ctx.sets[s].only||ctx.sets[s].only[i])nativeLayer(ctx.sets[s].comp,i,ctx);
+            for(s=0;s<ctx.sets.length;s++)for(i=1;i<=ctx.sets[s].comp.numLayers;i++)if(nativeOn(ctx.sets[s].comp.layer(i)))left++;
+            if(!ctx.done){nativeRemove(ctx);state.message="No layers converted.";return;}
+            top.openInViewer();top.selected=true;
+        }catch(e){
+            nativeRemove(ctx);
+            throw e;
+        }
+        m='Made "'+top.name+'": '+pluralOf(ctx.done,"layer","layers")+" converted (label "+ctx.label+", "+nativeNames[ctx.label]+")";
+        if(left)m+=", "+pluralOf(left,"layer still has","layers still have")+" Shiftloom effects";
+        m+=".";
+        if(ctx.newF)m+=" "+pluralOf(ctx.newF,"new frame is","new frames are")+" drawn by After Effects' Pixel Motion.";
+        state.message=m;
     }
 })();
