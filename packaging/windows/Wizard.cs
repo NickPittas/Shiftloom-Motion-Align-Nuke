@@ -58,8 +58,8 @@ internal sealed class Wizard : Form {
         pct.Visible=false;
         logBox.Multiline=true;
         logBox.ReadOnly=true;
-        logBox.WordWrap=false;
-        logBox.ScrollBars=ScrollBars.Both;
+        logBox.WordWrap=true;
+        logBox.ScrollBars=ScrollBars.Vertical;
         logBox.Font=new Font("Consolas",9);
         logBox.BackColor=Color.FromArgb(22,31,37);
         logBox.ForeColor=Color.FromArgb(205,214,219);
