@@ -1619,13 +1619,13 @@ private:
       if (fresh.maskConnected() != vj.maskWired) throw mn::HostAcquireError("The Match mask connection changed during analysis.");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
       if (vj.evaluated) {
-        // E: the mask rows the analysis read, rechecked per Target frame by graph hash, alpha presence and format (no pixel read).
+        // E: the mask rows the analysis read, rechecked per Target frame by graph hash and format (no pixel read). The capture reports
+        // alpha for a frame outside the mask's range, the probe does not; the hash covers it.
         if (vj.maskUsed) {
           for (std::size_t i = 0; i < vj.maskFrames.size(); ++i) {
             const auto& saved = vj.maskFrames[i];
             const auto mf = fresh.probeMask(vj.maskFrameIds[i], vj.view);
-            if (!mf.haveHash || mf.hash != saved.hash || mf.hasAlpha != saved.hasAlpha || mf.width != saved.width ||
-                mf.height != saved.height)
+            if (!mf.haveHash || mf.hash != saved.hash || mf.width != saved.width || mf.height != saved.height)
               throw mn::HostAcquireError("The Match mask changed at Target frame " + std::to_string(vj.maskFrameIds[i]) + " during analysis.");
             checkedFrame();
           }
