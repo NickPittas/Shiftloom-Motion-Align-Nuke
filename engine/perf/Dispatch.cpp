@@ -367,8 +367,8 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   tp::LookSink sink;
   std::atomic<double> fraction{0.0};
   std::atomic<int> runStage{0};
-  bool trackerStop = false;  // calling thread only
-  const CancelFn trackerCancel = [&trackerStop, &cancel]() { return trackerStop || cancel(); };
+  std::atomic<bool> trackerStop{false};  // also read by the pose sessions
+  const CancelFn trackerCancel = [&trackerStop, &cancel]() { return trackerStop.load() || cancel(); };
   std::unique_ptr<PeopleTracker> tracker;
   std::unique_ptr<tp::Frames> shared;  // the one Frames of a run without cuts
 
@@ -687,7 +687,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   } catch (...) {
     const std::exception_ptr original = std::current_exception();
     if (tracker) {
-      trackerStop = true;
+      trackerStop.store(true);
       try {
         tracker->finish();
       } catch (const WorkerExitUnconfirmed&) {
@@ -698,11 +698,11 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
     std::rethrow_exception(original);
   }
 
-  // The keys of one shot never fall behind the previous key.
+  // The keys never go back. Inside a shot they rise (Keys.cpp); only a row held at a cut may repeat its neighbour key.
   double previousKey = -1;
   for (const Recipe& r : recipes) {
     if (!r.keyed) continue;
-    if (!(r.keyTime > previousKey)) broke("the keys of the two-pass method do not rise");
+    if (r.keyTime < previousKey) broke("the keys of the two-pass method go back");
     previousKey = r.keyTime;
   }
 

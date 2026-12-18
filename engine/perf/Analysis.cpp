@@ -338,7 +338,8 @@ void validateV2(const Analysis& a) {
   }
 }
 
-// Record v3 only: the two-pass result is a plain whole-frame curve with at least one key and rising keys.
+// Record v3 only: the two-pass result is a plain whole-frame curve with at least one key and keys that never go
+// back (a row held at a cut may repeat its neighbour key).
 void validateV3(const Analysis& a) {
   const std::size_t n = a.recipes.size(), m = a.donorFrames.size();
   if (a.settings.followPerformance || a.sampled || a.settings.performance.sampling != Sampling::Whole) refuse("a v3 record is not a Fast whole-frame record");
@@ -349,7 +350,7 @@ void validateV3(const Analysis& a) {
     if (r.method != 0) refuse("a v3 recipe is not direct");
     if (!std::isfinite(r.keyTime) || r.keyTime < 0.0 || r.keyTime > static_cast<double>(m - 1)) refuse("a key time is out of range");
     if (!r.keyed) continue;
-    if (any && !(r.keyTime > last)) refuse("the key times do not rise");
+    if (any && r.keyTime < last) refuse("the key times go back");
     any = true;
     last = r.keyTime;
   }
