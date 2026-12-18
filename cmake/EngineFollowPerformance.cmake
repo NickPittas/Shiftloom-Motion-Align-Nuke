@@ -13,6 +13,7 @@ set(SHIFTLOOM_MA_PERF_HEADERS
   engine/perf/Reuse.h
   engine/perf/People.h
   engine/perf/Worker.h
+  engine/perf/TrackerPool.h
 )
 
 add_library(shiftloom_ma_perf STATIC
@@ -30,6 +31,7 @@ add_library(shiftloom_ma_perf STATIC
   engine/perf/Reuse.cpp
   engine/perf/Sampling.cpp
   engine/perf/Shots.cpp
+  engine/perf/TrackerPool.cpp
   engine/perf/Worker.cpp
   ${SHIFTLOOM_MA_PERF_HEADERS}
 )
