@@ -57,7 +57,8 @@ add_library(shiftloom_ma_engine STATIC
   engine/Persistence.cpp
   engine/Proxy.cpp
   engine/Reconstruction.cpp
-  engine/twopass/Frames.cpp)
+  engine/twopass/Frames.cpp
+  engine/twopass/Oc.cpp)
 set_target_properties(shiftloom_ma_engine PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
