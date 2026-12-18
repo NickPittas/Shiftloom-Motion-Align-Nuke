@@ -150,7 +150,7 @@ void OcScorer::field(const cv::Mat& cut, cv::Mat& blur, cv::Mat& gx, cv::Mat& gy
                      cv::Mat& en) const {
   const int k = lim::ocKernelSize(sigma_);
   // r10gpu.py:20: Gaussian blur of the cut-out square alone, separable.
-  cv::GaussianBlur(cut, blur, cv::Size(k, k), sigma_, kBorder);
+  cv::GaussianBlur(cut, blur, cv::Size(k, k), sigma_, sigma_, kBorder);
   // r10gpu.py:21: Sobel 3x3 divided by kOcSobelScale, x and y. Both gradients have the other sign than in the script
   // (convolution there, correlation here); squares and their product do not change.
   const double scale = 1.0 / lim::kOcSobelScale;
