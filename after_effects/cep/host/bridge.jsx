@@ -422,6 +422,7 @@
                     }
                 }
                 else if(action==="resetKeys"&&tab===0){leaveFPS(l,retimerOf(l,false));queue(l,f,11);}
+                else if(action==="split"&&tab===0)splitLayers(l);
                 else if(action==="pin"||action==="unpin"){pin(l,action==="unpin");settings(l,f);}
                 else if(action==="mark"||action==="unmark"){changeMarker(l,action==="unmark");markers(l);}
                 else if(action==="speed"||action==="key")writeTiming(l,action==="speed"?2:3,input.value);
@@ -565,6 +566,8 @@
         if(r&&r.numProperties>=10&&r(10).value>0){
             conformFPS(l,r(10).value,0);
             r(10).setValue(0);
+            // A cancelled Analyse must not leave the slow picture of FPS mode on a clip that has its own length back.
+            if(r(1).value===4)r(1).setValue(r(3).numKeys?2:1);
         }
     }
     function setFPS(l){
@@ -579,6 +582,87 @@
         r(1).setValue(4);
         snapshot(l);readTiming(l,r);
         if(l.outPoint>l.containingComp.duration+0.000001)state.message+=" · the clip now ends after the comp";
+    }
+    // Split layers: cuts the analysed layer into plain clips (matching sections) and Retimer-only layers (gaps) at the same
+    // comp frames. The original stays at the bottom, switched off. An error removes every layer made so far.
+    function dropEffects(layer,own){
+        var g=layer.property("ADBE Effect Parade"),i;
+        for(i=g.numProperties;i>=1;i--){
+            if(g(i).matchName===ma||(own&&g(i).matchName===rt&&g(i).name===ownName))g(i).remove();
+        }
+    }
+    function pluralOf(n,one,many){return n+" "+(n===1?one:many);}
+    function splitLayers(l){
+        var r=retimerOf(l,false);
+        if(!r||r.numProperties<4||r(1).value!==2||!(r(3).numKeys>0)||!(r(4).value>0))throw Error("Analyse first.");
+        if(l.timeRemapEnabled||l.stretch!==100)throw Error("Turn Time Remapping off and set Stretch to 100% first.");
+        var c=l.containingComp,fd=c.frameDuration,rate=r(4).value;
+        var first=Math.round(Math.max(0,l.inPoint)/fd),end=Math.round(Math.min(l.outPoint,c.duration)/fd);
+        if(end<=first)throw Error("Analyse first.");
+        var kf=[],kv=[],k,nk=r(3).numKeys;
+        for(k=1;k<=nk;k++){kf.push(Math.round(r(3).keyTime(k)/fd));kv.push(r(3).keyValue(k));}
+        function whole(x){return Math.abs(x-Math.round(x))<1e-3;}
+        // Plain value of a comp frame, or -1 for a gap frame.
+        function plainAt(f){
+            var i;
+            for(i=0;i<nk;i++){
+                if(kf[i]===f)return whole(kv[i])?Math.round(kv[i]):-1;
+                if(i+1<nk&&kf[i]<f&&f<kf[i+1]){
+                    if(whole(kv[i])&&whole(kv[i+1])&&Math.abs((kv[i+1]-kv[i])-(kf[i+1]-kf[i]))<1e-3)
+                        return Math.round(kv[i])+(f-kf[i]);
+                    return -1;
+                }
+            }
+            return -1;
+        }
+        var secs=[],f,v,s=null,plain=0,gaps=0;
+        for(f=first;f<end;f++){
+            v=plainAt(f);
+            if(s&&((v>=0&&s.plain&&v===s.v2+1)||(v<0&&!s.plain))){s.f2=f;if(v>=0)s.v2=v;}
+            else{s={plain:v>=0,f1:f,f2:f,v1:v,v2:v};secs.push(s);}
+        }
+        var was=l.enabled,made=[],i;
+        function copyOf(base){var d=base.duplicate();made.push(d);d.enabled=true;return d;}
+        try{
+            var gapBase=copyOf(l);dropEffects(gapBase,false);
+            var plainBase=copyOf(gapBase);dropEffects(plainBase,true);
+            for(i=0;i<secs.length;i++){
+                s=secs[i];
+                var p=copyOf(s.plain?plainBase:gapBase);
+                if(s.plain){
+                    plain++;
+                    p.frameBlendingType=FrameBlendingType.NO_FRAME_BLEND;
+                    p.timeRemapEnabled=true;
+                    var tr=p.property("ADBE Time Remapping"),t1=s.f1*fd,t2=s.f2*fd;
+                    tr.setValueAtTime(t1,(s.v1+0.5)/rate);
+                    if(s.f2>s.f1)tr.setValueAtTime(t2,(s.v2+0.5)/rate);
+                    for(k=tr.numKeys;k>=1;k--){
+                        if(Math.abs(tr.keyTime(k)-t1)>fd*0.01&&!(s.f2>s.f1&&Math.abs(tr.keyTime(k)-t2)<=fd*0.01))tr.removeKey(k);
+                    }
+                    for(k=1;k<=tr.numKeys;k++)tr.setInterpolationTypeAtKey(k,KeyframeInterpolationType.LINEAR,KeyframeInterpolationType.LINEAR);
+                }else{
+                    gaps++;
+                    var gr=retimerOf(p,false);
+                    if(gr&&!gr.enabled)gr.enabled=true;
+                }
+                // The new out point is always later than the layer's current in point, so out first, then in.
+                p.outPoint=(s.f2+1)*fd;
+                p.inPoint=s.f1*fd;
+                var a=s.f1-first+1,b=s.f2-first+1;
+                p.name=l.name+" "+(a===b?a:a+"-"+b)+(s.plain?"":" Retimer");
+                // Each later piece goes directly above the original, below the earlier ones.
+                p.moveBefore(l);
+            }
+            plainBase.remove();gapBase.remove();
+            made.splice(0,2);
+            for(i=0;i<made.length;i++)made[i].selected=false;
+            l.enabled=false;l.selected=true;
+        }catch(e){
+            for(i=made.length-1;i>=0;i--){try{made[i].remove();}catch(x){}}
+            l.enabled=was;
+            throw e;
+        }
+        state.message="Split into "+pluralOf(plain,"clip","clips")+" and "+pluralOf(gaps,"Retimer layer","Retimer layers")+".";
     }
     function setSpan(l){
         var a=integer(input.left),b=integer(input.right),r=needRetimer(l);
