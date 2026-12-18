@@ -51,6 +51,7 @@
 #include <DDImage/Hash.h>
 #include <DDImage/Interest.h>
 #include <DDImage/Iop.h>
+#include <DDImage/MetaData.h>
 #include <DDImage/Op.h>
 #include <DDImage/OutputContext.h>
 #include <DDImage/Row.h>
@@ -100,7 +101,7 @@ Rational exactPositiveRational(double value, const char* what) {
     const std::int64_t a = static_cast<std::int64_t>(fl);
     if ((h1 && a > (kLimit-h0)/h1) || (k1 && a > (kLimit-k0)/k1)) break;
     const std::int64_t h2 = a * h1 + h0, k2 = a * k1 + k0;
-    if (h2 > kLimit || k2 > kLimit || h2 <= 0 || k2 <= 0) break;
+    if (h2 > kLimit || k2 > kLimit || h2 < 0 || k2 <= 0) break;  // h2 is 0 on the first step of a value below 1
     h0 = h1; h1 = h2; k0 = k1; k1 = k2;
     if (static_cast<double>(h1) / static_cast<double>(k1) == value) {
       const std::int64_t g = gcd64(h1, k1);
@@ -260,6 +261,9 @@ HostFrameAcquirer::Probe HostFrameAcquirer::probe(int opInput, std::int64_t fram
     p.width = iop->format().width();
     p.height = iop->format().height();
     p.par = exactPositiveRational(iop->format().pixel_aspect(), "pixel aspect");
+    const auto rateKey = DD::Image::MetaData::FRAME_RATE;
+    const double mediaFps = iop->fetchMetaData(rateKey).getDouble(rateKey);
+    if (std::isfinite(mediaFps) && mediaFps > 0.0) p.mediaFps = mediaFps;
 #ifdef SHIFTLOOM_NUKE_FOLLOW
   } catch (const UnsettledWorker&) {
     throw;

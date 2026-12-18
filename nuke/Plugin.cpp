@@ -28,6 +28,7 @@ static const char* const HELP =
 #include <DDImage/Op.h>
 #include <DDImage/Memory.h>
 #include <mutex>
+#include <numeric>
 #include <DDImage/OutputContext.h>
 #include <DDImage/Row.h>
 
@@ -1498,7 +1499,17 @@ private:
     ma::perf::Request req;
     req.settings = settings;
     const ma::perf::Rate rate{_fps.num, _fps.den};
-    const auto fill = [&](ma::perf::Timeline& t, const mn::HostRange& range, const mn::HostFrameAcquirer::Probe& p, std::uint64_t id) {
+    // Nuke shows every clip frame by frame at the script rate, so a 24 fps Source beside a 25 fps Target needs its own rate here.
+    // Without a recorded rate on both clips they count as equal.
+    ma::perf::Rate sourceRate = rate;
+    if (tp.mediaFps > 0.0 && sp.mediaFps > 0.0 && tp.mediaFps != sp.mediaFps) {
+      const double own = static_cast<double>(_fps.num) / static_cast<double>(_fps.den) * sp.mediaFps / tp.mediaFps;
+      const std::int64_t millionths = std::llround(own * 1e6);
+      const std::int64_t common = std::gcd(millionths, std::int64_t(1000000));
+      if (millionths > 0) sourceRate = {millionths / common, 1000000 / common};
+    }
+    const auto fill = [&](ma::perf::Timeline& t, const mn::HostRange& range, const mn::HostFrameAcquirer::Probe& p, std::uint64_t id,
+                          const ma::perf::Rate& rate) {
       t.start = range.first;
       t.formatWidth = static_cast<std::uint32_t>(p.width);
       t.formatHeight = static_cast<std::uint32_t>(p.height);
@@ -1507,8 +1518,8 @@ private:
       for (std::int64_t i = 0; i < range.count(); ++i)
         t.rows.push_back({ma::perf::SampleKind::Native, i, rate, id, {}});
     };
-    fill(req.target, vj.targetRange, tp, 1);
-    fill(req.source, vj.sourceRange, sp, 2);
+    fill(req.target, vj.targetRange, tp, 1, rate);
+    fill(req.source, vj.sourceRange, sp, 2, sourceRate);
 
     ma::perf::AnalysisCanvas& canvas = req.canvas;
     canvas.width = static_cast<std::uint32_t>(tp.width);

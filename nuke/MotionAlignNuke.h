@@ -127,6 +127,7 @@ public:
     HostRange range;
     Rational par;
     std::int64_t width = 0, height = 0;
+    double mediaFps = 0.0;  // the clip's own frame rate (image metadata), 0 = not recorded
   };
   Probe probe(int opInput, std::int64_t frame, int view);
 
