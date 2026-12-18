@@ -277,11 +277,25 @@ namespace {
 void describeInput(DD::Image::Iop* iop, const char* role, FrameMeta& m, bool& hasAlpha);
 }  // namespace
 
+namespace {
+// Field-by-field metadata identity of one frame (the identity-only recheck of verifyFrame).
+bool sameRational(const Rational& a, const Rational& b) { return a.num == b.num && a.den == b.den; }
+bool sameFrameMeta(const FrameMeta& a, const FrameMeta& b) {
+  return a.role == b.role && a.frame == b.frame && a.rangeFirst == b.rangeFirst && a.rangeLast == b.rangeLast &&
+         sameRational(a.time, b.time) && sameRational(a.timeOrigin, b.timeOrigin) && sameRational(a.fps, b.fps) &&
+         sameRational(a.par, b.par) && a.view == b.view && sameRational(a.proxy[0], b.proxy[0]) &&
+         sameRational(a.proxy[1], b.proxy[1]) && std::equal(a.format, a.format + 4, b.format) &&
+         std::equal(a.bbox, a.bbox + 4, b.bbox) && a.channels == b.channels;
+}
+}  // namespace
+
 bool HostFrameAcquirer::verifyFrame(const HostFrameRequest& req, const FrameMeta& captured,
                                     const HostLocalIdentity& local, const Digest& digest) {
   bool representative = false;
   const auto current = read(req, {}, &captured, representative);
-  if (!local.haveHash || current.local.hash != local.hash || current.digest != digest) {
+  // identityOnly reads no pixels: the frame is compared by graph hash and metadata, never by its digest.
+  const bool changed = req.identityOnly ? !sameFrameMeta(current.meta, captured) : current.digest != digest;
+  if (!local.haveHash || current.local.hash != local.hash || changed) {
     if (layout_ == Layout::Follow) {
       const auto role = req.isTarget ? "Target" : "Source";
       const auto context = representative && current.local.frame == req.frame
@@ -297,7 +311,7 @@ bool HostFrameAcquirer::verifyFrame(const HostFrameRequest& req, const FrameMeta
     throw HostAcquireError(std::string(req.isTarget ? "Target" : "Source") + " changed at frame " +
                            std::to_string(req.frame) + " during analysis. Analyze again.");
   }
-  return representative;
+  return req.identityOnly ? false : representative;  // identity-only: no frame was verified by its pixels
 }
 
 bool HostFrameAcquirer::maskConnected() const {
@@ -642,6 +656,7 @@ AcquiredFrame HostFrameAcquirer::read(const HostFrameRequest& req, const NativeR
   }
   out.local.view = req.view;
   out.local.viewName = m.view;
+  if (req.identityOnly) return out;  // graph identity and metadata only: no buffer, Interest or row is touched
 
   const std::int64_t fx = m.format[0], fy = m.format[1], w = m.format[2], h = m.format[3];
   // Region actually read: bbox ∩ format. Everything else is +0 by the identity contract.

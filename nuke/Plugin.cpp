@@ -57,6 +57,7 @@ static const char* const HELP =
 #include "engine/perf/People.h"
 #include "engine/perf/Reuse.h"
 #include "engine/perf/Worker.h"
+#include "framerepair/Memory.h"
 #endif
 
 using namespace DD::Image;
@@ -110,8 +111,6 @@ struct ViewJob {
   ma::perf::Analysis eResult;
   ma::perf::MaskChannel maskChannel = ma::perf::MaskChannel::Alpha;
   std::vector<std::int64_t> maskFrameIds;  // Target frames of maskFrames (E)
-  std::unique_ptr<mn::SampleFiles> eSamples;
-  bool eReused = false;  // the saved timing was restaged instead of solved
 #endif
 };
 
@@ -476,7 +475,13 @@ public:
             rows << entry.first << ' ' << r.targetFrame << ' ' << r.donorFrame[0] << ' '
                  << (r.method == ma::FastMethod::DoubleWarp ? r.donorFrame[1] : r.donorFrame[0])
                  << ' ' << method << ' ' << r.flagged << ' ' << std::setprecision(17)
-                 << (r.method == ma::FastMethod::DoubleWarp ? 1.0 - r.blendWeight : 0.0) << '\n';
+                 << (r.method == ma::FastMethod::DoubleWarp ? 1.0 - r.blendWeight : 0.0);
+            // Trailing columns: keyed (1 when this row is a retime key, 0 otherwise) and its Source frame; -1 0 when the view has no key list.
+            const auto key = view.keyList ? view.keyTimes.find(r.targetFrame) : view.keyTimes.end();
+            if (!view.keyList) rows << " -1 0";
+            else if (key == view.keyTimes.end()) rows << " 0 0";
+            else rows << " 1 " << key->second;
+            rows << '\n';
           }
         }
       }
@@ -591,7 +596,6 @@ public:
     _readyText.clear();
     _outcome.clear();
     _notices.clear();
-    _runRecipe.clear();
     _runLifetime.reset();
     _revision = {};
     _startError.clear();
@@ -640,10 +644,10 @@ public:
         const auto mode = _runAnalysis > 0 ? modeOf(_runAnalysis)
                                            : ma::perf::deriveAnalysis(legacy, owner().node_input(2, Op::OUTPUT_OP) != nullptr);
         const bool faceLips = mode == ma::perf::AnalysisMode::Face || mode == ma::perf::AnalysisMode::Lips;
-        // Face/Lips keep the movie capture; General/People/Custom Mask with any non-Warp engine (or Keep whole Source frames) read the
-        // evaluated inputs (E); Warp / blend stays on the direct ma::fastSolve path (N).
+        // Face/Lips keep the movie capture; General, People and Custom Mask always take the evaluated route (solveEvaluated),
+        // whatever engine is chosen. Timing comes from the two-pass method, sampled at Whole.
         _movieCapture = faceLips;
-        _evaluated = !faceLips && (_runWholeFrames || engine != 2);
+        _evaluated = !faceLips;
         _settings = {};
         _settings.detectCuts = _runDetectCuts;
         if (_movieCapture) {
@@ -661,13 +665,6 @@ public:
           if (live<bool>("hold_enabled")) _settings.performance.holdAfter=live<int>("hold_frame");
         } else if (_evaluated) {
           _settings.wholeFrames = _runWholeFrames;
-          if (sampled) _settings.performance.sampling = engine == 0 ? ma::perf::Sampling::RifeCuda : engine == 1 ? ma::perf::Sampling::Ffmpeg : engine == 3 ? ma::perf::Sampling::Gimm : ma::perf::Sampling::Bim;
-          // The node's saved record, read once here on the main thread, for timing reuse (R4 C4).
-          const Knob* saved = owner().knob("recipe");
-          const char* savedText = saved ? saved->get_text(&outputContext()) : nullptr;
-          _runRecipe = savedText ? savedText : "";
-        } else if (mode == ma::perf::AnalysisMode::People) {
-          throw mn::HostAcquireError("People is not available with Warp / blend.");
         }
 #endif
       } catch (const std::exception& e) { _startError = e.what(); }
@@ -1046,8 +1043,11 @@ private:
     }
   }
 
+  // Overall bar position where the analysis ends; the publication recheck fills the rest. Evaluated analyses end at 0.97.
+  double analysisEnd() const { return _evaluated ? 0.97 : 0.65; }
+
   void viewProgress(double fraction) {
-    emitFraction(0.65 * (_viewIndex + fraction / 0.9) / _viewCount);
+    emitFraction(analysisEnd() * (_viewIndex + fraction / 0.9) / _viewCount);
   }
 
   ma::perf::MaskChannel runChannel() const {
@@ -1499,20 +1499,13 @@ private:
     if (settings.analysis == ma::perf::AnalysisMode::People)
       req.pose = mn::poseProvision(mn::storageFolder(owner(), false));
     req.expectedOpenCvDir = mn::loadedModuleDirectory();
-    req.fastBudgetBytes = analysisAllowance();
+    const auto ram = shiftloom::fr::availableRam();
+    req.fastBudgetBytes = ram.measured ? std::max(analysisAllowance(), ram.bytes / 2) : analysisAllowance();
 
     mn::EvaluatedReader reader(acq, view, _fps, vj.targetRange, vj.sourceRange, settings.maskChannel);
     ma::perf::Hooks hooks;
     hooks.reader = &reader;
     hooks.identity = &reader;
-#ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-    if (settings.performance.sampling != ma::perf::Sampling::Whole) {
-      req.sampleFast = true;
-      vj.eSamples = mn::makeSampleFiles(mn::storageFolder(owner(), true));
-      hooks.slots = vj.eSamples.get();
-      hooks.rife = mn::siblingRifeFactory();
-    }
-#endif
     std::atomic<bool> stop{false};
     std::atomic<float> fraction{0};
     std::atomic<int> stage{-1};
@@ -1533,10 +1526,6 @@ private:
     };
     hooks.notice = [this](const std::string& text) { _notices.push_back(text); };
 
-    // ---- timing key and reuse (R4 C4, corrections D5) ----------------------------------------------------------------------
-    // The key inputs are the per-row Target and donor evidence (graph hash + frame digest, from the reader) and, for a used mask,
-    // its per-row post-channel digest. A saved v2 E record of the same view whose key matches and whose engine alone changed
-    // (inside a reuse group) is restaged; nothing else is reused. Nuke Face/Lips never reaches this route (D5).
     const auto idText = [](std::uint64_t hash, const ma::Digest& digest) {
       char h[17];
       std::snprintf(h, sizeof h, "%016llx", static_cast<unsigned long long>(hash));
@@ -1555,133 +1544,21 @@ private:
       return in.targetRowDigests.size() == req.target.rows.size() && in.donorDigests.size() == req.source.rows.size() &&
              (!vj.maskUsed || in.legacyMaskDigests.size() == req.target.rows.size());
     };
-    bool keyed = false;  // req.timingKeyInputs is filled (analyse then stores the right key)
-    bool reused = false;
-#ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-    const auto asked = settings.performance.sampling;
-    if (asked != ma::perf::Sampling::Whole && vj.eSamples && !_runRecipe.empty() &&
-        settings.analysis != ma::perf::AnalysisMode::Face && settings.analysis != ma::perf::AnalysisMode::Lips) {
-      std::string why;
-      ma::perf::Analysis saved;
-      const auto state = mn::loadRecord(_runRecipe, why);
-      const auto found = state ? state->views.find(view) : std::map<int, mn::ViewRecord>::const_iterator();
-      const auto sameAnchors = [&](const std::vector<ma::perf::Anchor>& x, std::vector<ma::perf::Anchor> y) {
-        std::vector<ma::perf::Anchor> z = x;
-        const auto order = [](const ma::perf::Anchor& l, const ma::perf::Anchor& r) {
-          return l.target != r.target ? l.target < r.target : l.source < r.source;
-        };
-        const auto same = [](const ma::perf::Anchor& l, const ma::perf::Anchor& r) { return l.target == r.target && l.source == r.source; };
-        std::sort(z.begin(), z.end(), order);
-        z.erase(std::unique(z.begin(), z.end(), same), z.end());
-        std::sort(y.begin(), y.end(), order);
-        y.erase(std::unique(y.begin(), y.end(), same), y.end());
-        return z.size() == y.size() && std::equal(z.begin(), z.end(), y.begin(), same);
-      };
-      // Pins steer Fast timing here (settings.performance.anchors apply before refine) but are not part of the Fast key, so a
-      // changed or removed manual match is a fresh solve.
-      if (state && found != state->views.end() && mn::savedFastAnalysis(found->second, saved) && saved.sampled && saved.recordVersion == 2 &&
-          !saved.timingKeySha256.empty() && saved.recipes.size() == req.target.rows.size() &&
-          sameAnchors(saved.settings.performance.anchors, settings.performance.anchors)) {
-        progressMessage("Checking the saved timing");
-        ma::perf::Picture picture;
-        std::string readError;
-        const std::int64_t reads = vj.targetRange.count() + vj.sourceRange.count() + (vj.maskUsed ? vj.targetRange.count() : 0);
-        std::int64_t done = 0;
-        const auto touch = [&](ma::perf::Role role, std::int64_t frame) {
-          if (analysisStopped()) throw ma::Cancelled{};
-          if (!reader.read(role, frame, picture, readError) || !reader.record(role, frame, picture, readError))
-            throw mn::HostAcquireError(readError.empty() ? std::string("an input could not be read") : readError);
-          viewProgress(0.4 * static_cast<double>(++done) / static_cast<double>(reads));
-        };
-        for (std::int64_t f = vj.sourceRange.first; f <= vj.sourceRange.last; ++f) touch(ma::perf::Role::Source, f);
-        for (std::int64_t f = vj.targetRange.first; f <= vj.targetRange.last; ++f) touch(ma::perf::Role::Target, f);
-        if (vj.maskUsed)
-          for (std::int64_t f = vj.targetRange.first; f <= vj.targetRange.last; ++f) touch(ma::perf::Role::Mask, f);
-        picture = ma::perf::Picture();
-        ma::perf::DonorTable coverage;
-        bool haveCoverage = true;
-        try {
-          coverage = ma::perf::performanceTable(req.source);
-        } catch (const ma::perf::Error&) {
-          haveCoverage = false;
-        }
-        if (haveCoverage && gatherKeyInputs(req.timingKeyInputs)) {
-          keyed = true;
-          // The current key: the saved record with every key-relevant field replaced by this run's reread values. The mask rows and
-          // mask binding come from the saved record; a changed mask shows in legacyMaskDigests.
-          ma::perf::Analysis current = saved;
-          current.settings = settings;
-          current.canvas = req.canvas;
-          current.targetStart = req.target.start;
-          current.targetFps = req.target.fps;
-          current.sourceRate = coverage.rate;
-          current.targetWidth = req.target.formatWidth;
-          current.targetHeight = req.target.formatHeight;
-          current.sourceWidth = req.source.formatWidth;
-          current.sourceHeight = req.source.formatHeight;
-          current.donorFrames = coverage.frames;
-          current.donorNative = coverage.native;
-          current.timingRevision = 1;
-          if (settings.analysis == ma::perf::AnalysisMode::People) current.poseModelSha256 = ma::perf::poseModelSha256();
-          else current.poseModelSha256.clear();
-          const std::string key = ma::perf::timingKey(current, req.timingKeyInputs);
-          if (ma::perf::canReuseTiming(saved, key, asked, true)) {
-            progressMessage("Reusing the saved timing");
-            std::atomic<bool> restageStop{false};
-            std::atomic<float> restageFraction{0};
-            const auto caller = std::this_thread::get_id();
-            const ma::perf::CancelFn cancelRestage = [&] {  // polls the host on this thread only, as analyse does
-              if (std::this_thread::get_id() == caller && !restageStop.load() && analysisStopped()) restageStop.store(true);
-              return restageStop.load();
-            };
-            ma::perf::Inputs staged;
-            staged.coverage = std::move(coverage);
-            const auto t1 = std::chrono::steady_clock::now();
-            try {
-              ma::perf::SamplesData samples =
-                  ma::perf::restage(staged, saved, ma::perf::sampleBackend(asked), hooks.rife, reader, reader, *hooks.slots, cancelRestage,
-                                    [&](float f) {
-                                      restageFraction.store(f);
-                                      if (std::this_thread::get_id() == caller) viewProgress(0.4 + 0.5 * static_cast<double>(f));
-                                    });
-              vj.eResult = std::move(saved);
-              vj.eResult.settings.performance.sampling = asked;
-              vj.eResult.samples = std::move(samples);
-              vj.eResult.sampled = true;
-              reused = true;
-            } catch (const ma::perf::WorkerExitUnconfirmed& e) {
-              _workerUnsettled = true;
-              throw mn::UnsettledWorker(e.what());
-            } catch (const ma::perf::Error& e) {
-              if (e.status == ma::perf::Status::Cancelled) throw ma::Cancelled{};
-              throw mn::HostAcquireError(e.what());
-            }
-            _solveSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-            if (analysisStopped()) throw ma::Cancelled{};
-            if (reader.receiptPending()) throw mn::HostAcquireError("The analysis did not finish recording an input.");
-            vj.eReused = true;
-          }
-        }
-      }
+    // No timing is reused in these modes: Analyse always runs. The key is stored from the evidence the analysis recorded.
+    ma::perf::Failure failure;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto status = ma::perf::analyse(req, hooks, vj.eResult, failure);
+    _solveSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (failure.workerExitUnconfirmed) {
+      _workerUnsettled = true;
+      throw mn::UnsettledWorker(failure.message);
     }
-#endif
-    if (!reused) {
-      ma::perf::Failure failure;
-      const auto t0 = std::chrono::steady_clock::now();
-      const auto status = ma::perf::analyse(req, hooks, vj.eResult, failure);
-      _solveSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      if (failure.workerExitUnconfirmed) {
-        _workerUnsettled = true;
-        throw mn::UnsettledWorker(failure.message);
-      }
-      if (status == ma::perf::Status::Cancelled || (status == ma::perf::Status::Ok && analysisStopped())) throw ma::Cancelled{};
-      if (status != ma::perf::Status::Ok) throw mn::HostAcquireError(failure.message.empty() ? std::string("the analysis failed") : failure.message);
-      if (reader.receiptPending()) throw mn::HostAcquireError("The analysis did not finish recording an input.");
-      // Without a reuse candidate no pre-read happened: store the key from the evidence the analysis itself recorded.
-      if (!keyed && vj.eResult.recordVersion == 2) {
-        ma::perf::TimingKeyInputs inputs;
-        if (gatherKeyInputs(inputs)) vj.eResult.timingKeySha256 = ma::perf::timingKey(vj.eResult, inputs);
-      }
+    if (status == ma::perf::Status::Cancelled || (status == ma::perf::Status::Ok && analysisStopped())) throw ma::Cancelled{};
+    if (status != ma::perf::Status::Ok) throw mn::HostAcquireError(failure.message.empty() ? std::string("the analysis failed") : failure.message);
+    if (reader.receiptPending()) throw mn::HostAcquireError("The analysis did not finish recording an input.");
+    if (vj.eResult.recordVersion >= 2) {
+      ma::perf::TimingKeyInputs inputs;
+      if (gatherKeyInputs(inputs)) vj.eResult.timingKeySha256 = ma::perf::timingKey(vj.eResult, inputs);
     }
 
     // Evidence for the publication recheck (same shape as the N capture).
@@ -1711,7 +1588,9 @@ private:
       const auto& v = entry.second;
       total += v.target.frames.size() + v.source.frames.size() + v.maskFrames.size();
     }
-    const auto checkedFrame = [&]() { emitFraction(0.65 + 0.34 * ++done / total); };
+    // The recheck fills the bar from where the analysis ended (0.65 for the other route, 0.97 for the evaluated route).
+    const double recheckSpan = _evaluated ? 0.03 : 0.34;
+    const auto checkedFrame = [&]() { emitFraction(analysisEnd() + recheckSpan * ++done / total); };
     for (auto& kv : _views) {
       ViewJob& vj = kv.second;
       const auto tW0 = std::chrono::steady_clock::now();
@@ -1728,6 +1607,7 @@ private:
           req.opInput = opInput;
           req.frame = cap.frames[i];
           req.view = vj.view;
+          req.identityOnly = vj.evaluated;  // evaluated inputs: graph hash and metadata only, no second pixel read
           req.timing = mn::makeTiming(range, req.frame, _fps);
           if (fresh.verifyFrame(req, metas[i], cap.local[i], cap.frameIdentity[i]))
             ++_repFrames[isTarget ? 0 : 1];
@@ -1739,14 +1619,13 @@ private:
       if (fresh.maskConnected() != vj.maskWired) throw mn::HostAcquireError("The Match mask connection changed during analysis.");
 #ifdef SHIFTLOOM_NUKE_FOLLOW
       if (vj.evaluated) {
-        // E: the mask rows the analysis read, rechecked per Target frame in the post-channel digest, one row of scratch each.
+        // E: the mask rows the analysis read, rechecked per Target frame by graph hash, alpha presence and format (no pixel read).
         if (vj.maskUsed) {
-          std::vector<float> scratch;
           for (std::size_t i = 0; i < vj.maskFrames.size(); ++i) {
             const auto& saved = vj.maskFrames[i];
-            const auto mf = fresh.acquireMaskNative(vj.maskFrameIds[i], vj.view, scratch, vj.maskChannel, true);
+            const auto mf = fresh.probeMask(vj.maskFrameIds[i], vj.view);
             if (!mf.haveHash || mf.hash != saved.hash || mf.hasAlpha != saved.hasAlpha || mf.width != saved.width ||
-                mf.height != saved.height || mf.alphaDigest != saved.alphaDigest)
+                mf.height != saved.height)
               throw mn::HostAcquireError("The Match mask changed at Target frame " + std::to_string(vj.maskFrameIds[i]) + " during analysis.");
             checkedFrame();
           }
@@ -1829,10 +1708,9 @@ private:
       if (evaluated) {
         // E: one record per view. The envelope is written, then restored from its own text, so the published record is exactly what
         // playback will parse (the round trip below checks it again). The proofs are the per-frame hashes and digests of this view.
-        vr.followRecord = mn::evaluatedFastRecord(vr, vj.eResult, vj.eSamples ? vj.eSamples->destination() : std::string());
+        vr.followRecord = mn::evaluatedFastRecord(vr, vj.eResult, std::string());
         mn::restoreFast(vr, _fps);
         const std::string prefix = _views.size() > 1 ? vj.viewName + ": " : std::string();
-        if (vj.eReused) _notices.push_back(prefix + "Timing reused");
         if (!vj.eResult.timingKeySha256.empty())
           _notices.push_back(prefix + "key " + vj.eResult.timingKeySha256.substr(0, 12));
         for (const std::string& line : ma::perf::formatRefineReports(vj.eResult))
@@ -1857,8 +1735,6 @@ private:
     if (analysisStopped()) throw ma::Cancelled{};
 #ifdef SHIFTLOOM_NUKE_FOLLOW
     if (_movieCapture && _clip.samples) _clip.samples->publish();
-    for (auto& entry : _views)
-      if (entry.second.eSamples) entry.second.eSamples->publish();
 #endif
     _readyText = std::move(text);
     _encodeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tE0).count();
@@ -1870,7 +1746,6 @@ private:
   }
 
   bool _movieCapture=false, _evaluated=false, _workerUnsettled=false;
-  std::string _runRecipe;  // E only: the saved record text at beginExecuting (timing reuse)
   std::vector<std::string> _notices;  // user-visible warnings of a successful analysis, appended to the status line
 #ifdef SHIFTLOOM_NUKE_FOLLOW
   int _engine=0;

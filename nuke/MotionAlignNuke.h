@@ -57,6 +57,7 @@ struct HostFrameRequest {
   FrameTiming timing;
   std::function<void(const FrameMeta&)> admit;  // validated metadata, before scratch or picture allocation
   QCapture q;              // optional; q8 == nullptr disables
+  bool identityOnly = false;  // verify the graph hash and the frame's metadata, read no pixels
 };
 
 // MA1L pieces readable from the returned op (host pointers are never stored).
@@ -280,6 +281,10 @@ struct ViewRecord {
   // decisions remain intact, including holds immediately after a pin.
   std::map<std::int64_t, FastRecipe> pins;
   std::string followRecord;
+  // Derived by restoreFast from a v3 evaluated record (never saved): keyList = the record carries the retime keys; keyTimes maps each
+  // keyed Target frame to its absolute Source frame.
+  bool keyList = false;
+  std::map<std::int64_t, double> keyTimes;
   bool sampled = false, ffmpeg = false, performance = false;
   perf::RifeBackend backend = perf::RifeBackend::Cuda; // sampled backend of the record (ffmpeg mirrors Ffmpeg)
   // Set by restoreFast: the followRecord is an evaluated-input (E) envelope. It has no movie identity; its proofs are the

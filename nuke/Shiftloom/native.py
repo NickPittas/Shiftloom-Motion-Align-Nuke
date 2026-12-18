@@ -171,6 +171,8 @@ def label(text="", name="", wrap=False):
 def motion_mapping(node, active_view=1):
     node["shiftloomReadMapping"].execute()
     mapping = {}
+    keys = {}
+    has_keys = False
     source_range = None
     source = None
     for line in node["shiftloomRows"].getText().splitlines():
@@ -178,24 +180,33 @@ def motion_mapping(node, active_view=1):
             _, start, end, view = line.split(" ", 3)
             source = int(start), int(end)
             continue
-        index, t, a, b, method, flag, fraction = line.split()
+        index, t, a, b, method, flag, fraction, keyed, key_time = line.split()
         if int(index) != active_view:
             continue
         source_range = source
         mapping[int(t)] = int(a) + (int(b) - int(a)) * float(fraction)
-    return mapping, source_range
+        if keyed != "-1":
+            has_keys = True
+            if keyed == "1":
+                keys[int(t)] = float(key_time)
+    return mapping, source_range, keys if has_keys else None
 
 
 def analysed_interpolator(node, active_view=1):
     # The engine the saved record was analysed with: the per-row method name of the active view (Direct and Manual rows carry none).
+    # A view with a key list (column 8 is not -1) names no method per row, so the engine knob decides.
     for line in node["shiftloomRows"].getText().splitlines():
         parts = line.split()
-        if len(parts) == 7 and parts[0] == str(active_view) and parts[4] in ("GIMM-VFI", "BiM-VFI"):
+        if len(parts) == 9 and parts[0] == str(active_view) and parts[7] != "-1":
+            engine = node.knob("engine")
+            engine = engine.value() if engine is not None else ""
+            return engine if engine in ("GIMM-VFI", "BiM-VFI") else "RIFE"
+        if len(parts) == 9 and parts[0] == str(active_view) and parts[4] in ("GIMM-VFI", "BiM-VFI"):
             return parts[4]
     return "RIFE"
 
 
-def retimer_times(node, mapping, source_range):
+def retimer_times(node, mapping, source_range, keys=None):
     first, last = min(mapping), max(mapping)
     mode = node["shiftloomRange"].value()
     if mode == "Source" and source_range:
@@ -207,9 +218,22 @@ def retimer_times(node, mapping, source_range):
     if hi < lo or hi - lo > 1000000:
         raise ValueError("Check the output range.")
     width = hi - lo
-    times = [(f, mapping[first + ((f-lo)*(last-first)+width//2)//width if width else first])
-             for f in range(lo, hi+1)]
-    return lo, hi, times
+    if keys is None:
+        times = [(f, mapping[first + ((f-lo)*(last-first)+width//2)//width if width else first])
+                 for f in range(lo, hi+1)]
+        return lo, hi, times
+    # Keys: each keyed Target row goes to its output frame. Two keys on one frame keep the first, except that the last key always wins.
+    def key_frame(row):
+        if last == first:
+            return lo
+        return lo + ((row - first) * width + (last - first) // 2) // (last - first)
+    ordered = sorted(keys)
+    placed = {}
+    for row in ordered:
+        frame = key_frame(row)
+        if frame not in placed or row == ordered[-1]:
+            placed[frame] = keys[row]
+    return lo, hi, sorted(placed.items())
 
 
 def place_retimer(node, update, active_view=1):
@@ -217,10 +241,10 @@ def place_retimer(node, update, active_view=1):
     source = owner.input(1)
     if source is None:
         raise ValueError("Connect Source first.")
-    mapping, source_range = motion_mapping(owner, active_view)
+    mapping, source_range, keys = motion_mapping(owner, active_view)
     if not mapping:
         return None
-    lo, hi, times = retimer_times(owner, mapping, source_range)
+    lo, hi, times = retimer_times(owner, mapping, source_range, keys)
     with (nuke.toNode(owner.fullName().rsplit(".", 1)[0]) if "." in owner.fullName() else nuke.root()):
         nuke.Undo.begin("Update Retimer from analysis" if update else "Create Retimer")
         try:
@@ -250,6 +274,9 @@ def place_retimer(node, update, active_view=1):
             curve.setAnimated()
             for frame, at in times:
                 curve.setValueAt(at, frame)
+            if keys is not None:
+                anim = curve.animation(0)
+                anim.changeInterpolation(anim.keys(), nuke.LINEAR)
         except Exception:
             nuke.Undo.cancel()
             raise
@@ -683,7 +710,7 @@ class Dock(W.QScrollArea):
                 _, start, end, view = line.split(" ", 3)
                 source = int(start), int(end)
                 continue
-            index, t, a, b, method, flag, fraction = line.split()
+            index, t, a, b, method, flag, fraction, _keyed, _key_time = line.split()
             if int(index) != active_view:
                 continue
             self.source = source

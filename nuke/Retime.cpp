@@ -33,9 +33,9 @@ class Retime final : public PlanarIop {
     }
     double s = mode == 1 ? source : mode == 2 ? f :
                mappedTime == -1.e20 ? pivot + (f - pivot) * speed : mappedTime;
-    // Nuke curve integration can land a few hundredths of a microframe
-    // off an integer. Never re-interpolate those original frames.
-    if (mode == 0 && mappedTime != -1.e20 && std::abs(s - std::round(s)) < 1.e-6)
+    // A key line (or the animated Source frame that Analyse writes) can land a hair off a whole
+    // frame. Such a frame must stay the untouched original; never re-interpolate it.
+    if ((mode == 1 || (mode == 0 && mappedTime != -1.e20)) && std::abs(s - std::round(s)) < 1.e-3)
       s = std::round(s);
     return {std::floor(s), std::ceil(s), s - std::floor(s)};
   }

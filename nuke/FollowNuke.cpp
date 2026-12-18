@@ -629,7 +629,7 @@ void restoreFollow(ViewRecord &v, Rational fps) {
 bool isEvaluatedFastRecord(const std::string &r) { return r.compare(0, 15, "evaluated-fast-") == 0; }
 
 std::string evaluatedFastRecord(const ViewRecord &v, const perf::Analysis &a, const std::string &destination) {
-  require(a.recordVersion == 2 && !a.settings.followPerformance, "Invalid evaluated-input result.");
+  require((a.recordVersion == 2 || a.recordVersion == 3) && !a.settings.followPerformance, "Invalid evaluated-input result.");
   require(a.sampled == !destination.empty(), "Invalid interpolation results directory.");
   require(!a.sampled || sampledBackendOk(a.samples.backend),
           "Invalid interpolation record.");
@@ -661,6 +661,8 @@ bool parseRate(const std::string &text, perf::Rate &rate) {
 }
 
 void restoreFast(ViewRecord &v, Rational fps) {
+  v.keyList = false;
+  v.keyTimes.clear();
   const auto pos = v.followRecord.find('\n');
   require(pos < 512, "Invalid evaluated record header.");
   std::istringstream input(v.followRecord.substr(0, pos));
@@ -692,7 +694,7 @@ void restoreFast(ViewRecord &v, Rational fps) {
     payload = end + 1;
   }
   if (!perf::parseFastAnalysis(v.followRecord.substr(payload), a, error)) throw HostAcquireError(error);
-  require(a.recordVersion == 2 && !a.settings.followPerformance && a.sampled == sampled &&
+  require((a.recordVersion == 2 || a.recordVersion == 3) && !a.settings.followPerformance && a.sampled == sampled &&
               (!sampled || a.samples.backend == tagBackend),
           "Invalid evaluated record.");
   require(!a.donorFrames.empty() && !a.recipes.empty(), "The evaluated result and its input ranges disagree.");
@@ -750,6 +752,25 @@ void restoreFast(ViewRecord &v, Rational fps) {
     for (int k = 0; k < 2; ++k) r.donorFrame[k] = a.donorFrames.at(r.donorIndex[k]);
     r.displayDonor = r.donorIndex[0];
     v.result.recipes.push_back(r);
+  }
+  // v3 retime keys, derived on load: each keyed row's AI time (a donor-table position) interpolated to an absolute Source frame.
+  if (a.recordVersion == 3) {
+    v.keyList = true;
+    for (std::size_t i = 0; i < a.recipes.size(); ++i) {
+      const auto &r = a.recipes[i];
+      if (!r.keyed) continue;
+      const double p = r.keyTime;
+      require(std::isfinite(p) && p >= 0.0 && p <= static_cast<double>(a.donorFrames.size() - 1), "Invalid retime key.");
+      const auto lo = static_cast<std::size_t>(std::floor(p));
+      const double f = p - static_cast<double>(lo);
+      double value = static_cast<double>(a.donorFrames[lo]);
+      if (f != 0.0) {
+        require(lo + 1 < a.donorFrames.size(), "Invalid retime key.");
+        value = static_cast<double>(a.donorFrames[lo]) + f * static_cast<double>(a.donorFrames[lo + 1] - a.donorFrames[lo]);
+      }
+      v.keyTimes[r.targetFrame] = value;
+    }
+    require(!v.keyTimes.empty(), "The retime record has no keys.");
   }
   v.sampled = sampled;
   v.ffmpeg = ffmpeg;
