@@ -5,7 +5,7 @@
 
 #include "engine/perf/Common.h"
 
-// One thread per object does the work; the library's own threads and its plan cache lock are not wanted. The cache keeps
+// One thread per object does the work; the library's own threads are not wanted. Its plan cache is shared and locked. The cache keeps
 // the plans of the lengths in use (two window sizes need a few).
 #define POCKETFFT_NO_MULTITHREADING
 #define POCKETFFT_CACHE_SIZE 8
