@@ -215,7 +215,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         if (analysed) closing = outcome.timingKey;
         if (outcome.keys) {
           keys = true;
-          closing = std::to_string(outcome.kept) + " kept, " + std::to_string(outcome.filled) + " filled in";
+          closing = outcome.message;  // the kept/filled counts, then any engine notice: one line
         }
         if (job.action == 2) {
           // The plug-in-made Retimer is added or updated with the analysed keys.
@@ -230,7 +230,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
             }
           }
         }
-        if (!outcome.notice.empty()) {
+        if (!outcome.notice.empty() && !keys) {
           // Engine warnings (frames that used General) go to the dock status line too; a dock without the handler ignores it.
           try {
             storage::script(in, "$.global.shiftloomDock.notice(" + dockJsString(outcome.notice) + ");'ok'");
