@@ -44,6 +44,8 @@ set(SHIFTLOOM_CARGO_HOME "${SHIFTLOOM_THIRD_PARTY_DIR}/cargo-home" CACHE PATH "O
 
 include(cmake/Dependencies.cmake)
 
+find_package(Threads REQUIRED)
+
 # One position-independent static engine target: every engine TU is compiled once with the strict flags. It links core/imgproc/video
 # privately (OpenCV is never part of its interface) and keeps its symbols hidden; hosts link it and pick up the API they use.
 add_library(shiftloom_ma_engine STATIC
@@ -54,7 +56,8 @@ add_library(shiftloom_ma_engine STATIC
   engine/NativeInput.cpp
   engine/Persistence.cpp
   engine/Proxy.cpp
-  engine/Reconstruction.cpp)
+  engine/Reconstruction.cpp
+  engine/twopass/Frames.cpp)
 set_target_properties(shiftloom_ma_engine PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
@@ -62,6 +65,7 @@ set_target_properties(shiftloom_ma_engine PROPERTIES
 target_include_directories(shiftloom_ma_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_include_directories(shiftloom_ma_engine SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(shiftloom_ma_engine PRIVATE ${OpenCV_LIBS} ${CMAKE_DL_LIBS})
+target_link_libraries(shiftloom_ma_engine PRIVATE Threads::Threads)
 shiftloom_ma_apply_policy(shiftloom_ma_engine)
 
 if(SHIFTLOOM_MA_BUILD_CLI)
