@@ -80,6 +80,18 @@ class SessionPool {
     work_.notify_one();
   }
 
+  // Stops every session and joins; throws the unconfirmed worker exit if there was one. For the calling thread after any
+  // error (also one thrown by the pump); safe to call again.
+  void stop() {
+    stopAll();
+    std::exception_ptr e;
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      e = unconfirmed_;
+    }
+    if (e) std::rethrow_exception(e);
+  }
+
   // Waits for every job, then finishes every session. Throws the first error (unconfirmed exit first).
   void finish() {
     if (closing_) return;

@@ -2,8 +2,11 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -49,17 +52,48 @@ struct FaceWorkerExitUnconfirmed final : WorkerExitUnconfirmed {
   FaceWorkerExitUnconfirmed() : WorkerExitUnconfirmed("could not confirm exit of the face worker") {}
 };
 
+// Verifies the provisioning (script, lock, receipt, platform, model) with the errors the FaceSession constructor gives.
+void verifyFaceProvision(const FaceProvision& provision);
+
 class FaceSession {
  public:
   // Verifies the provisioning (receipt, platform, lock, model) and starts the worker.
   FaceSession(const FaceProvision& provision, const CancelFn& cancelled);
-  Measurement detect(const FaceKey& key, const Picture& picture);
+  Measurement detect(const FaceKey& key, const Picture& picture);  // prepare() then ask()
+  // Converts the picture only (no worker needed): key, size, rgb, valid.
+  static Measurement prepare(const FaceKey& key, const Picture& picture);
+  // Asks the worker about m.rgb and fills m.faces.
+  void ask(Measurement& m);
   void finish();
   void stop();
 
  private:
   CancelFn cancelled_;
   Process process_;
+};
+
+// One picture's answer. The pool thread fills `measurement`, then sets `ready` (release); the caller reads after it.
+struct FaceResult {
+  Measurement measurement;
+  std::atomic<bool> ready{false};
+};
+
+// Several face workers side by side with kept answers (plan R4 D10, D11). Calling thread only. A worker starts only for a
+// picture without a kept answer. The faces of a picture do not depend on the worker or on the pictures before it.
+class FaceTracker {
+ public:
+  FaceTracker(const FaceProvision& provision, std::size_t workers, CancelFn cancelled, std::function<void()> pump);
+  ~FaceTracker();
+  // Queues one picture; its conversion, digest and worker call run on a pool thread. Waits (pump) while the queue is full.
+  void submit(const FaceKey& key, std::shared_ptr<const Picture> picture, std::shared_ptr<FaceResult> result);
+  // Waits for every picture and ends the workers. Throws on failure or cancel.
+  void finish();
+  // Stops and joins every worker; throws the unconfirmed worker exit if there was one. Safe after any error.
+  void stop();
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace shiftloom::ma::perf

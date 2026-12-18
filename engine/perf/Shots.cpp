@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
+#include <memory>
 
 #include "engine/NativeInput.h"
 #include "engine/perf/Canvas.h"
 #include "engine/perf/Images.h"
+#include "engine/perf/TrackerPool.h"
 
 namespace shiftloom::ma::perf {
 namespace {
@@ -188,19 +191,43 @@ Inputs collectShots(const Timeline& target, const Timeline& source, const Analys
     followTarget.formatHeight = followSource.formatHeight = ch;
   }
   in.follow={new Follow(in,followTarget,followSource,cancelled), +[](Follow* f){delete f;}};
-  FaceSession session(face, cancelled);
+  verifyFaceProvision(face);  // refused here, before any frame is read, as before
   const float total = static_cast<float>(n + m);
   std::uint64_t seq = 0;
   std::vector<std::uint8_t> previous, current;
   std::vector<std::size_t> targetCuts, sourceCuts, vetoHits;
   bool havePrevious = false;
 
+  // Frames wait here in frame order until the measurement at the front is ready; push is called from this thread only.
+  struct Queued {
+    FaceKey key;
+    std::size_t index = 0;
+    std::shared_ptr<FaceResult> result;  // empty: a row without a picture
+    std::vector<float> plane;
+    bool hasMask = false;
+  };
+  std::deque<Queued> queue;
+  std::size_t pushed = 0;
+  const auto drain = [&] {
+    while (!queue.empty()) {
+      Queued& q = queue.front();
+      if (q.result && !q.result->ready.load(std::memory_order_acquire)) break;
+      in.follow->push(q.key, q.index, q.result ? &q.result->measurement : nullptr, q.hasMask ? &q.plane : nullptr);
+      queue.pop_front();  // frees the picture bytes
+      progress(static_cast<float>(++pushed) / total);
+    }
+  };
+  // Each worker counts with its own size plus three full-size RGBA float pictures; at most half of the free memory.
+  const std::uint64_t perWorker = checkedAdd(kWorkerBytes, checkedMul(checkedMul(std::max(largest, canvasPixels), 16), 3));
+  const std::uint64_t fit = (ram.bytes / 2) / perWorker;
+  FaceTracker tracker(face, static_cast<std::size_t>(trackerCount(fit * kWorkerBytes)), cancelled, drain);
+
   try {
     for (std::size_t i = 0; i < n; ++i) {
       checkCancel(cancelled);
       const std::int64_t g = target.start + static_cast<std::int64_t>(i);
       // Held, absent and repeated rows keep their slot without measurement, but render still verifies them.
-      const Picture frame = readFrame(reader, Role::Target, g);
+      Picture frame = readFrame(reader, Role::Target, g);
       admit(frame, "Target");
       if (frame.formatWidth != target.formatWidth || frame.formatHeight != target.formatHeight)
         refuse("Target: the format changes inside the analysed range");
@@ -215,19 +242,19 @@ Inputs collectShots(const Timeline& target, const Timeline& source, const Analys
       }
       const FaceKey key{seq++, Stream::Target, g};
       if (!rows[i]) {
-        in.follow->push(key,i,nullptr,nullptr);
+        queue.push_back(Queued{key, i, nullptr, {}, false});
+        drain();
       } else {
         // Target is analysed on the canvas at this tick; an identity row analyses the native picture unchanged.
-        Picture projected;
-        const Picture* analysed = &frame;
+        std::shared_ptr<const Picture> analysed;
         if (canvasActive) {
           const Placement placement = placementAt(canvas.target, i);
-          if (!identityRow(frame, placement, cw, ch)) {
-            projected = canvasPicture(project(frame, placement, cw, ch, cancelled));
-            analysed = &projected;
-          }
+          if (!identityRow(frame, placement, cw, ch))
+            analysed = std::make_shared<Picture>(canvasPicture(project(frame, placement, cw, ch, cancelled)));
         }
-        const Measurement measurement = session.detect(key, *analysed);
+        if (!analysed) analysed = std::make_shared<Picture>(std::move(frame));
+        auto result = std::make_shared<FaceResult>();
+        tracker.submit(key, analysed, result);
         std::vector<float> plane;
         if (mask) {
           if (maskFrame.alpha == Alpha::None && !maskFrame.scalarMask) refuse("the Match mask carries no coverage");
@@ -236,7 +263,8 @@ Inputs collectShots(const Timeline& target, const Timeline& source, const Analys
                       ? maskPlane(maskFrame)
                       : maskPlaneCanvas(maskFrame, MaskChannel::Alpha, placement, cw, ch, cancelled);
         }
-        in.follow->push(measurement.key,i,&measurement,mask ? &plane : nullptr);
+        queue.push_back(Queued{key, i, std::move(result), std::move(plane), mask});
+        drain();
         if (detectCuts) {
           proxyPlane(*analysed, current, cancelled);
           if (havePrevious && planeSad(previous, current) > kCutSum) targetCuts.push_back(i);
@@ -244,30 +272,30 @@ Inputs collectShots(const Timeline& target, const Timeline& source, const Analys
           havePrevious = true;
         }
       }
-      progress(static_cast<float>(i + 1) / total);
     }
 
     havePrevious = false;
     for (std::size_t index = 0; index < m; ++index) {
       checkCancel(cancelled);
       const std::int64_t g = in.coverage.frames[index];
-      const Picture frame = readFrame(reader, Role::Source, g);
+      Picture frame = readFrame(reader, Role::Source, g);
       admit(frame, "Source");
       if (frame.formatWidth != source.formatWidth || frame.formatHeight != source.formatHeight)
         refuse("Source: the format changes inside the analysed range");
       record(Role::Source, g, frame);
       // One observation per donor, taken on the canvas with the one static Source placement (refused above if animated).
-      Picture projected;
-      const Picture* analysed = &frame;
+      std::shared_ptr<const Picture> analysed;
       if (canvasActive) {
         const Placement placement = placementAt(canvas.source, 0);
-        if (!identityRow(frame, placement, cw, ch)) {
-          projected = canvasPicture(project(frame, placement, cw, ch, cancelled));
-          analysed = &projected;
-        }
+        if (!identityRow(frame, placement, cw, ch))
+          analysed = std::make_shared<Picture>(canvasPicture(project(frame, placement, cw, ch, cancelled)));
       }
-      const Measurement measurement = session.detect(FaceKey{seq++, Stream::Source, g}, *analysed);
-      in.follow->push(measurement.key,index,&measurement,nullptr);
+      if (!analysed) analysed = std::make_shared<Picture>(std::move(frame));
+      const FaceKey key{seq++, Stream::Source, g};
+      auto result = std::make_shared<FaceResult>();
+      tracker.submit(key, analysed, result);
+      queue.push_back(Queued{key, index, std::move(result), {}, false});
+      drain();
       if (detectCuts || veto) {
         proxyPlane(*analysed, current, cancelled);
         if (havePrevious && planeSad(previous, current) > kCutSum) {
@@ -277,11 +305,12 @@ Inputs collectShots(const Timeline& target, const Timeline& source, const Analys
         previous.swap(current);
         havePrevious = true;
       }
-      progress(static_cast<float>(n + index + 1) / total);
     }
-    session.finish();
+    tracker.finish();
+    drain();
+    if (!queue.empty()) broke("the face analysis did not deliver every frame");
   } catch (...) {
-    session.stop();
+    tracker.stop();
     throw;
   }
 

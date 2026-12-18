@@ -4,9 +4,13 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <deque>
 #include <iterator>
+#include <mutex>
+#include <unordered_map>
 
 #include "engine/perf/Json.h"
+#include "engine/perf/TrackerPool.h"
 
 namespace shiftloom::ma::perf {
 namespace {
@@ -81,7 +85,7 @@ FaceProvision appFaceProvision(const std::string& dataDir, const std::string& to
   return p;
 }
 
-FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancelled) : cancelled_(cancelled) {
+void verifyFaceProvision(const FaceProvision& provision) {
   namespace fs = std::filesystem;
   std::error_code ec;
   if (!fs::is_regular_file(fs::u8path(provision.worker), ec)) notProvisioned("the face worker script (motion_align_face.py)");
@@ -97,6 +101,12 @@ FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancell
   spec.modelBytes = kModelBytes;
   spec.modelSha256 = kModelSha;
   verifyReceipt(spec);
+}
+
+FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancelled) : cancelled_(cancelled) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  verifyFaceProvision(provision);
   const std::string python = workerPython(provision.root);
   std::vector<std::pair<std::string, std::string>> env{{"PYTHONNOUSERSITE", "1"}, {"PYTHONDONTWRITEBYTECODE", "1"}};
   if (!provision.scratch.empty()) {
@@ -117,16 +127,27 @@ FaceSession::FaceSession(const FaceProvision& provision, const CancelFn& cancell
   }
 }
 
-Measurement FaceSession::detect(const FaceKey& key, const Picture& picture) {
-  if (isCancelled(cancelled_)) {
-    stop();
-    cancelledError();
-  }
+Measurement FaceSession::prepare(const FaceKey& key, const Picture& picture) {
   Measurement m;
   m.key = key;
   m.width = picture.formatWidth;
   m.height = picture.formatHeight;
   toRgb8(picture, m.rgb, &m.valid);
+  return m;
+}
+
+Measurement FaceSession::detect(const FaceKey& key, const Picture& picture) {
+  if (isCancelled(cancelled_)) {
+    stop();
+    cancelledError();
+  }
+  Measurement m = prepare(key, picture);
+  ask(m);
+  return m;
+}
+
+void FaceSession::ask(Measurement& m) {
+  const FaceKey& key = m.key;
   const std::string header = std::string("{\"v\":1,\"seq\":") + std::to_string(key.seq) + ",\"stream\":" +
                              (key.stream == Stream::Target ? "\"target\"" : "\"source\"") + ",\"graph\":" + std::to_string(key.graph) +
                              ",\"w\":" + std::to_string(m.width) + ",\"h\":" + std::to_string(m.height) +
@@ -153,7 +174,6 @@ Measurement FaceSession::detect(const FaceKey& key, const Picture& picture) {
     stop();
     cancelledError();
   }
-  return m;
 }
 
 void FaceSession::stop() {
@@ -165,5 +185,98 @@ void FaceSession::stop() {
 }
 
 void FaceSession::finish() { finishWorker(process_, cancelled_, kWho); }
+
+// ---- FaceTracker -------------------------------------------------------------------------------------------------
+
+namespace {
+
+// Kept faces (D11): key = digest of the RGB bytes + size + model digest. Failures are never kept; the oldest go first.
+constexpr std::size_t kKeptPictures = 5000;
+
+class KeptFaces {
+ public:
+  bool find(const std::string& key, std::vector<FaceObservation>& out) {
+    std::lock_guard<std::mutex> lock(m_);
+    const auto it = map_.find(key);
+    if (it == map_.end()) return false;
+    out = it->second;
+    return true;
+  }
+  void put(const std::string& key, const std::vector<FaceObservation>& value) {
+    std::lock_guard<std::mutex> lock(m_);
+    if (!map_.emplace(key, value).second) return;
+    order_.push_back(key);
+    while (order_.size() > kKeptPictures) {
+      map_.erase(order_.front());
+      order_.pop_front();
+    }
+  }
+
+ private:
+  std::mutex m_;
+  std::unordered_map<std::string, std::vector<FaceObservation>> map_;
+  std::deque<std::string> order_;
+};
+
+KeptFaces& keptFaces() {
+  static KeptFaces faces;
+  return faces;
+}
+
+// Starts its worker on the first picture that needs one (a picture with a kept answer never does).
+class LazyFace {
+ public:
+  LazyFace(FaceProvision provision, CancelFn cancelled) : provision_(std::move(provision)), cancelled_(std::move(cancelled)) {}
+  Measurement measure(const FaceKey& key, const Picture& picture) {
+    checkCancel(cancelled_);
+    Measurement m = FaceSession::prepare(key, picture);
+    const std::string kept = sha256Hex(m.rgb.data(), m.rgb.size()) + ":" + std::to_string(m.width) + "x" +
+                             std::to_string(m.height) + ":" + kModelSha;
+    if (keptFaces().find(kept, m.faces)) return m;
+    if (!real_) real_ = std::make_unique<FaceSession>(provision_, cancelled_);
+    real_->ask(m);
+    keptFaces().put(kept, m.faces);
+    return m;
+  }
+  void finish() {
+    if (real_) real_->finish();
+  }
+  void stop() {
+    if (real_) real_->stop();
+  }
+
+ private:
+  FaceProvision provision_;
+  CancelFn cancelled_;
+  std::unique_ptr<FaceSession> real_;
+};
+
+}  // namespace
+
+struct FaceTracker::Impl {
+  SessionPool<LazyFace> pool;
+  Impl(const FaceProvision& provision, std::size_t workers, CancelFn cancelled, std::function<void()> pump)
+      : pool(
+            workers,
+            [provision](const CancelFn& c) -> std::unique_ptr<LazyFace> { return std::make_unique<LazyFace>(provision, c); },
+            std::move(cancelled), std::move(pump)) {}
+};
+
+FaceTracker::FaceTracker(const FaceProvision& provision, std::size_t workers, CancelFn cancelled, std::function<void()> pump)
+    : impl_(std::make_unique<Impl>(provision, workers, std::move(cancelled), std::move(pump))) {}
+
+FaceTracker::~FaceTracker() = default;
+
+void FaceTracker::submit(const FaceKey& key, std::shared_ptr<const Picture> picture, std::shared_ptr<FaceResult> result) {
+  impl_->pool.submit([key, picture = std::move(picture), result = std::move(result)](LazyFace& session) mutable {
+    result->measurement = session.measure(key, *picture);
+    picture.reset();
+    result->ready.store(true, std::memory_order_release);
+  });
+}
+
+void FaceTracker::finish() { impl_->pool.finish(); }
+
+void FaceTracker::stop() { impl_->pool.stop(); }
 
 }  // namespace shiftloom::ma::perf
