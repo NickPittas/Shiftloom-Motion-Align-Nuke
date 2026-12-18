@@ -13,6 +13,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <string>
@@ -285,6 +286,10 @@ struct ViewRecord {
   // keyed Target frame to its absolute Source frame.
   bool keyList = false;
   std::map<std::int64_t, double> keyTimes;
+  // Derived by restoreFast with keyList (never saved): kept and filled row counts of the two-pass analysis, and the Target frames
+  // of its filled rows (timing tier Interpolated).
+  std::uint32_t kept = 0, filled = 0;
+  std::set<std::int64_t> filledRows;
   bool sampled = false, ffmpeg = false, performance = false;
   perf::RifeBackend backend = perf::RifeBackend::Cuda; // sampled backend of the record (ffmpeg mirrors Ffmpeg)
   // Set by restoreFast: the followRecord is an evaluated-input (E) envelope. It has no movie identity; its proofs are the

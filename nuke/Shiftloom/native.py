@@ -5,6 +5,9 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
+import threading
+import weakref
 
 import nuke
 from nukescripts import panels
@@ -16,6 +19,8 @@ MOTION = "ShiftloomMotionAlign"
 REPAIR = "ShiftloomFrameRepairNDK"
 _requested = None
 _panel = None
+_live_docks = weakref.WeakSet()  # every Dock; the motion docks show the live picture of a running Analyse
+_live_pending = False            # one main-thread request at a time
 
 
 # Engine memory warning (MT1). Warn only: a red engine can still be picked; a real out-of-memory keeps its own error.
@@ -294,6 +299,35 @@ def auto_retimer(node_name):
         nuke.tprint("Motion Align: Retimer not updated: %s" % error)
 
 
+def _live_path():
+    # Same name as the Motion Align plug-in writes: the temp folder and the Nuke process id.
+    return os.path.join(tempfile.gettempdir(), "shiftloom-live-%d.bmp" % os.getpid())
+
+
+def _live_show():
+    global _live_pending
+    _live_pending = False
+    for dock in list(_live_docks):
+        try:
+            if getattr(dock, "motion", False) and dock.isVisible():
+                dock.show_live()
+        except Exception:  # a deleted dock or an unreadable picture never reaches the analysis
+            pass
+
+
+def _live():
+    # Render progress callback. The analysis may call it on its render thread; the widgets are touched on the main thread only.
+    global _live_pending
+    try:
+        if threading.current_thread() is threading.main_thread():
+            _live_show()
+        elif not _live_pending:
+            _live_pending = True
+            nuke.executeInMainThread(_live_show)
+    except Exception:
+        _live_pending = False
+
+
 class Dock(W.QScrollArea):
     def __init__(self):
         super().__init__()
@@ -304,6 +338,8 @@ class Dock(W.QScrollArea):
         self.busy = False
         self.free = None
         self.painted_size = False
+        self.live = None
+        _live_docks.add(self)
         self.timer = C.QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.timer.start(350)
@@ -348,7 +384,40 @@ class Dock(W.QScrollArea):
             self.message.show()
             self.message.setText(str(error))
         finally:
+            self.hide_live()
             self.busy = False
+
+    def show_live(self):
+        # The picture of the running Analyse, read from the live file. No file, or a file that is not a picture, shows nothing.
+        if self.live is None:
+            return
+        try:
+            with open(_live_path(), "rb") as handle:
+                data = handle.read()
+        except OSError:
+            return
+        pixmap = G.QPixmap()
+        if not data or not pixmap.loadFromData(data):
+            return
+        width = self.viewport().width() - 24
+        if 0 < width < pixmap.width():
+            pixmap = pixmap.scaledToWidth(width, Qt.SmoothTransformation)
+        caption = data[-48:].decode("ascii", "ignore").strip()
+        self.live_picture.setPixmap(pixmap)
+        self.live_picture.setFixedHeight(pixmap.height())
+        self.live_caption.setText(caption if caption.startswith("Plate") else "")
+        self.live.show()
+        self.live.repaint()
+
+    def hide_live(self):
+        if self.live is None:
+            return
+        try:
+            self.live_picture.clear()
+            self.live_caption.setText("")
+            self.live.hide()
+        except RuntimeError:
+            pass  # the Qt widgets are already deleted
 
     def action(self, title, action, style=""):
         return button(title, lambda: self.invoke(action), style)
@@ -403,6 +472,7 @@ class Dock(W.QScrollArea):
         return w
 
     def build(self, node):
+        self.hide_live()
         self.node = node
         self.motion = node.Class() == MOTION
         self.controls = {}
@@ -494,6 +564,20 @@ class Dock(W.QScrollArea):
             main.addWidget(self.action("Reset to analysis", self.reset_retimer))
         self.status = label(wrap=True)
         main.addWidget(self.status)
+        self.live = None
+        if self.motion:
+            # Picture of the running Analyse (show_live). Hidden except while it runs, so the dock is unchanged otherwise.
+            self.live = W.QWidget()
+            live = W.QVBoxLayout(self.live)
+            live.setContentsMargins(0, 0, 0, 0)
+            self.live_picture = W.QLabel()
+            self.live_picture.setAlignment(Qt.AlignCenter)
+            self.live_caption = label()
+            self.live_caption.setAlignment(Qt.AlignCenter)
+            live.addWidget(self.live_picture)
+            live.addWidget(self.live_caption)
+            self.live.hide()
+            main.addWidget(self.live)
         self.message = label(wrap=True)
         self.message.hide()
         self.message.setStyleSheet("color:" + ROSE)
@@ -730,6 +814,8 @@ class Dock(W.QScrollArea):
         n = self.node
         self.name.setText(self.name.fontMetrics().elidedText(n.name(), Qt.ElideLeft, 200))
         self.status.setText(n["status"].getText())
+        if self.live is not None and self.live.isVisible() and not os.path.exists(_live_path()):
+            self.hide_live()  # the analysis ended, also one started on this node outside the dock
         for key, w in self.controls.items():
             k = n[key]
             if isinstance(w, W.QCheckBox):
@@ -776,7 +862,7 @@ class Dock(W.QScrollArea):
             self.rows = self.read_rows(record, active_view)
         requested = set() if self.motion else frames(n["frames"].getText())
         self.strip.colors = {
-            f: (GOLD if m == "Manual" else BLUE if m in ("Warp", "RIFE", "FFmpeg", "GIMM-VFI", "BiM-VFI") or len(d) > 1 else SEA)
+            f: (GOLD if m == "Manual" else BLUE if m in ("Warp", "RIFE", "FFmpeg", "GIMM-VFI", "BiM-VFI", "Interpolated") or len(d) > 1 else SEA)
             for f, (d, m, _) in self.rows.items()
         }
         for f in requested - self.rows.keys():
@@ -808,3 +894,6 @@ class Dock(W.QScrollArea):
             if not ok and method != "Manual":
                 text += "   ·   Flagged"
         self.current.setText(text)
+
+
+nuke.addRenderProgress(_live, nodeClass=MOTION)

@@ -663,6 +663,8 @@ bool parseRate(const std::string &text, perf::Rate &rate) {
 void restoreFast(ViewRecord &v, Rational fps) {
   v.keyList = false;
   v.keyTimes.clear();
+  v.kept = v.filled = 0;
+  v.filledRows.clear();
   const auto pos = v.followRecord.find('\n');
   require(pos < 512, "Invalid evaluated record header.");
   std::istringstream input(v.followRecord.substr(0, pos));
@@ -756,8 +758,11 @@ void restoreFast(ViewRecord &v, Rational fps) {
   // v3 retime keys, derived on load: each keyed row's AI time (a donor-table position) interpolated to an absolute Source frame.
   if (a.recordVersion == 3) {
     v.keyList = true;
+    v.kept = a.kept;
+    v.filled = a.filled;
     for (std::size_t i = 0; i < a.recipes.size(); ++i) {
       const auto &r = a.recipes[i];
+      if (r.tier == static_cast<std::uint8_t>(FastTimingTier::Interpolated)) v.filledRows.insert(r.targetFrame);
       if (!r.keyed) continue;
       const double p = r.keyTime;
       require(std::isfinite(p) && p >= 0.0 && p <= static_cast<double>(a.donorFrames.size() - 1), "Invalid retime key.");

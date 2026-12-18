@@ -1423,6 +1423,12 @@ std::string describeRecord(const RecordState& st) {
   std::string all;
   for (const auto& kv : st.views) {
     const ViewRecord& v = kv.second;
+    if (v.keyList) {
+      // Two-pass record: the end line only, joined like the other views.
+      if (!all.empty()) all += " | ";
+      all += (st.views.size() > 1 ? v.viewName + ": " : std::string()) + std::to_string(v.kept) + " kept, " + std::to_string(v.filled) + " filled in";
+      continue;
+    }
     const std::vector<FastRecipe>& rc = v.result.recipes;
     std::uint64_t direct = 0, single = 0, blend = 0, flagged = 0;
     for (const FastRecipe& r : rc) {

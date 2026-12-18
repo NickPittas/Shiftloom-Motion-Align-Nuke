@@ -45,9 +45,12 @@ static const char* const HELP =
 #include <string>
 #if !defined(_WIN32)
 #include <unistd.h>
+#else
+#include <process.h>
 #endif
 
 #include "engine/NativeInput.h"
+#include "engine/perf/LiveFile.h"
 #include "nuke/MotionAlignNuke.h"
 #include "nuke/NativeJob.h"
 #include "nuke/Storage.h"
@@ -73,6 +76,19 @@ namespace {
 constexpr std::size_t kQBytes = static_cast<std::size_t>(ma::kProxyWidth) * ma::kProxyHeight;
 
 using mn::analysisAllowance;
+
+// The live picture file of this process (Nuke's temp folder); empty when the temp folder is unavailable.
+std::filesystem::path liveNukeFile() {
+  std::error_code ec;
+  const std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+  if (ec) return {};
+#if defined(_WIN32)
+  const int pid = _getpid();
+#else
+  const int pid = getpid();
+#endif
+  return dir / ("shiftloom-live-" + std::to_string(pid) + ".bmp");
+}
 
 #ifdef SHIFTLOOM_NUKE_FOLLOW
 std::string rangeText(const mn::HostRange& range) {
@@ -472,12 +488,15 @@ public:
           for (const auto& row : view.result.recipes) {
             const auto pin = view.pins.find(row.targetFrame);
             const auto& r = pin == view.pins.end() ? row : pin->second;
+            // A filled row of a two-pass view is shown as interpolated and never flagged.
+            const bool filled = pin == view.pins.end() && view.keyList && view.filledRows.count(r.targetFrame) != 0;
             const char* method = pin != view.pins.end() ? "Manual" :
+                filled ? "Interpolated" :
                 r.method == ma::FastMethod::Direct ? "Direct" :
                 view.sampled ? (view.ffmpeg ? "FFmpeg" : view.backend == ma::perf::RifeBackend::Gimm ? "GIMM-VFI" : view.backend == ma::perf::RifeBackend::Bim ? "BiM-VFI" : "RIFE") : "Warp";
             rows << entry.first << ' ' << r.targetFrame << ' ' << r.donorFrame[0] << ' '
                  << (r.method == ma::FastMethod::DoubleWarp ? r.donorFrame[1] : r.donorFrame[0])
-                 << ' ' << method << ' ' << r.flagged << ' ' << std::setprecision(17)
+                 << ' ' << method << ' ' << (filled ? 0 : static_cast<int>(r.flagged)) << ' ' << std::setprecision(17)
                  << (r.method == ma::FastMethod::DoubleWarp ? 1.0 - r.blendWeight : 0.0);
             // Trailing columns: keyed (1 when this row is a retime key, 0 otherwise) and its Source frame; -1 0 when the view has no key list.
             const auto key = view.keyList ? view.keyTimes.find(r.targetFrame) : view.keyTimes.end();
@@ -593,6 +612,7 @@ public:
   bool isWrite() const override { return false; }
 
   void beginExecuting() override {
+    ma::perf::removeLiveFile(liveNukeFile());
     Executable::beginExecuting();
     _started.store(false);
     _percent.store(0);
@@ -682,6 +702,7 @@ public:
     // All pixel work, verification and serialization have finished. Only
     // this lifecycle callback can publish. Never retain a host pointer.
     if (!_analyzing.exchange(false)) return;
+    ma::perf::removeLiveFile(liveNukeFile());
     if (detached()) {
       // No live owner was established, or it detached. Even status is a knob write.
       _readyText.clear();
@@ -775,6 +796,7 @@ public:
         MotionAlignNuke& op;
         ~ReleaseCapture() {
           op.releaseInputs();
+          ma::perf::removeLiveFile(liveNukeFile());
         }
       } release{*this};
       std::string why;
@@ -926,7 +948,15 @@ private:
     std::string why;
     const StatePtr st = recordNow(why);
     if (!st) return false;
-    setStatus(mn::describeRecord(*st) + wholeFramesNote(*st) + "; colour: Nuke linear only");
+    setStatus(everyViewKeyed(*st) ? mn::describeRecord(*st) : mn::describeRecord(*st) + wholeFramesNote(*st) + "; colour: Nuke linear only");
+    return true;
+  }
+
+  // True when every view is a two-pass record with its keys: its status is the end line alone.
+  static bool everyViewKeyed(const mn::RecordState& st) {
+    if (st.views.empty()) return false;
+    for (const auto& kv : st.views)
+      if (!kv.second.keyList) return false;
     return true;
   }
 
@@ -1045,7 +1075,8 @@ private:
     if (f > _lastFraction) {
       _lastFraction = f;
       _percent.store(static_cast<unsigned>(f * 100));
-      progressFraction(f);
+      if (_evaluated) progressFraction(f, Op::StatusUseCallback);
+      else progressFraction(f);
     }
   }
 
@@ -1526,11 +1557,27 @@ private:
       const int now = stage.load();
       if (now != shown) {
         shown = now;
-        progressMessage(now == static_cast<int>(ma::perf::Stage::Solving) ? "Fast timing and interpolation" : "Reading frames");
+        progressMessage(now == static_cast<int>(ma::perf::Stage::Solving) ? "Comparing frames" : "Reading frames");
       }
       viewProgress(0.9 * fraction.load());
     };
     hooks.notice = [this](const std::string& text) { _notices.push_back(text); };
+    // Live picture for the host panel: at most one file write per 250 ms, then the progress is announced again so the panel
+    // repaints. Errors are ignored; the picture never changes the analysis.
+    const std::filesystem::path livePath = liveNukeFile();
+    bool liveTimed = false;
+    std::chrono::steady_clock::time_point liveLast{};
+    hooks.look = [&](const ma::perf::LivePicture& picture) {
+      try {
+        const auto now = std::chrono::steady_clock::now();
+        if (liveTimed && now - liveLast < std::chrono::milliseconds(250)) return;
+        liveTimed = true;
+        liveLast = now;
+        if (!ma::perf::writeLiveFile(picture, livePath)) return;
+        progressFraction(_lastFraction, Op::StatusUseCallback);
+      } catch (...) {
+      }
+    };
 
     const auto idText = [](std::uint64_t hash, const ma::Digest& digest) {
       char h[17];
@@ -1717,8 +1764,6 @@ private:
         vr.followRecord = mn::evaluatedFastRecord(vr, vj.eResult, std::string());
         mn::restoreFast(vr, _fps);
         const std::string prefix = _views.size() > 1 ? vj.viewName + ": " : std::string();
-        if (!vj.eResult.timingKeySha256.empty())
-          _notices.push_back(prefix + "key " + vj.eResult.timingKeySha256.substr(0, 12));
         for (const std::string& line : ma::perf::formatRefineReports(vj.eResult))
           std::fprintf(stderr, "%s%s key=%s\n", prefix.c_str(), line.c_str(), vj.eResult.timingKeySha256.substr(0, 12).c_str());
         if (vj.sourceFormat[0] != vj.targetFormat[0] || vj.sourceFormat[1] != vj.targetFormat[1])
@@ -1736,8 +1781,10 @@ private:
     const std::shared_ptr<const mn::RecordState> checked = mn::loadRecord(text, why);
     if (!checked) throw mn::HostAcquireError("the new record failed its own check: " + why);
 
-    std::string msg = mn::describeRecord(*checked) + wholeFramesNote(*checked) + "; detect cuts " + (_runDetectCuts ? "on" : "off") +
-                      "; Keep whole Source frames " + (_runWholeFrames ? "on" : "off") + " for this Analyze";
+    // The evaluated route ends with the record's own line only (the notices below still follow it).
+    std::string msg = _evaluated ? mn::describeRecord(*checked)
+                                 : mn::describeRecord(*checked) + wholeFramesNote(*checked) + "; detect cuts " + (_runDetectCuts ? "on" : "off") +
+                                       "; Keep whole Source frames " + (_runWholeFrames ? "on" : "off") + " for this Analyze";
     if (analysisStopped()) throw ma::Cancelled{};
 #ifdef SHIFTLOOM_NUKE_FOLLOW
     if (_movieCapture && _clip.samples) _clip.samples->publish();
@@ -1745,9 +1792,9 @@ private:
     _readyText = std::move(text);
     _encodeSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tE0).count();
     for (const std::string& notice : _notices) msg += "; " + notice;
-    if (_repFrames[0] + _repFrames[1] != 0)
+    if (!_evaluated && _repFrames[0] + _repFrames[1] != 0)
       msg += "; " + std::to_string(_repFrames[0] + _repFrames[1]) + " representative frame(s) verified by pixels";
-    _outcome = msg + "; colour: Nuke linear only";
+    _outcome = _evaluated ? msg : msg + "; colour: Nuke linear only";
     emitFraction(1.0);
   }
 
