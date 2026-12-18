@@ -233,7 +233,7 @@
     // playhead has not moved since the previous stamp call, so scrubbing and playback never change the stamp.
     function range(a,b,out){for(var i=a;i<=b;i++)out.push(i);return out;}
     var maIdx=range(21,44,range(16,19,range(3,11,[1])));maIdx.push("Line up by body tracking");
-    var frIdx=[1,7],rtIdx=range(1,11,[]);
+    var frIdx=[1,7],rtIdx=range(1,10,[]);
     function hashText(h,text){
         for(var i=0;i<text.length;i++)h=(h*31+text.charCodeAt(i))>>>0;
         return h;
@@ -558,7 +558,8 @@
         l.startTime=from-a*k1;
         if(l.inPoint>from)l.inPoint=from;
         l.outPoint=from+Math.max(1,Math.round(len*k1/fd))*fd;
-        l.inPoint=from;
+        // AE moves the out point when the in point is set to the value it already has.
+        if(Math.abs(l.inPoint-from)>1e-6)l.inPoint=from;
         return n;
     }
     // Leaving FPS mode gives the layer its own length back. Applied FPS (parameter 10) above 0 means FPS mode is in use.
@@ -647,7 +648,7 @@
                 }
                 // The new out point is always later than the layer's current in point, so out first, then in.
                 p.outPoint=(s.f2+1)*fd;
-                p.inPoint=s.f1*fd;
+                if(Math.abs(p.inPoint-s.f1*fd)>1e-6)p.inPoint=s.f1*fd;  // see conformFPS
                 var a=s.f1-first+1,b=s.f2-first+1;
                 p.name=l.name+" "+(a===b?a:a+"-"+b)+(s.plain?"":" Retimer");
                 // Each later piece goes directly above the original, below the earlier ones.

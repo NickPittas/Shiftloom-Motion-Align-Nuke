@@ -376,7 +376,8 @@ function conformFPS(l,used,F){
     l.startTime=from-a*k1;
     if(l.inPoint>from)l.inPoint=from;
     l.outPoint=from+Math.max(1,Math.round(len*k1/fd))*fd;
-    l.inPoint=from;
+    // AE moves the out point when the in point is set to the value it already has.
+    if(Math.abs(l.inPoint-from)>1e-6)l.inPoint=from;
     return n;
 }
 app.beginUndoGroup("Shiftloom FPS");
