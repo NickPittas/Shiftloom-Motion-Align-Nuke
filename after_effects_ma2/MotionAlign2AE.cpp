@@ -959,20 +959,19 @@ store::Settings settingsOf(const Options& o) {
 }
 
 // Effect Controls visibility from the effective mode, through the AEGP stream hidden flag (PF_UpdateParamUI cannot change
-// visibility in After Effects). Follow, Priority and Analysis-set are always-hidden data rows (PF_PUI_INVISIBLE in paramsSetup; their AEGP flag is never written); Hold shows for Face and Lips; the mask layer and
+// visibility in After Effects). Follow, Priority and Analysis-set are always-hidden data rows (PF_PUI_INVISIBLE in paramsSetup; their AEGP flag is never written); Hold is always hidden; the mask layer and
 // channel show for Custom Mask. Only flags that differ are written.
 void applyAnalysisVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff, const Options& o) {
   SuiteRef<AEGP_StreamSuite6> stream(basic, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
   SuiteRef<AEGP_DynamicStreamSuite4> dyn(basic, kAEGPDynamicStreamSuite, kAEGPDynamicStreamSuiteVersion4);
   if (!stream || !dyn) return;
   const perf::AnalysisMode mode = effectiveMode(o);
-  const bool faceOrLips = mode == perf::AnalysisMode::Face || mode == perf::AnalysisMode::Lips;
   const bool customMask = mode == perf::AnalysisMode::CustomMask;
   const struct {
     int index;
     bool hidden;
   } rows[] = {
-      {ma2::kParamHoldEnable, !faceOrLips}, {ma2::kParamHoldFrame, !faceOrLips},
+      {ma2::kParamHoldEnable, true}, {ma2::kParamHoldFrame, true},
       {ma2::kParamMaskLayer, !customMask},  {ma2::kParamMaskChannel, !customMask},
       {ma2::kParamLineUp, !(mode == perf::AnalysisMode::General || customMask)},
   };
@@ -1010,23 +1009,9 @@ store::Edits editsOf(const Options& o) {
   return e;
 }
 
-bool engineOnly(const store::Manifest& m, const Options& o) {
-  if (m.kind != store::Kind::MotionAlign || o.keepWhole) return false;
-  // Only Face and Lips keep a reusable timing; the other modes always analyse again.
-  const perf::AnalysisMode mode = effectiveMode(o);
-  if (mode != perf::AnalysisMode::Face && mode != perf::AnalysisMode::Lips) return false;
-  const auto fractional = [](A_long id) {
-    return id == ma2::kSamplingRifeCpu || id == ma2::kSamplingRifeCuda || id == ma2::kSamplingFfmpeg || id == ma2::kSamplingGimm || id == ma2::kSamplingBim;
-  };
-  if (!fractional(o.sampling)) return false;
-  for (const auto& setting : m.snapshot.settings) {
-    if (setting.first != "sampling" || setting.second.size() != 1) continue;
-    Options prior = o;
-    prior.sampling = setting.second[0] - '0';
-    if (!fractional(prior.sampling) || prior.sampling == o.sampling) return false;
-    const auto pending = store::pendingChanges(m, settingsOf(prior), editsOf(o));
-    return !pending.settings && !pending.edits;
-  }
+// Face and Lips take the General path, so no result is reused from the engine-only restage. Kept as a stub until the
+// old route is removed (plan T8).
+bool engineOnly(const store::Manifest&, const Options&) {
   return false;
 }
 
@@ -2532,7 +2517,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   AnalyzeProgress progress(in);
   progress.pump(0, 1, true);
   const RoleTime tgNative = resolveRole(in->pica_basicP, targetLayer, "target");
-  const bool direct=opt.followPerformance && (opt.sampling==ma2::kSamplingRifeCpu || opt.sampling==ma2::kSamplingRifeCuda || opt.sampling==ma2::kSamplingFfmpeg || opt.sampling==ma2::kSamplingGimm || opt.sampling==ma2::kSamplingBim);
+  const bool direct = false;
   RoleTime sg = resolveRole(in->pica_basicP, re.layer, "source",direct);
   if (tgNative.compItemId != sg.compItemId) refuse("the Target layer belongs to another composition");
 
@@ -2583,13 +2568,12 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     available.dwLength = sizeof available;
     if (!GlobalMemoryStatusEx(&available)) refuse("Cannot determine available memory for analysis.");
     request.followBudgetBytes = std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30);
-    // The new modes (not Follow Performance) have no 2 GB cap: the engine's whole-frame budget is half the free memory.
-    request.fastBudgetBytes = opt.followPerformance ? std::min<std::uint64_t>(available.ullAvailPhys / 4, 2ULL << 30)
-                                                    : available.ullAvailPhys / 2;
+    // No 2 GB cap: the engine's whole-frame budget is half the free memory.
+    request.fastBudgetBytes = available.ullAvailPhys / 2;
   }
-  // The new modes read the project's linear-light state for the timing key (";linear=1|0" below). An unreadable state
+  // The timing key reads the project's linear-light state (";linear=1|0" below). An unreadable state
   // counts as not linear. Read on this UI thread before the engine starts.
-  if (!opt.followPerformance) {
+  {
     bool linearLight = false;
     SuiteRef<AEGP_ColorSettingsSuite6> colourSuite(in->pica_basicP, kAEGPColorSettingsSuite, kAEGPColorSettingsSuiteVersion6);
     A_Boolean ocio = FALSE;
@@ -2606,8 +2590,8 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   request.settings.detectCuts = opt.detectCuts;
   if (opt.sampling < ma2::kSamplingAuto || opt.sampling > ma2::kSamplingBim)
     refuse("Choose a supported sampling method.");
-  // The new modes render no filled-in frames in Analyse, so they never take the fractional sampling path.
-  request.sampleFast = opt.followPerformance && (opt.sampling == ma2::kSamplingRifeCpu || opt.sampling == ma2::kSamplingRifeCuda || opt.sampling == ma2::kSamplingFfmpeg || opt.sampling == ma2::kSamplingGimm || opt.sampling == ma2::kSamplingBim);
+  // Analyse renders no filled-in frames, so it never takes the fractional sampling path.
+  request.sampleFast = false;
   request.settings.wholeFrames = opt.sampling == ma2::kSamplingWhole ||
                                  (opt.sampling == ma2::kSamplingAuto && opt.keepWhole);
   // The mask is read only in Custom Mask (corrections D3); the engine refuses a Custom Mask without it.
@@ -2624,19 +2608,14 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     if (!tickOfNativeFrame(tgNative, tg, p.first, false, tick)) refuse("Manual match outside the input ranges");
     request.settings.performance.anchors.push_back(perf::Anchor{tick, p.second});
   }
-  if (opt.followPerformance && opt.holdEnabled) {
-    std::int64_t tick = 0;
-    if (!tickOfNativeFrame(tgNative, tg, opt.holdFrame, true, tick)) refuse("Hold after frame is outside the Target range.");
-    request.settings.performance.holdAfter = tick;
-  }
   request.settings.performance.sampling = opt.sampling == ma2::kSamplingFfmpeg ? perf::Sampling::Ffmpeg
                                           : opt.sampling == ma2::kSamplingRifeCuda   ? perf::Sampling::RifeCuda
                                           : opt.sampling == ma2::kSamplingRifeCpu ? perf::Sampling::RifeCpu
                                           : opt.sampling == ma2::kSamplingGimm ? perf::Sampling::Gimm
                                           : opt.sampling == ma2::kSamplingBim ? perf::Sampling::Bim
                                                                                   : perf::Sampling::Whole;
-  // The new modes render no filled-in frames: Analyse always runs whole. The user's engine stays in opt.sampling (settingsOf).
-  if (!opt.followPerformance) request.settings.performance.sampling = perf::Sampling::Whole;
+  // Analyse always runs whole. The user's engine stays in opt.sampling (settingsOf).
+  request.settings.performance.sampling = perf::Sampling::Whole;
   request.target = targetT;
   request.source = sourceT;
   request.canvas = buildCompCanvas(in->pica_basicP, grid, tgNative, tg, sg, re.layer, perf::legacyDonors(sourceT).frames.size(),
@@ -2646,19 +2625,18 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   // instead of composing cwd-relative or drive-root paths: the dependent routes refuse with their own named
   // missing-worker errors (Face.cpp worker/lock checks, framerepair/Rife.cpp worker-script check).
   const std::string tools = toolsDirectory();
-  if (opt.followPerformance && !tools.empty())
+  if ((analysisMode == perf::AnalysisMode::Face || analysisMode == perf::AnalysisMode::Lips) && !tools.empty())
     request.face = perf::appFaceProvision(shiftloom::fr::defaultDataDir().u8string(), tools, folders.scratch.empty()?tempDirectory():folders.scratch);
   if ((analysisMode == perf::AnalysisMode::People || lineUpActive(opt)) && !tools.empty())
     request.pose = perf::appPoseProvision(shiftloom::fr::defaultDataDir().u8string(), tools, folders.scratch.empty()?tempDirectory():folders.scratch);
 
-  // Reserve the last quarter for independent input verification and the switch. The new modes read no input again
-  // in publication, so they reserve only the last 1%.
+  // Reserve the last quarter for independent input verification and the switch. Analyse reads no input again
+  // in publication, so it reserves only the last 1%.
   constexpr std::uint64_t total = 10000;
-  const std::uint64_t solved = opt.followPerformance ? 7500 : 9900;
+  const std::uint64_t solved = 9900;
   std::atomic<bool> cancelFlag{false};
   std::atomic<std::uint64_t> done{0};
   AeFrameReader reader(in->pica_basicP, tg, sg, re.effect, precision.world, progress, cancelFlag, done, total);
-  if(opt.followPerformance)reader.followLimit=request.followBudgetBytes;
   if (maskRole) reader.mask = &*maskRole;
   AeIdentity identity(tg, sg, maskRole ? &*maskRole : nullptr);
   // Declared before the job so the log path is cleared after the job is destroyed, on every exit path.
@@ -2749,13 +2727,13 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   hooks.callerCheckpoint = pollCancel;
   std::vector<std::string> notices;
   hooks.notice = [&notices](const std::string& text) { notices.push_back(text); };
-  // Live picture for the host panel (the new modes, while the dock is open). The picture file exists only between the
+  // Live picture for the host panel (while the dock is open). The picture file exists only between the
   // engine call and this function's exit. Any failure here means no picture; the analysis never depends on it.
   std::filesystem::path livePath;
   auto lastLook = std::chrono::steady_clock::time_point{};
   bool lookedOnce = false;
   Defer removeLive([&livePath] { perf::removeLiveFile(livePath); });
-  if (!opt.followPerformance && dock::active) {
+  if (dock::active) {
     try {
       const std::string answer = storage::script(in, "$.global.shiftloomDock.picturePath()");
       if (!answer.empty()) livePath = std::filesystem::u8path(answer);
@@ -2780,7 +2758,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   bool nativeRows = false;  // the reused record is a v1 record: `tg` holds the Target's native frames, not comp ticks
   bool v2Stale = false;     // a saved v2 record exists but its timing key no longer matches (the engine-only restage is then refused)
   const std::string colour = colourIdentity(in->pica_basicP, precision.world, re.comp) +
-                             (opt.followPerformance ? std::string() : std::string(request.linearInput ? ";linear=1" : ";linear=0"));
+                             std::string(request.linearInput ? ";linear=1" : ";linear=0");
   request.timingKeyInputs.colourIdentity = colour;
   diag("analyseNow: colour identity done");
   perf::AnalysisCanvas liveCanvas = request.canvas;  // the canvas of the analysis; the mask planes use its placements
@@ -3326,7 +3304,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   callbacks.settings = [&] { return settingsOf(drawOptions(in)); };
   callbacks.edits = [&] { return editsOf(drawOptions(in)); };
   callbacks.maskConnected = [] { return false; };
-  callbacks.inputsHeld = !opt.followPerformance;  // the new modes: the analysis inputs are proven unchanged, not read again
+  callbacks.inputsHeld = true;  // the analysis inputs are proven unchanged, not read again
   // Every store cancellation check - before and during re-verification, and the final check before the
   // durable rename and the manifest switch - refreshes the dialog on this thread: PF_Interrupt_CANCEL
   // caches the cancellation and returns normally; a genuine dialog failure throws by name. The dialog pump lets
