@@ -291,6 +291,10 @@ def place_retimer(node, update, active_view=1):
 
 
 def auto_retimer(node_name):
+    # Called from the end of the analysis, while Nuke still counts as executing: in the window, wait until it is done.
+    if nuke.GUI and nuke.executing():
+        C.QTimer.singleShot(100, lambda: auto_retimer(node_name))
+        return
     try:
         node = nuke.toNode(node_name)
         if node is not None:
@@ -427,6 +431,8 @@ class Dock(W.QScrollArea):
         def run():
             if key in ("analyze", "analyse", "generate"):
                 self.measure()  # right before the run starts
+                self.status.setText("Analysing\u2026" if key != "generate" else "Generating\u2026")  # sync() puts the final line back
+                self.status.repaint()
             self.node[key].execute()
 
         b = self.action(title, run, style)
@@ -485,6 +491,7 @@ class Dock(W.QScrollArea):
         body.setObjectName("loom")
         body.setStyleSheet(STYLE + """
 #loom QSpinBox:disabled {color:#82919b;border:1px solid #303a41}
+#loom QCheckBox:disabled {color:#5c6a73}
 #loom QCheckBox::indicator {width:12px;height:12px;border:1px solid #536474;background:#141c21;border-radius:3px}
 #loom QCheckBox::indicator:checked {background:#47daca;border-color:#47daca}
 """)

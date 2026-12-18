@@ -454,7 +454,7 @@ public:
     Tooltip(f, "Last delivered frame, inclusive. For 100 frames starting at 1001 use 1100.");
     mn::storageButton(f);
     Button(f, "clearMotionCache", "Clear memory cache");
-    SetFlags(f, Knob::NO_RERENDER);
+    SetFlags(f, Knob::NO_RERENDER | Knob::KNOB_CHANGED_ALWAYS);
     Tooltip(f, "Clear Motion Align's cached frames and parsed matches in this Nuke process. Saved matches, files and running renders are preserved.");
     BeginClosedGroup(f, "manualMatches", "Manual matches");
     String_knob(f, &_pairs, "pairs", "Manual matches");
@@ -464,7 +464,8 @@ public:
     String_knob(f, &_panelRows, "shiftloomRows");
     SetFlags(f, Knob::INVISIBLE | Knob::OUTPUT_ONLY | Knob::DO_NOT_WRITE | Knob::NO_UNDO | Knob::NO_RERENDER);
     Button(f, "shiftloomReadMapping", "Read saved mapping");
-    SetFlags(f, Knob::INVISIBLE | Knob::NO_RERENDER | Knob::NO_UNDO);
+    // Without this flag Nuke calls knob_changed only while the node's Properties panel is open; the dock and the Retimer update run without it.
+    SetFlags(f, Knob::INVISIBLE | Knob::NO_RERENDER | Knob::NO_UNDO | Knob::KNOB_CHANGED_ALWAYS);
     String_knob(f, &_recipe, "recipe");  // saved automatic record (base64 text); written only by a complete Analyze
     SetFlags(f, Knob::INVISIBLE | Knob::EARLY_STORE);
   }
