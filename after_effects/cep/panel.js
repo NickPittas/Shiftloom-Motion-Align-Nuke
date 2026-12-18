@@ -347,8 +347,9 @@ function invoke(action,time){
               const picture=window.cep.fs.readFile(data.cancelPath+".difference",window.cep.encoding.Base64);
               if(!picture.err && picture.data && picture.data!==shownPicture){
                 shownPicture=picture.data;
-                const tail=atob(picture.data.slice(-68)).slice(-48).trim();
-                $("liveImage").src="data:image/bmp;base64,"+picture.data;
+                const bytes=picture.data.replace(/[^A-Za-z0-9+\/=]/g,"");  // the host may wrap the text into lines
+                const tail=atob(bytes.slice(-68)).slice(-48).trim();
+                $("liveImage").src="data:image/bmp;base64,"+bytes;
                 $("liveText").textContent=tail.startsWith("Plate")?tail.replace(" - AI "," \u00B7 AI "):"";
                 $("live").hidden=false;
               }
