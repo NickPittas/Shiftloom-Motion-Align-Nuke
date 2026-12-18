@@ -1,6 +1,6 @@
 # After Effects: convert Shiftloom timing to native Time Remap — plan r4 (2026-12-18)
 
-Status: r2 reviewed; r3 and r4 = user changes of 2026-12-18; NOT USER APPROVED. Next: USER APPROVED of r4. After Effects only. No Nuke, no C++ change, no build.
+Status: r2 reviewed; r3 and r4 = user changes; USER APPROVED 2026-12-18 ("yes, start on both, Face and Lips first"). No Nuke, no C++ change, no build.
 
 ## Changes from r3
 1. **Repair is done the user's way** (D4 replaced, D1, D5, D6, D7, D9, T2, T3, T4, T5): Repair means the duplicate frames are removed, with no blending of ours anywhere. In the copy, a small native comp `<layer name> clean` holds the clip as plain pieces butted one after the other, the frames between each repair's left and right cut out. The layer gets that comp (`replaceSource`) and Time Remap with the keys the user described; the frames that are new are drawn by After Effects' Pixel Motion. r3's extra keys on each repaired frame, the "nearest good frame" rule and the "blends show one good frame" text are gone.

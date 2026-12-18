@@ -1,6 +1,6 @@
 # MA2 Face and Lips on the two-pass timing: plan r2
 
-Date 2026-12-18. This document plans; it changes no code. Planner: Sonnet. Status: reviewed, NOT USER APPROVED. r2 applies the one review of r1 (dispositions at the end); no further review round. REPO = `/home/npittas/.t3/projects/shiftloom-motion-align`; PROTO = the private test folder `/home/npittas/.t3/projects/ma2-precision-test` (not git). Method and code reused: `docs/notes/ma2-two-pass-plan-r4.md` ("r4"). All file:line below were read on 2026-12-18 in this repo.
+Date 2026-12-18. This document plans; it changes no code. Planner: Sonnet. Status: reviewed, USER APPROVED 2026-12-18 ("yes, start on both, Face and Lips first"). r2 applies the one review of r1 (dispositions at the end); no further review round. REPO = `/home/npittas/.t3/projects/shiftloom-motion-align`; PROTO = the private test folder `/home/npittas/.t3/projects/ma2-precision-test` (not git). Method and code reused: `docs/notes/ma2-two-pass-plan-r4.md` ("r4"). All file:line below were read on 2026-12-18 in this repo.
 
 User decision (After Effects and Nuke): Face and Lips use the same two-pass method as General, limited to the face (Face) or the mouth area (Lips); live difference picture; same clean keys; whole picture on frames without a face. General, People and Custom Mask stay byte-identical. Old saved Face/Lips projects keep opening and exporting their keys.
 
