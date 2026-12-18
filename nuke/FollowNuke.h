@@ -41,6 +41,7 @@ void solveFollow(FollowCapture &capture, HostFrameAcquirer &acq, FollowInputs in
                  const std::function<void(double)> &progress);
 // Host provisioning shared with the evaluated (E) route; the module folder and data dir are resolved exactly as for Follow.
 perf::PoseProvision poseProvision(const std::string &scratch);
+perf::FaceProvision faceProvision(const std::string &scratch);
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
 std::unique_ptr<SampleFiles> makeSampleFiles(const std::string &results);
 perf::RifeFactory siblingRifeFactory();

@@ -502,6 +502,13 @@ perf::PoseProvision poseProvision(const std::string &scratch) {
                                 scratch.empty() ? fs::temp_directory_path().u8string() : scratch);
 }
 
+perf::FaceProvision faceProvision(const std::string &scratch) {
+  const auto module = loadedModuleDirectory();
+  require(!module.empty(), "Cannot locate the face worker.");
+  return perf::appFaceProvision(fr::defaultDataDir().u8string(), (fs::u8path(module) / "tools").u8string(),
+                                scratch.empty() ? fs::temp_directory_path().u8string() : scratch);
+}
+
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
 std::unique_ptr<SampleFiles> makeSampleFiles(const std::string &results) {
   return std::make_unique<SampleOutput>(results);

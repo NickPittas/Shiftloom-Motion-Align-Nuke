@@ -380,13 +380,11 @@ public:
                      "    start = target.firstFrame()\n"
 #ifdef SHIFTLOOM_NUKE_FOLLOW
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
-                     "    if node['follow_performance'].value() or (node['engine'].value() != 'Warp / blend' and not node['whole_frames'].value()):\n"
-#else
-                     "    if node['follow_performance'].value():\n"
-#endif
+                     "    if node['engine'].value() != 'Warp / blend' and not node['whole_frames'].value():\n"
                      "        read = target.input(0) if target.Class() == 'Reformat' else target\n"
                      "        if read is not None and read.Class() == 'Read':\n"
                      "            start = int(read['first'].value())\n"
+#endif
 #endif
                      "    nuke.execute(node, start, start, 1)\n"
                      "else:\n"
@@ -413,7 +411,7 @@ public:
     // and Priority stay in the script but are hidden; the analysis choice mirrors them on each deliberate edit.
     Enumeration_knob(f, &_analysisChoice, analysisItems(), "analysis", "Analysis");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Use saved settings keeps an older script's analysis as it was. Choose General, People, Face, Lips or Custom Mask for this instance. Face and Lips turn on Follow Performance with that priority; Custom Mask uses the Match mask input. Analyze again to apply.");
+    Tooltip(f, "Use saved settings keeps an older script's analysis as it was. Choose General, People, Face, Lips or Custom Mask for this instance. Face follows the face, Lips the mouth; Custom Mask uses the Match mask input. Analyze again to apply.");
     String_knob(f, "analysis_active", "");
     SetFlags(f, Knob::READ_ONLY | Knob::OUTPUT_ONLY | Knob::DO_NOT_WRITE | Knob::NO_UNDO | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "The mode that Use saved settings currently resolves to.");
@@ -430,17 +428,17 @@ public:
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Bool_knob(f, &_follow, "follow_performance", "Follow Performance");
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Use RIFE CUDA, FFmpeg, GIMM-VFI, BiM-VFI or Keep whole Source frames to match facial performance. Use a direct Source movie Read for interpolation. Target can use one Reformat. Each displayed range is a new clip, so trimming can change matches. New results keep the Source format and pixel aspect. Use Reformat to change framing. Playback keeps the original Nuke frame numbers. Turn off to use Fast.");
+    Tooltip(f, "Kept for older scripts; it only records that Face or Lips is chosen. Choose Face or Lips in Analysis.");
     static const char* const priorities[] = {"Face", "Lips", nullptr};
     Enumeration_knob(f, &_priority, priorities, "priority", "Priority");
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "For Follow Performance, choose Face for overall expression or Lips for mouth movement. Analyze again to apply.");
+    Tooltip(f, "Kept for older scripts. Choose Face or Lips in Analysis.");
     Bool_knob(f, &_hold, "hold_enabled", "Hold after");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "With Follow Performance enabled, repeat the match at the chosen Target frame through the rest of the clip. Manual matches affect only their pinned frames.");
+    Tooltip(f, "Not used. Kept for older scripts.");
     Int_knob(f, &_holdFrame, "hold_frame", "Target frame");
     SetFlags(f, Knob::NO_ANIMATION | Knob::NO_RERENDER);
-    Tooltip(f, "Last Target frame included in the Follow solve. Enable Hold after and Analyze to apply. Use the actual Nuke frame number.");
+    Tooltip(f, "Not used. Kept for older scripts.");
 #endif
     static const char* const ranges[] = {"Source", "Target", "User Defined", nullptr};
     Enumeration_knob(f, &_rangeMode, ranges, "shiftloomRange", "Output range");
@@ -583,9 +581,8 @@ public:
     static const char* const names[] = {"General", "People", "Face", "Lips", "Custom Mask"};
     knob("analysis_active")->set_text((std::string("active: ") + names[static_cast<int>(legacy)]).c_str());
     knob("analysis_active")->visible(choice == 0);
-    const bool faceOrLips = mode == ma::perf::AnalysisMode::Face || mode == ma::perf::AnalysisMode::Lips;
-    knob("hold_enabled")->visible(faceOrLips);
-    knob("hold_frame")->visible(faceOrLips);
+    knob("hold_enabled")->visible(false);
+    knob("hold_frame")->visible(false);
     knob("mask_channel")->visible(mode == ma::perf::AnalysisMode::CustomMask);
     knob("line_up")->enable(mode == ma::perf::AnalysisMode::General || mode == ma::perf::AnalysisMode::CustomMask);
   }
@@ -674,8 +671,8 @@ public:
         const bool faceLips = mode == ma::perf::AnalysisMode::Face || mode == ma::perf::AnalysisMode::Lips;
         // Face/Lips keep the movie capture; General, People and Custom Mask always take the evaluated route (solveEvaluated),
         // whatever engine is chosen. Timing comes from the two-pass method, sampled at Whole.
-        _movieCapture = faceLips;
-        _evaluated = !faceLips;
+        _movieCapture = false;
+        _evaluated = true;
         _settings = {};
         _settings.detectCuts = _runDetectCuts;
         if (_movieCapture) {
@@ -693,6 +690,11 @@ public:
           if (live<bool>("hold_enabled")) _settings.performance.holdAfter=live<int>("hold_frame");
         } else if (_evaluated) {
           _settings.wholeFrames = _runWholeFrames;
+          if (faceLips) {
+            _settings.followPerformance = true;
+            _settings.performance.priority = _runAnalysis > 0 ? (mode == ma::perf::AnalysisMode::Lips ? ma::perf::Priority::Lips : ma::perf::Priority::Face)
+                                                              : static_cast<ma::perf::Priority>(priority);
+          }
         }
 #endif
       } catch (const std::exception& e) { _startError = e.what(); }
@@ -1482,7 +1484,7 @@ private:
     vj.evaluated = true;
     vj.maskWired = acq.maskConnected();
     ma::perf::Settings settings = _settings;
-    settings.matchMask = vj.maskWired;
+    settings.matchMask = vj.maskWired && !settings.followPerformance;
     applyAnalysisMode(settings);
     // Legacy exception D3(b): a derived Custom Mask whose mask has no alpha stays unguided, with no refusal.
     if (vj.maskWired && !settings.analysisExplicit && settings.analysis == ma::perf::AnalysisMode::CustomMask &&
@@ -1547,6 +1549,8 @@ private:
     }
     if (settings.analysis == ma::perf::AnalysisMode::People || settings.lineUp)
       req.pose = mn::poseProvision(mn::storageFolder(owner(), false));
+    if (settings.analysis == ma::perf::AnalysisMode::Face || settings.analysis == ma::perf::AnalysisMode::Lips)
+      req.face = mn::faceProvision(mn::storageFolder(owner(), false));
     req.expectedOpenCvDir = mn::loadedModuleDirectory();
     const auto ram = shiftloom::fr::availableRam();
     req.fastBudgetBytes = ram.measured ? std::max(analysisAllowance(), ram.bytes / 2) : analysisAllowance();

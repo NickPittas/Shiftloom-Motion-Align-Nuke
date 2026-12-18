@@ -729,8 +729,7 @@ class Dock(W.QScrollArea):
             self.mask_label.setVisible(mode == 5)
             self.mask_channel.setVisible(mode == 5)
         for key in ("hold_enabled", "hold_frame"):
-            self.controls[key].setVisible(mode in (3, 4))
-        self.controls["hold_frame"].setEnabled(bool(n["hold_enabled"].value()))
+            self.controls[key].setVisible(False)
         if "line_up" in self.controls:
             self.controls["line_up"].setEnabled(mode in (1, 5))
 
