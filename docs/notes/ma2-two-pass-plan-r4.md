@@ -2,7 +2,7 @@
 
 r4 = r3 plus four things the user asked for on 2026-12-18: under 30 seconds, clean keys, a live Difference picture with the percentage bar, and the work list that makes the speed possible; see section 9. Date 2026-12-18. This document plans; it changes no code.
 
-STATUS: the scope had its one review on r2 (2026-12-18); every finding is answered in section 7. The r3 and r4 changes are user-directed and were not reviewed separately. USER APPROVED: not yet. Nothing in section 4 starts before the user approves this revision.
+STATUS: the scope had its one review on r2 (2026-12-18); every finding is answered in section 7. The r3 and r4 changes are user-directed and were not reviewed separately. USER APPROVED: r4, 2026-12-18 ("plan approved").
 
 TARGET (one sentence): Motion Align 2 finds the AI frame for every plate frame with the tested no-key two-pass method, optionally after an internal body-tracking line-up, and After Effects and Nuke both hand the same clean, linear, strictly forward keys to the Retimer, in under 30 seconds for about 100 HD frames, with a live Difference picture while it runs.
 
