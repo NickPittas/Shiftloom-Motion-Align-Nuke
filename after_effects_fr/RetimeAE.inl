@@ -1,7 +1,10 @@
 // Reuse the Frame Repair adapter's world conversions, layer leases and runtime
 // lookup.
 #include "framerepair/Retime.h"
+#include <iomanip>
+#include <locale>
 #include <mutex>
+#include <sstream>
 namespace {
 constexpr char retimeName[] = "Shiftloom RIFE Retimer";  // match name: kept so saved projects load
 constexpr char retimeDisplayName[] = "Shiftloom Retimer";
@@ -88,10 +91,10 @@ PF_Err retimeParams(PF_InData *in, PF_OutData *out) {
   mode.param_type = PF_Param_POPUP;
   mode.uu.id = 1;
   std::snprintf(mode.PF_DEF_NAME, sizeof mode.PF_DEF_NAME, "Mode");
-  mode.u.pd.num_choices = 3;
+  mode.u.pd.num_choices = 4;
   mode.u.pd.dephault = mode.u.pd.value = 1;
-  mode.u.pd.u.namesptr = "Speed|Source frame|Repair";
-  mode.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+  mode.u.pd.u.namesptr = "Speed|Source frame|Repair|FPS";
+  mode.flags = PF_ParamFlag_CANNOT_TIME_VARY | PF_ParamFlag_SUPERVISE;
   addParamOrThrow(in, mode);
   auto slider = [&](int id, const char *label, double v, double lo, double hi) {
     PF_ParamDef d{};
@@ -122,7 +125,27 @@ PF_Err retimeParams(PF_InData *in, PF_OutData *out) {
   model.u.pd.u.namesptr = "RIFE|GIMM-VFI|BiM-VFI";
   model.flags = PF_ParamFlag_CANNOT_TIME_VARY;
   addParamOrThrow(in, model);
-  out->num_params = 9;
+  // FPS (id 9) and Applied FPS (id 10, hidden: the FPS the layer's length currently stands for, 0 = FPS mode not in use).
+  auto fpsSlider = [&](int id, const char *label, double hi, bool hidden) {
+    PF_ParamDef d{};
+    d.param_type = PF_Param_FLOAT_SLIDER;
+    d.uu.id = id;
+    std::snprintf(d.PF_DEF_NAME, sizeof d.PF_DEF_NAME, "%s", label);
+    auto &f = d.u.fs_d;
+    f.valid_min = 0;
+    f.valid_max = 1000;
+    f.slider_min = 0;
+    f.slider_max = hi;
+    f.value = f.dephault = 0;
+    f.precision = 3;
+    d.flags = PF_ParamFlag_CANNOT_TIME_VARY;
+    if (hidden) d.ui_flags = PF_PUI_INVISIBLE;
+    else d.flags |= PF_ParamFlag_SUPERVISE;
+    addParamOrThrow(in, d);
+  };
+  fpsSlider(9, "FPS", 240, false);
+  fpsSlider(10, "Applied FPS", 240, true);
+  out->num_params = 11;
   return PF_Err_NONE;
 }
 PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
@@ -143,8 +166,12 @@ PF_Err retimePre(PF_InData *in, PF_PreRenderExtra *x) {
     refuse("Check Source fps.");
   const double now = double(in->current_time) * fps / in->time_scale;
   double at = mode == 1 ? now * get(2) / 100 : mode == 2 ? get(3) : now;
-  // Source frame: the line between two keys lands a hair off a whole frame. Such a frame stays the untouched original.
-  if (std::abs(at - std::round(at)) < (mode == 2 ? 1e-3 : 1e-7))
+  if (mode == 4) {
+    const double f = get(9); // FPS: the clip plays as if shot at f; 0 = its own rate
+    at = f > 0 ? now * fps / f : now;
+  }
+  // Source frame and FPS: the line between two keys lands a hair off a whole frame. Such a frame stays the untouched original.
+  if (std::abs(at - std::round(at)) < (mode == 2 || mode == 4 ? 1e-3 : 1e-7))
     at = std::round(at);
   double a = std::floor(at), b = std::ceil(at);
   if (mode == 3) {
@@ -304,6 +331,94 @@ PF_Err retimeRender(PF_InData *in, PF_SmartRenderExtra *x) {
   }
   return PF_Err_NONE;
 }
+// FPS mode, edited in Effect Controls (Mode or FPS): changes the layer's length through a script and writes the effect's own
+// values. The JS twin of conformFPS lives in after_effects/cep/host/bridge.jsx; keep both word for word.
+PF_Err retimeUserChanged(PF_InData *in, PF_OutData *out, PF_ParamDef *params[],
+                         void *extra) {
+  auto *x = static_cast<PF_UserChangedParamExtra *>(extra);
+  if (!x)
+    return PF_Err_BAD_CALLBACK_PARAM;
+  const int id = x->param_index;
+  const int mode = int(params[1]->u.pd.value);
+  const double used = params[10]->u.fs_d.value;
+  double F = params[9]->u.fs_d.value;
+  const bool enter = id == 9 || (id == 1 && mode == 4);
+  if (!enter && !(id == 1 && used > 0))
+    return PF_Err_NONE;
+  if (enter && mode == 4 && used > 0 && F > 0 && std::abs(used - F) < 1e-9)
+    return PF_Err_NONE;
+  if (!enter)
+    F = 0; // leaving FPS mode: the clip gets its own length back
+  try {
+    Suites s(in->pica_basicP);
+    SuiteRef<AEGP_MemorySuite1> memory(in->pica_basicP, kAEGPMemorySuite,
+                                       kAEGPMemorySuiteVersion1);
+    if (!s.pfi || !s.layer || !s.util || !memory)
+      refuse("Missing AE scripting services");
+    AEGP_LayerH layer = nullptr;
+    ck(s.pfi->AEGP_GetEffectLayer(in->effect_ref, &layer), "AEGP_GetEffectLayer");
+    AEGP_LayerIDVal lid = 0;
+    ck(s.layer->AEGP_GetLayerID(layer, &lid), "AEGP_GetLayerID");
+    std::ostringstream js;
+    js.imbue(std::locale::classic());
+    js << std::setprecision(17) << "(function(){var l=app.project.layerByID(" << lid << "),used=" << used
+       << ",F=" << F << R"JS(;
+if(!l)return "E:Layer not found.";
+function conformFPS(l,used,F){
+    var c=l.containingComp,fd=c.frameDuration,src=l.source;
+    if(!src||!src.hasVideo||!(src.frameDuration>0)||(src.mainSource&&src.mainSource.isStill))throw Error("FPS needs a video clip.");
+    if(l.stretch!==100)throw Error("Set the layer's Stretch to 100% first.");
+    if(l.timeRemapEnabled&&!(used>0))throw Error("Turn Time Remapping off first.");
+    var n=1/src.frameDuration,k0=used>0?used/n:1,k1=F>0?F/n:1;
+    var from=l.inPoint,a=(from-l.startTime)/k0,len=(l.outPoint-from)/k0,on=Math.abs(k1-1)>1e-9;
+    // On only so that AE lets the layer run past the end of its footage; AE's two default keys keep every frame at its own time.
+    if(l.timeRemapEnabled!==on)l.timeRemapEnabled=on;
+    l.startTime=from-a*k1;
+    if(l.inPoint>from)l.inPoint=from;
+    l.outPoint=from+Math.max(1,Math.round(len*k1/fd))*fd;
+    l.inPoint=from;
+    return n;
+}
+app.beginUndoGroup("Shiftloom FPS");
+try{return "N:"+conformFPS(l,used,F);}catch(e){return "E:"+e.message;}finally{app.endUndoGroup();}
+})())JS";
+    AEGP_MemHandle res = nullptr, err = nullptr;
+    const A_Err code = s.util->AEGP_ExecuteScript(g_pluginId, js.str().c_str(),
+                                                  FALSE, &res, &err);
+    std::string text;
+    if (res) {
+      void *p = nullptr;
+      AEGP_MemSize size = 0;
+      if (memory->AEGP_GetMemHandleSize(res, &size) == A_Err_NONE && size &&
+          memory->AEGP_LockMemHandle(res, &p) == A_Err_NONE && p) {
+        text.assign(static_cast<const char *>(p), size);
+        memory->AEGP_UnlockMemHandle(res);
+        text.resize(std::strlen(text.c_str()));
+      }
+      memory->AEGP_FreeMemHandle(res);
+    }
+    if (err)
+      memory->AEGP_FreeMemHandle(err);
+    if (code != A_Err_NONE || text.compare(0, 2, "N:") != 0)
+      refuse(text.compare(0, 2, "E:") == 0 ? text.substr(2)
+                                           : "AE could not change the layer's length.");
+    const double n = std::atof(text.c_str() + 2); // "N:" + the clip's own rate
+    if (!(n > 0))
+      refuse("AE could not change the layer's length.");
+    params[10]->u.fs_d.value = enter ? (F > 0 ? F : n) : 0;
+    params[10]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+    if (enter) {
+      params[1]->u.pd.value = 4;
+      params[1]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+      params[4]->u.fs_d.value = n;
+      params[4]->uu.change_flags |= PF_ChangeFlag_CHANGED_VALUE;
+    }
+    out->out_flags |= PF_OutFlag_FORCE_RERENDER;
+  } catch (const std::exception &e) {
+    setMessage(out, std::string("Shiftloom Retimer: ") + e.what());
+  }
+  return PF_Err_NONE;
+}
 } // namespace
 SHIFTLOOM_FR_AE_EXPORT PF_Err PluginDataEntryFunction2(
     PF_PluginDataPtr inPtr, PF_PluginDataCB2 inPluginDataCallBackPtr,
@@ -315,7 +430,7 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err PluginDataEntryFunction2(
   return result;
 }
 SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
-                                         PF_OutData *out, PF_ParamDef *[],
+                                         PF_OutData *out, PF_ParamDef *params[],
                                          PF_LayerDef *, void *extra) {
   try {
     switch (cmd) {
@@ -332,12 +447,24 @@ SHIFTLOOM_FR_AE_EXPORT PF_Err EffectMain(PF_Cmd cmd, PF_InData *in,
         retimeStatusActive = 0;
         retimeStatusWrite("idle");
       }
+      {
+        SuiteRef<AEGP_UtilitySuite6> util(in->pica_basicP, kAEGPUtilitySuite,
+                                          kAEGPUtilitySuiteVersion6);
+        AEGP_PluginID id = 0;
+        if (!util || util->AEGP_RegisterWithAEGP(nullptr, retimeDisplayName, &id) != A_Err_NONE) {
+          setMessage(out, "Shiftloom Retimer: could not register with the AEGP layer.");
+          return PF_Err_INTERNAL_STRUCT_DAMAGED;
+        }
+        g_pluginId = id;
+      }
       out->my_version = ae::kEffectVersion;
       out->out_flags = 0x02000006;
       out->out_flags2 = 0x08021400;
       break;
     case PF_Cmd_PARAMS_SETUP:
       return retimeParams(in, out);
+    case PF_Cmd_USER_CHANGED_PARAM:
+      return retimeUserChanged(in, out, params, extra);
     case PF_Cmd_SMART_PRE_RENDER:
       return retimePre(in, static_cast<PF_PreRenderExtra *>(extra));
     case PF_Cmd_SMART_RENDER:
