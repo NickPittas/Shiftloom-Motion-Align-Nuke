@@ -277,7 +277,7 @@ bad tile = moving tile AND (fails plate-to-AI OR fails AI-to-plate OR no valid m
 ## Appendix C. Line-up constants (source in `results-ref/scripts`)
 
 - Tracking (`mp_track.py`): full picture + 3x3 half-size windows at quarter steps; at most 8 people per picture; visibility > 0.5; at least 9 of the 16 mapped points (18 and 21 are copies with score 0); duplicate below 0.25 x height (mean of the 12 body points 5-16); a window result ranks 0.5 point below the full picture; keep the 4 largest. Point map: the `IDX` table; big toe doubles as small toe.
-- Start, size, position (`mp_line.py`): offsets from -15 to `max(15, plateFrames - aiFrames/r + 15)`; at least 60 % overlap; at least 30 point pairs; first 2 plate people against all AI people; RANSAC threshold 0.03 x median body height, 3000 iterations, confidence 0.999; score = sum of `max(0, 1 - error/threshold)` divided by the number of AI frames used (those that land inside the plate); `cv::setRNGSeed(1)` before each RANSAC call.
+- Start, size, position (`mp_line.py`): offsets from -15 to `max(15, plateFrames - aiFrames/r + 15)`; at least 60 % overlap; at least 30 point pairs; first 2 plate people against all AI people; RANSAC threshold 0.03 x median body height, 3000 iterations, confidence 0.999; score = sum of `max(0, 1 - error/threshold)` divided by the number of AI frames used (those that land inside the plate); the script seeds OpenCV with 1 before each RANSAC call, the port uses its own fixed seed (D2).
 - Slot table moves only for an offset above 3 plate frames (`mp_apply.py`).
 - Follow (`mp_follow.py`): size = step-2 size x {0.96, 0.98, 1, 1.02, 1.04}; time window +-6; person gate 0.5 x height; missing cost 60, capped at 50 for the size choice; slip cost 3 px per frame; usable below 0.06 x height; weights `1/(error+2)^2`; local line sigma 6, 6 rounds, weight `1/(1+(e/4)^2)`, slope damping 1e-3.
 - Fine-tune (`refine.py`): 14 AI frames evenly from 3 to last-3; motion region sigma 2, above 12, dilated 25x25, at least 800 px; gradient on luma blurred by 1.5, Sobel 5; best of +-2 AI frames; median over frames; start grid size {-2, 0, 2} %, x and y {-5, 0, 5} px; simplex steps 0.8 % and 2.5 px, tolerance 0.03 and 1e-4, 70 iterations.
@@ -288,8 +288,8 @@ bad tile = moving tile AND (fails plate-to-AI OR fails AI-to-plate OR no valid m
 
 All are part of the reference results. Files in `results-ref/scripts`. Where section 1 is shorter, this list applies.
 
-1. Walk window: the five files `p0-2 ... p0+2` (walk_rg.py:59), one per picture: `p0` itself if it is in the run, else the file nearest `p0`, then the lower (walk3_rg.py:33-35).
-2. MOVE: the cheapest is another picture, its cost is below `(1-margin) * cheapest other - eps`, both files just outside its picture run that exist cost more (at least one must exist), and the level test passes (walk3_rg.py:41-55).
+1. Walk window: the five slots `p0-2 ... p0+2` (walk_rg.py:59; slot `p` shows AI file `fmap[p]`), one per picture: `p0` itself if it is in the run, else the slot nearest `p0`, then the lower (walk3_rg.py:33-35).
+2. MOVE: the cheapest is another picture, its cost is below `(1-margin) * cheapest other - eps`, both slots just outside its picture run that exist cost more (at least one must exist), and the level test passes (walk3_rg.py:41-55).
 3. Margin: `2 x median(|c1-(c0+c2)/2| / max(c1,1e-6))` over triples of consecutive real rows on one shift in the plain walk; fewer than 8 triples = the same over shift 0; none = 0 (walk3_rg.py:91-107). The plain walk runs first with no margin, then the final walk with it.
 4. First-pass cost B: mean over the region of the absolute difference of the two gradients (prep_rg.py:99-100).
 5. Motion region at the ends: `t-1` is limited to 0 and `t+1` to the last plate frame (prep_rg.py:42).
