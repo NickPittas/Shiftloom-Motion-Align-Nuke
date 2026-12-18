@@ -13,6 +13,7 @@
 
 #include <opencv2/core.hpp>
 
+#include "engine/twopass/FirstPass.h"
 #include "engine/twopass/Frames.h"
 #include "engine/twopass/Oc.h"
 
@@ -85,7 +86,8 @@ class Tiles {
   void compute(const std::vector<CorrRequest>& requests);
   // Part A of one job, from the calling thread inside a parallelFor item.
   void runJob(int i, const std::vector<TileJob>& jobs, std::vector<MovingTiles>& out);
-  // Shared-area tile map of one pair (n10_verify.py:189-232, :287-294), built once from the store and kept.
+  // Shared-area tile map of one pair (n10_verify.py:189-232, :287-294), built once from the store and kept. Calling thread
+  // only, from movingTiles() before the parallelFor; the workers read sharedMaps_ with at() and never insert.
   const cv::Mat& sharedMap(int t, int k);
 
   const Frames& frames_;
@@ -99,5 +101,23 @@ class Tiles {
   std::map<CorrKey, std::pair<std::vector<OcResult>, std::vector<std::uint8_t>>> corr_;
   std::map<std::pair<int, int>, cv::Mat> sharedMaps_;
 };
+
+// Block rule (M3, p2_apply.py:4-13): share of the moving tiles that lie in the largest solid bad block of one pair.
+// bad = timing AND (failTa OR failAt OR NOT validTa OR NOT validAt), opened with a kBlockOpenSize square, largest
+// 8-connected area; 0 when there is none. Divided by max(number of timing tiles, 1).
+double blockShare(const MovingTiles& moving, const PairCheck& pair);
+
+// One tested certain row (p2_stage.py:9-13).
+struct CertainCheck {
+  int row = -1;
+  int file = -1;
+  double share = 0;
+  bool failed = false;  // share > kBlockCut
+};
+
+// M3: tests every certain row against its own file (n10_verify.py:115-127). Certain rows are taken once, before any change;
+// the neighbours of a row are the nearest OTHER certain rows before and after it (-1 when none). A failing row gets
+// FirstAction::Flag and keeps its slot, file and centre. Returns one entry per tested row, in row order.
+std::vector<CertainCheck> checkCertainRows(Tiles& tiles, FirstPassResult& first);
 
 }  // namespace shiftloom::ma::twopass

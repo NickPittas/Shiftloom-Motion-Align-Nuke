@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <set>
 
 #include <opencv2/imgproc.hpp>
 
@@ -112,7 +113,7 @@ void Tiles::compute(const std::vector<CorrRequest>& requests) {
     }
   }
 
-  std::map<CorrKey, std::vector<int>> pending;  // key -> tiles not done
+  std::map<CorrKey, std::set<int>> pending;  // key -> tiles not done; a set, so a tile of one key is scored once
   std::map<CorrKey, std::vector<OcResult>*> outs;
   for (const CorrRequest& r : requests) {
     auto it = corr_.find(r.key);
@@ -121,11 +122,11 @@ void Tiles::compute(const std::vector<CorrRequest>& requests) {
     std::vector<std::uint8_t>& done = it->second.second;
     auto pi = pending.find(r.key);
     if (pi == pending.end()) {
-      pi = pending.emplace(r.key, std::vector<int>()).first;
+      pi = pending.emplace(r.key, std::set<int>()).first;
       outs[r.key] = &it->second.first;
     }
     for (int tile : r.tiles)
-      if (!done[static_cast<std::size_t>(tile)]) pi->second.push_back(tile);
+      if (!done[static_cast<std::size_t>(tile)]) pi->second.insert(tile);
   }
 
   struct Item {
@@ -135,11 +136,12 @@ void Tiles::compute(const std::vector<CorrRequest>& requests) {
   };
   std::vector<Item> items;
   for (auto& p : pending) {
-    for (std::size_t i = 0; i < p.second.size(); i += 64) {
+    const std::vector<int> ts(p.second.begin(), p.second.end());
+    for (std::size_t i = 0; i < ts.size(); i += 64) {
       Item item;
       item.out = outs[p.first];
       item.key = p.first;
-      item.tiles.assign(p.second.begin() + i, p.second.begin() + std::min(i + 64, p.second.size()));
+      item.tiles.assign(ts.begin() + i, ts.begin() + std::min(i + 64, ts.size()));
       items.push_back(std::move(item));
     }
   }
@@ -195,16 +197,21 @@ std::vector<MovingTiles> Tiles::movingTiles(const std::vector<TileJob>& jobs) {
     mt.m = cv::Mat(Hg, W, CV_32F, cv::Scalar(0));
   }
 
-  // STEP 3: the shared maps of all neighbour pairs first (small window, TA, all tiles), one compute() call.
+  // STEP 3: the shared maps of all neighbour pairs first (small window, TA, all tiles), one compute() call. Each different
+  // pair is requested once (n10_verify.py:269-274, sorted({pairs})).
   const std::size_t n = grid_.xs.size() * grid_.ys.size();
   std::vector<int> allTiles(n);
   for (std::size_t i = 0; i < n; ++i) allTiles[static_cast<std::size_t>(i)] = static_cast<int>(i);
-  std::vector<CorrRequest> reqs;
+  std::set<std::pair<int, int>> pairs;
   for (const TileJob& j : jobs) {
-    if (j.tL >= 0 && j.kL >= 0) reqs.push_back(CorrRequest{CorrKey{j.tL, j.kL, 0, 0}, allTiles});
-    if (j.tR >= 0 && j.kR >= 0) reqs.push_back(CorrRequest{CorrKey{j.tR, j.kR, 0, 0}, allTiles});
+    if (j.tL >= 0 && j.kL >= 0) pairs.insert(std::make_pair(j.tL, j.kL));
+    if (j.tR >= 0 && j.kR >= 0) pairs.insert(std::make_pair(j.tR, j.kR));
   }
+  std::vector<CorrRequest> reqs;
+  for (const auto& p : pairs) reqs.push_back(CorrRequest{CorrKey{p.first, p.second, 0, 0}, allTiles});
   compute(reqs);
+  // Shared maps are built here on the calling thread (sharedMap inserts); the workers below only read them with at().
+  for (const auto& p : pairs) sharedMap(p.first, p.second);
 
   // STEP 4: one parallelFor over jobs.
   pool_.parallelFor(static_cast<int>(jobs.size()), [&](int i, int) { runJob(i, jobs, out); });
@@ -219,9 +226,10 @@ void Tiles::runJob(int i, const std::vector<TileJob>& jobs, std::vector<MovingTi
   const int hs = grid_.small / 2;
 
   // a. Shared grid = OR of the two neighbour maps; S0 = every shared tile square (centre - small/2 .. + small/2).
+  // Lookup only: movingTiles() built these maps before the workers started.
   cv::Mat shared(Hg, W, CV_8U, cv::Scalar(0));
-  if (j.tL >= 0 && j.kL >= 0) cv::bitwise_or(shared, sharedMap(j.tL, j.kL), shared);
-  if (j.tR >= 0 && j.kR >= 0) cv::bitwise_or(shared, sharedMap(j.tR, j.kR), shared);
+  if (j.tL >= 0 && j.kL >= 0) cv::bitwise_or(shared, sharedMaps_.at(std::make_pair(j.tL, j.kL)), shared);
+  if (j.tR >= 0 && j.kR >= 0) cv::bitwise_or(shared, sharedMaps_.at(std::make_pair(j.tR, j.kR)), shared);
   if (cv::countNonZero(shared) == 0) return;  // no shared tile: no moving tiles, done with this job.
 
   cv::Mat s0(canvas_, CV_8U, cv::Scalar(0));
@@ -246,8 +254,9 @@ void Tiles::runJob(int i, const std::vector<TileJob>& jobs, std::vector<MovingTi
   }
 
   // c. Changed pixels within kChangedWithinWindows * small of S0, then area = (S0 OR near) dilated.
+  // src: 0 inside S0, 255 outside (n10_verify.py:309, (~S0_pix) is non-zero only outside). s0 holds 0/1, so threshold.
   cv::Mat src;
-  cv::bitwise_not(s0, src);  // 0 inside S0, 1 outside (n10_verify.py:308)
+  cv::threshold(s0, src, 0.5, 255, cv::THRESH_BINARY_INV);
   cv::Mat dist;
   cv::distanceTransform(src, dist, cv::DIST_L2, limits::kDistanceMaskSize);
   cv::Mat nearM;
@@ -334,9 +343,11 @@ void Tiles::runJob(int i, const std::vector<TileJob>& jobs, std::vector<MovingTi
           }
       }
       const float vxm = medianOf(vxv), vym = medianOf(vyv);
-      // float(np.hypot(vx_m, vy_m)) (n10_verify.py:348): the script computes it on Python floats, i.e. float64.
-      const float mag = static_cast<float>(std::hypot(static_cast<double>(vxm), static_cast<double>(vym)));
-      if (mag >= limits::kTimingMinFlowPx) {
+      // float(np.hypot(vx_m, vy_m)) (n10_verify.py:349): the script computes it on Python floats, i.e. float64. The test
+      // (n10_verify.py:350) uses that value; only the stored magnitude is float32.
+      const double magD = std::hypot(static_cast<double>(vxm), static_cast<double>(vym));
+      if (magD >= limits::kTimingMinFlowPx) {
+        const float mag = static_cast<float>(magD);
         mov.push_back(gy * W + gx);
         mt.vx.at<float>(gy, gx) = vxm;
         mt.vy.at<float>(gy, gx) = vym;
@@ -403,10 +414,10 @@ std::vector<PairCheck> Tiles::check(const std::vector<std::pair<int, int>>& pair
     const MovingTiles* mt = moving[static_cast<std::size_t>(i)];
     if (mt == nullptr || tiles[i].empty()) continue;
     const int t = pairs[i].first, k = pairs[i].second;
-    const auto smallTA = corr_.find(CorrKey{t, k, 0, 0})->second.first;
-    const auto largeTA = corr_.find(CorrKey{t, k, 1, 0})->second.first;
-    const auto smallAT = corr_.find(CorrKey{t, k, 0, 1})->second.first;
-    const auto largeAT = corr_.find(CorrKey{t, k, 1, 1})->second.first;
+    const auto& smallTA = corr_.find(CorrKey{t, k, 0, 0})->second.first;
+    const auto& largeTA = corr_.find(CorrKey{t, k, 1, 0})->second.first;
+    const auto& smallAT = corr_.find(CorrKey{t, k, 0, 1})->second.first;
+    const auto& largeAT = corr_.find(CorrKey{t, k, 1, 1})->second.first;
     for (int idx : tiles[i]) {
       const int gy = idx / W, gx = idx - gy * W;
       const float m = mt->m.at<float>(gy, gx);
@@ -442,6 +453,79 @@ std::vector<PairCheck> Tiles::check(const std::vector<std::pair<int, int>>& pair
       pc.validAt.at<unsigned char>(gy, gx) = (g0 || g1) ? 1 : 0;
       pc.failAt.at<unsigned char>(gy, gx) = ((g0 || g1) && (std::fabs(alongAt) > thr1 || std::fabs(alongAt) > thr2)) ? 1 : 0;
     }
+  }
+  return out;
+}
+
+double blockShare(const MovingTiles& moving, const PairCheck& pair) {
+  // p2_apply.py:11: bad = tt & (ta | at | ~vta | ~vat). All masks are 0/1, so NOT is 1 - valid.
+  cv::Mat ones(moving.timing.size(), CV_8U, cv::Scalar(1));
+  cv::Mat notValidTa, notValidAt;
+  cv::subtract(ones, pair.validTa, notValidTa);
+  cv::subtract(ones, pair.validAt, notValidAt);
+  cv::Mat any;
+  cv::bitwise_or(pair.failTa, pair.failAt, any);
+  cv::bitwise_or(any, notValidTa, any);
+  cv::bitwise_or(any, notValidAt, any);
+  cv::Mat bad;
+  cv::bitwise_and(any, moving.timing, bad);
+  // p2_apply.py:5: opening with a square kBlockOpenSize kernel (cv2.morphologyEx MORPH_OPEN, default border).
+  const cv::Mat kernel = cv::Mat::ones(limits::kBlockOpenSize, limits::kBlockOpenSize, CV_8U);
+  cv::Mat opened;
+  cv::morphologyEx(bad, opened, cv::MORPH_OPEN, kernel);
+  // p2_apply.py:6-7: largest connected area (background is label 0); 0 when there is none.
+  cv::Mat labels, stats, centroids;
+  const int count = cv::connectedComponentsWithStats(opened, labels, stats, centroids, limits::kBlockConnectivity);
+  int largest = 0;
+  for (int i = 1; i < count; ++i) largest = std::max(largest, stats.at<int>(i, cv::CC_STAT_AREA));
+  // p2_apply.py:12: divided by the number of timing tiles, at least 1.
+  const int timing = std::max(cv::countNonZero(moving.timing), 1);
+  return static_cast<double>(largest) / timing;
+}
+
+std::vector<CertainCheck> checkCertainRows(Tiles& tiles, FirstPassResult& first) {
+  // n10_verify.py:111, :115-125: certain rows and their files, taken once before any label changes.
+  std::vector<int> certain;
+  for (std::size_t r = 0; r < first.rows.size(); ++r)
+    if (first.rows[r].certain() && first.rows[r].file >= 0) certain.push_back(static_cast<int>(r));
+  std::vector<CertainCheck> out;
+  if (certain.empty()) return out;
+
+  // n10_verify.py:120-121, :124-125: the nearest OTHER certain row before and after, with its own file (-1 when none).
+  std::vector<TileJob> jobs;
+  std::vector<std::pair<int, int>> pairs;
+  for (std::size_t i = 0; i < certain.size(); ++i) {
+    TileJob j;
+    j.t = certain[i];
+    if (i > 0) {
+      j.tL = certain[i - 1];
+      j.kL = first.rows[static_cast<std::size_t>(j.tL)].file;
+    }
+    if (i + 1 < certain.size()) {
+      j.tR = certain[i + 1];
+      j.kR = first.rows[static_cast<std::size_t>(j.tR)].file;
+    }
+    jobs.push_back(j);
+    pairs.push_back(std::make_pair(j.t, first.rows[static_cast<std::size_t>(j.t)].file));
+  }
+
+  // Part A for all rows in one call, then the per-tile test for all (row, own file) pairs in one call.
+  std::vector<MovingTiles> moving = tiles.movingTiles(jobs);
+  std::vector<const MovingTiles*> movingPtrs;
+  movingPtrs.reserve(moving.size());
+  for (const MovingTiles& m : moving) movingPtrs.push_back(&m);
+  const std::vector<PairCheck> checks = tiles.check(pairs, movingPtrs);
+
+  // p2_stage.py:9-13, p2_apply.py:18: share above kBlockCut fails; the failing row becomes FLAG and keeps its slot,
+  // file and centre. A row without moving tiles has share 0 and stays certain.
+  for (std::size_t i = 0; i < certain.size(); ++i) {
+    CertainCheck c;
+    c.row = certain[i];
+    c.file = first.rows[static_cast<std::size_t>(c.row)].file;
+    c.share = blockShare(moving[i], checks[i]);
+    c.failed = c.share > limits::kBlockCut;
+    if (c.failed) first.rows[static_cast<std::size_t>(c.row)].action = FirstAction::Flag;
+    out.push_back(c);
   }
   return out;
 }
