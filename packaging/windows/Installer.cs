@@ -402,6 +402,17 @@ class Installer {
         }
         Verify(92);
         undo.Clear();
+        // The new version works: the previous runtime and the downloaded packages are no longer needed.
+        Step("Removing the previous version's AI tools and the downloaded packages");
+        Discard(backup);
+        Discard(Path.Combine(root,"Downloads"));
+    }
+    // rd handles the long paths of the AI tools. A leftover folder never fails a finished installation.
+    static void Discard(string folder) {
+        if(!Directory.Exists(folder)) return;
+        try { Run(Path.Combine(Environment.SystemDirectory,"cmd.exe"),"/d /c rd /s /q \"\\\\?\\"+folder+"\"",root); }
+        catch(Exception e) { Report(e.Message); }
+        Report((Directory.Exists(folder)?"Could not remove all of ":"Removed ")+folder);
     }
     [STAThread] static int Main(string[] args) {
 #if CHECK_ONLY
