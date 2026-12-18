@@ -11,7 +11,7 @@ using System.Threading;
 
 class Installer {
     const string Repo = "NickPittas/Shiftloom-Motion-Align-Nuke";
-    const string Tag = "shiftloom-ae-windows-2026.12.17.2";
+    const string Tag = "shiftloom-ae-windows-2026.12.18";
     const string Title = "Shiftloom for After Effects";
     static readonly string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ShiftloomPlugins");
     static string SupportPath(string version) {
