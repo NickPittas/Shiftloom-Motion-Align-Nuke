@@ -506,9 +506,18 @@ FirstPassResult runFirstPass(const Frames& frames, int plateRows, int aiFiles, c
   // Cost table: NaN everywhere; the rows that have a cost are written by scoreRow.
   res.cost = cv::Mat(plateRows, kColumns, CV_32FC1);
   res.cost.setTo(std::numeric_limits<float>::quiet_NaN());
+  beginStage(input.hooks);
+  StepTicker ticker(StepSpan{input.hooks, 0.0, 1.0}, plateRows);
   pool.parallelFor(plateRows, [&](int t, int /*worker*/) {
     scoreRow(frames, t, plateRows, res.fileOfSlot, input.slotOffset, input, res.cost);
+    // Plan D12: offer the row's home-slot file as the live picture (never read back by the analysis).
+    if (input.hooks && input.hooks->look && !frames.frozen(t)) {
+      const int home = t - input.slotOffset;
+      if (home >= 0 && home < lp) input.hooks->look->offer(frames, t, res.fileOfSlot[static_cast<std::size_t>(home)]);
+    }
+    ticker.tick();
   });
+  ticker.finish();
 
   // walk3_rg.py:131: uid, the picture of every slot (groupOfFile of the slot's file).
   std::vector<int> uid(res.fileOfSlot.size());

@@ -10,6 +10,7 @@
 #include <opencv2/core.hpp>
 
 #include "engine/twopass/Frames.h"
+#include "engine/twopass/Look.h"
 
 namespace shiftloom::ma::twopass {
 
@@ -30,6 +31,8 @@ struct FirstPassInput {
   // Optional limit of the region (M2b person area, D3 weight plane): CV_8U canvas mask, non-zero = inside. An empty Mat = no limit
   // on this row. Called from several threads.
   std::function<cv::Mat(int row)> area;
+  // Optional live picture and progress (plan D12). Null = no picture and no progress; the result is the same either way.
+  const LookHooks* hooks = nullptr;
 };
 
 struct FirstPassResult {

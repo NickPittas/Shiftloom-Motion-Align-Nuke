@@ -1,15 +1,19 @@
-// SecondPass.cpp: check of certain frames of the MA2 two-pass method, port of n10_verify.py Parts A, B and the per-tile
-// test of Part C. Each step names its script line. Not ported: clusters, count_independent_windows, silence, lag, across,
-// Part D, Part E, debug output and npz files.
+// SecondPass.cpp: check of certain frames and second pass of the MA2 two-pass method, port of n10_verify.py Parts A, B, the
+// per-tile test of Part C, silence, lag and Part E, and of p3_final.py. Each step names its script line. Not ported: clusters, the
+// bidirectional veto, no_oc_on_motion, count_independent_windows, across, Part D, debug output and npz files.
 #include "engine/twopass/SecondPass.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <set>
+#include <tuple>
 
 #include <opencv2/imgproc.hpp>
 
+#include "engine/perf/Common.h"
 #include "engine/twopass/Limits.h"
 
 namespace shiftloom::ma::twopass {
@@ -95,7 +99,7 @@ Tiles::Tiles(const Frames& frames, RowPool& pool, cv::Size canvas, std::function
 
 const TileGrid& Tiles::grid() const { return grid_; }
 
-void Tiles::compute(const std::vector<CorrRequest>& requests) {
+void Tiles::compute(const std::vector<CorrRequest>& requests, const StepSpan& span, bool offerLook) {
   // STEP 2 (correlation store). Calling thread: create missing entries, collect the tiles not done, split into work
   // items of at most 64 tiles; the map itself is never changed while workers run.
   const int W = static_cast<int>(grid_.xs.size());
@@ -146,8 +150,11 @@ void Tiles::compute(const std::vector<CorrRequest>& requests) {
     }
   }
 
+  StepTicker ticker(span, static_cast<int>(items.size()));
   pool_.parallelFor(static_cast<int>(items.size()), [&](int i, int worker) {
     const Item& it = items[static_cast<std::size_t>(i)];
+    // Plan D12: the (row, file) pair being judged is offered as the live picture; a losing thread returns at once.
+    if (offerLook && span.hooks && span.hooks->look) span.hooks->look->offer(frames_, it.key.t, it.key.k);
     OcScorer& sc = it.key.window == 0 ? *smallScorers_[static_cast<std::size_t>(worker)]
                                       : *largeScorers_[static_cast<std::size_t>(worker)];
     // TA: plate window searched in the AI frame; AT: the other way round.
@@ -158,7 +165,9 @@ void Tiles::compute(const std::vector<CorrRequest>& requests) {
       (*it.out)[static_cast<std::size_t>(tile)] = sc.score(from, to, grid_.xs[static_cast<std::size_t>(gx)],
                                                            grid_.ys[static_cast<std::size_t>(gy)]);
     }
+    ticker.tick();
   });
+  ticker.finish();
 
   // Mark done after the workers ended.
   for (auto& p : pending) {
@@ -187,7 +196,7 @@ const cv::Mat& Tiles::sharedMap(int t, int k) {
   return sharedMaps_.emplace(key, std::move(m)).first->second;
 }
 
-std::vector<MovingTiles> Tiles::movingTiles(const std::vector<TileJob>& jobs) {
+std::vector<MovingTiles> Tiles::movingTiles(const std::vector<TileJob>& jobs, const StepSpan& span) {
   std::vector<MovingTiles> out(jobs.size());
   for (MovingTiles& mt : out) {
     const int Hg = static_cast<int>(grid_.ys.size()), W = static_cast<int>(grid_.xs.size());
@@ -209,12 +218,17 @@ std::vector<MovingTiles> Tiles::movingTiles(const std::vector<TileJob>& jobs) {
   }
   std::vector<CorrRequest> reqs;
   for (const auto& p : pairs) reqs.push_back(CorrRequest{CorrKey{p.first, p.second, 0, 0}, allTiles});
-  compute(reqs);
+  compute(reqs, span.part(0, 2));
   // Shared maps are built here on the calling thread (sharedMap inserts); the workers below only read them with at().
   for (const auto& p : pairs) sharedMap(p.first, p.second);
 
   // STEP 4: one parallelFor over jobs.
-  pool_.parallelFor(static_cast<int>(jobs.size()), [&](int i, int) { runJob(i, jobs, out); });
+  StepTicker ticker(span.part(1, 2), static_cast<int>(jobs.size()));
+  pool_.parallelFor(static_cast<int>(jobs.size()), [&](int i, int) {
+    runJob(i, jobs, out);
+    ticker.tick();
+  });
+  ticker.finish();
   return out;
 }
 
@@ -318,7 +332,7 @@ void Tiles::runJob(int i, const std::vector<TileJob>& jobs, std::vector<MovingTi
   // f. Per tile (n10_verify.py:334-358): skip where area 0 at the centre or fewer than kTimingMinChangedFrac of the
   // small square is evidence; median movement over the evidence pixels; moving when mag >= kTimingMinFlowPx.
   cv::Mat integ;
-  cv::integral(evidence, integ, CV_32F);
+  cv::integral(evidence, integ, CV_32S);  // exact above 2^24 pixels, where CV_32F is not
   std::vector<int> mov;
   std::vector<float> vxv, vyv;
   for (int gy = 0; gy < Hg; ++gy) {
@@ -327,8 +341,8 @@ void Tiles::runJob(int i, const std::vector<TileJob>& jobs, std::vector<MovingTi
       const int cx = grid_.xs[static_cast<std::size_t>(gx)];
       if (area.at<unsigned char>(cy, cx) == 0) continue;
       const int x0 = cx - hs, y0 = cy - hs;  // always inside the canvas: margin > hs (n10_verify.py:162)
-      const float cnt = integ.at<float>(y0 + grid_.small, x0 + grid_.small) - integ.at<float>(y0, x0 + grid_.small) -
-                        integ.at<float>(y0 + grid_.small, x0) + integ.at<float>(y0, x0);
+      const int cnt = integ.at<int>(y0 + grid_.small, x0 + grid_.small) - integ.at<int>(y0, x0 + grid_.small) -
+                      integ.at<int>(y0 + grid_.small, x0) + integ.at<int>(y0, x0);
       if (static_cast<double>(cnt) / (grid_.small * grid_.small) < limits::kTimingMinChangedFrac) continue;
       vxv.clear();
       vyv.clear();
@@ -377,7 +391,7 @@ void Tiles::runJob(int i, const std::vector<TileJob>& jobs, std::vector<MovingTi
 }
 
 std::vector<PairCheck> Tiles::check(const std::vector<std::pair<int, int>>& pairs,
-                                    const std::vector<const MovingTiles*>& moving) {
+                                    const std::vector<const MovingTiles*>& moving, const StepSpan& span) {
   // STEP 5 (n10_verify.py:753-780, :439-460): moving tiles only, one compute() call for all pairs and both directions
   // and both window sizes.
   std::vector<PairCheck> out(pairs.size());
@@ -397,7 +411,7 @@ std::vector<PairCheck> Tiles::check(const std::vector<std::pair<int, int>>& pair
     reqs.push_back(CorrRequest{CorrKey{t, k, 0, 1}, tiles[i]});
     reqs.push_back(CorrRequest{CorrKey{t, k, 1, 1}, tiles[i]});
   }
-  compute(reqs);
+  compute(reqs, span, true);
 
   // STEP 6 (n10_verify.py:799-860): per-tile test, float, moving tiles only, everything else 0.
   const double scale = limits::pixelScale1080(canvas_.height);
@@ -483,51 +497,728 @@ double blockShare(const MovingTiles& moving, const PairCheck& pair) {
   return static_cast<double>(largest) / timing;
 }
 
-std::vector<CertainCheck> checkCertainRows(Tiles& tiles, FirstPassResult& first) {
-  // n10_verify.py:111, :115-125: certain rows and their files, taken once before any label changes.
-  std::vector<int> certain;
-  for (std::size_t r = 0; r < first.rows.size(); ++r)
-    if (first.rows[r].certain() && first.rows[r].file >= 0) certain.push_back(static_cast<int>(r));
+std::vector<CertainCheck> checkCertainRows(Tiles& tiles, FirstPassResult& first, const std::map<int, int>& manual,
+                                           const LookHooks* hooks) {
+  // n10_verify.py:111, :115-125: certain rows and their files, taken once before any label changes. A manual row (plan M6b) is a
+  // certain neighbour with the user's file and is not tested; one whose first-pass action is Frozen is no neighbour.
+  const int nRows = static_cast<int>(first.rows.size());
+  struct Entry {
+    int row;
+    int file;
+    bool manual;
+  };
+  std::map<int, Entry> byRow;
+  for (int r = 0; r < nRows; ++r)
+    if (first.rows[static_cast<std::size_t>(r)].certain() && first.rows[static_cast<std::size_t>(r)].file >= 0)
+      byRow[r] = Entry{r, first.rows[static_cast<std::size_t>(r)].file, false};
+  for (const auto& m : manual) {
+    if (m.first < 0 || m.first >= nRows) perf::refuse("A manual match names a plate frame that does not exist.");
+    if (first.rows[static_cast<std::size_t>(m.first)].action == FirstAction::Frozen) {
+      byRow.erase(m.first);
+      continue;
+    }
+    byRow[m.first] = Entry{m.first, m.second, true};
+  }
+  std::vector<Entry> certain;
+  for (const auto& e : byRow) certain.push_back(e.second);
   std::vector<CertainCheck> out;
+  beginStage(hooks);
   if (certain.empty()) return out;
 
   // n10_verify.py:120-121, :124-125: the nearest OTHER certain row before and after, with its own file (-1 when none).
   std::vector<TileJob> jobs;
   std::vector<std::pair<int, int>> pairs;
+  std::vector<std::size_t> tested;  // index into `certain` of each job
   for (std::size_t i = 0; i < certain.size(); ++i) {
+    if (certain[i].manual) continue;
     TileJob j;
-    j.t = certain[i];
+    j.t = certain[i].row;
     if (i > 0) {
-      j.tL = certain[i - 1];
-      j.kL = first.rows[static_cast<std::size_t>(j.tL)].file;
+      j.tL = certain[i - 1].row;
+      j.kL = certain[i - 1].file;
     }
     if (i + 1 < certain.size()) {
-      j.tR = certain[i + 1];
-      j.kR = first.rows[static_cast<std::size_t>(j.tR)].file;
+      j.tR = certain[i + 1].row;
+      j.kR = certain[i + 1].file;
     }
     jobs.push_back(j);
-    pairs.push_back(std::make_pair(j.t, first.rows[static_cast<std::size_t>(j.t)].file));
+    pairs.push_back(std::make_pair(j.t, certain[i].file));
+    tested.push_back(i);
   }
+  if (jobs.empty()) return out;
 
   // Part A for all rows in one call, then the per-tile test for all (row, own file) pairs in one call.
-  std::vector<MovingTiles> moving = tiles.movingTiles(jobs);
+  const StepSpan span{hooks, 0.0, 1.0};
+  std::vector<MovingTiles> moving = tiles.movingTiles(jobs, span.part(0, 2));
   std::vector<const MovingTiles*> movingPtrs;
   movingPtrs.reserve(moving.size());
   for (const MovingTiles& m : moving) movingPtrs.push_back(&m);
-  const std::vector<PairCheck> checks = tiles.check(pairs, movingPtrs);
+  const std::vector<PairCheck> checks = tiles.check(pairs, movingPtrs, span.part(1, 2));
 
   // p2_stage.py:9-13, p2_apply.py:18: share above kBlockCut fails; the failing row becomes FLAG and keeps its slot,
   // file and centre. A row without moving tiles has share 0 and stays certain.
-  for (std::size_t i = 0; i < certain.size(); ++i) {
+  for (std::size_t i = 0; i < jobs.size(); ++i) {
     CertainCheck c;
-    c.row = certain[i];
-    c.file = first.rows[static_cast<std::size_t>(c.row)].file;
+    c.row = jobs[i].t;
+    c.file = certain[tested[i]].file;
     c.share = blockShare(moving[i], checks[i]);
     c.failed = c.share > limits::kBlockCut;
     if (c.failed) first.rows[static_cast<std::size_t>(c.row)].action = FirstAction::Flag;
     out.push_back(c);
   }
   return out;
+}
+
+// ---- Second pass -----------------------------------------------------------------------------------------------------
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// numpy add.reduce on a contiguous float32 array (loops.c.src pairwise_sum, block size 128), so np.mean(float32) is the same.
+float pairwiseSum(const float* a, std::size_t n) {
+  if (n < 8) {
+    float res = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) res += a[i];
+    return res;
+  }
+  if (n <= 128) {
+    float r[8];
+    for (int j = 0; j < 8; ++j) r[j] = a[j];
+    std::size_t i = 8;
+    for (; i < n - (n % 8); i += 8)
+      for (int j = 0; j < 8; ++j) r[j] += a[i + static_cast<std::size_t>(j)];
+    float res = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    for (; i < n; ++i) res += a[i];
+    return res;
+  }
+  std::size_t n2 = n / 2;
+  n2 -= n2 % 8;
+  return pairwiseSum(a, n2) + pairwiseSum(a + n2, n - n2);
+}
+
+// float(np.mean(float32 array)) (n10_verify.py:1148, :1157): float32 pairwise sum divided by the count, in float32.
+double meanF32(const std::vector<float>& v) {
+  return static_cast<double>(pairwiseSum(v.data(), v.size()) / static_cast<float>(v.size()));
+}
+
+// grad_xy (n10_verify.py:513-518): luma of the RGB picture (8 bit) as float32, Gaussian sigma, Sobel (ksize 3) divided by 8.
+struct Grad {
+  cv::Mat gx, gy;
+};
+Grad gradXY(const cv::Mat& rgb, double sigma) {
+  cv::Mat g8, g;
+  cv::cvtColor(rgb, g8, cv::COLOR_RGB2GRAY);
+  g8.convertTo(g, CV_32F);
+  cv::GaussianBlur(g, g, cv::Size(0, 0), sigma);
+  Grad r;
+  cv::Sobel(g, r.gx, CV_32F, 1, 0, limits::kSobelKsize);
+  cv::Sobel(g, r.gy, CV_32F, 0, 1, limits::kSobelKsize);
+  for (cv::Mat* m : {&r.gx, &r.gy})
+    for (int y = 0; y < m->rows; ++y) {
+      float* p = m->ptr<float>(y);
+      for (int x = 0; x < m->cols; ++x) p[x] /= limits::kOcSobelScale;
+    }
+  return r;
+}
+
+// chain_flow (n10_verify.py:521-533): X, Y start at the pixel grid; each step adds the flow of the next pair, read at the
+// current position (first step: as it is), linear interpolation, replicated border.
+void chainFlow(const Frames& frames, const std::vector<int>& seq, const cv::Mat& gridX, const cv::Mat& gridY, cv::Mat& X,
+               cv::Mat& Y) {
+  X = gridX.clone();
+  Y = gridY.clone();
+  for (std::size_t i = 0; i + 1 < seq.size(); ++i) {
+    const cv::Mat F = frames.plateFlow(seq[i], seq[i + 1]);
+    cv::Mat ch[2];
+    cv::split(F, ch);
+    if (i == 0) {
+      cv::add(X, ch[0], X);
+      cv::add(Y, ch[1], Y);
+    } else {
+      cv::Mat dx, dy;
+      cv::remap(ch[0], dx, X, Y, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+      cv::remap(ch[1], dy, X, Y, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+      cv::add(X, dx, X);
+      cv::add(Y, dy, Y);
+    }
+  }
+}
+
+// fb_valid_mask (n10_verify.py:536-548): the map stays inside the picture and the way back (read with constant border
+// kPartEBorderValue) lands within kPartEFbBasePx + kPartEFbFlowFrac x the length of the way there. float32 as numpy; CV_8U 0/1.
+cv::Mat fbValid(const cv::Mat& mapX, const cv::Mat& mapY, const cv::Mat& revX, const cv::Mat& revY, const cv::Mat& gridX,
+                const cv::Mat& gridY) {
+  const int H = gridX.rows, W = gridX.cols;
+  cv::Mat revDx, revDy, rx, ry;
+  cv::subtract(revX, gridX, revDx);
+  cv::subtract(revY, gridY, revDy);
+  const cv::Scalar border = cv::Scalar::all(limits::kPartEBorderValue);
+  cv::remap(revDx, rx, mapX, mapY, cv::INTER_LINEAR, cv::BORDER_CONSTANT, border);
+  cv::remap(revDy, ry, mapX, mapY, cv::INTER_LINEAR, cv::BORDER_CONSTANT, border);
+  cv::Mat out(H, W, CV_8U);
+  for (int y = 0; y < H; ++y) {
+    const float* mx = mapX.ptr<float>(y);
+    const float* my = mapY.ptr<float>(y);
+    const float* gx = gridX.ptr<float>(y);
+    const float* gy = gridY.ptr<float>(y);
+    const float* px = rx.ptr<float>(y);
+    const float* py = ry.ptr<float>(y);
+    unsigned char* o = out.ptr<unsigned char>(y);
+    for (int x = 0; x < W; ++x) {
+      const bool inB = mx[x] >= 0 && mx[x] <= static_cast<float>(W - 1) && my[x] >= 0 && my[x] <= static_cast<float>(H - 1);
+      const float dx = mx[x] - gx[x], dy = my[x] - gy[x];
+      const float fbErr = std::hypot(dx + px[x], dy + py[x]);
+      const float fmag = std::hypot(dx, dy);
+      const float thr = limits::kPartEFbBasePx + limits::kPartEFbFlowFrac * fmag;
+      o[x] = (inB && fbErr <= thr) ? 1 : 0;
+    }
+  }
+  return out;
+}
+
+// active_tile_pixel_mask (n10_verify.py:177-184): the small square of every active tile, cut at the picture edge. CV_8U 0/1.
+cv::Mat tilePixels(const cv::Mat& tiles01, const TileGrid& g, cv::Size canvas) {
+  cv::Mat mask = cv::Mat::zeros(canvas, CV_8U);
+  const int hs = g.small / 2;
+  for (int gy = 0; gy < tiles01.rows; ++gy)
+    for (int gx = 0; gx < tiles01.cols; ++gx) {
+      if (!tiles01.at<unsigned char>(gy, gx)) continue;
+      const int cy = g.ys[static_cast<std::size_t>(gy)], cx = g.xs[static_cast<std::size_t>(gx)];
+      mask(cv::Range(std::max(0, cy - hs), std::min(canvas.height, cy + hs + 1)),
+           cv::Range(std::max(0, cx - hs), std::min(canvas.width, cx + hs + 1))).setTo(cv::Scalar::all(1));
+    }
+  return mask;
+}
+
+// mean over the mask (row-major, as numpy boolean indexing) of hypot(a1 - b1, a2 - b2), float32 (n10_verify.py:1042-1044, :1148).
+bool maskedMean(const cv::Mat& a1, const cv::Mat& a2, const cv::Mat& b1, const cv::Mat& b2, const cv::Mat& mask, double& out) {
+  std::vector<float> v;
+  for (int y = 0; y < mask.rows; ++y) {
+    const unsigned char* m = mask.ptr<unsigned char>(y);
+    const float* pa1 = a1.ptr<float>(y);
+    const float* pa2 = a2.ptr<float>(y);
+    const float* pb1 = b1.ptr<float>(y);
+    const float* pb2 = b2.ptr<float>(y);
+    for (int x = 0; x < mask.cols; ++x)
+      if (m[x]) v.push_back(std::hypot(pa1[x] - pb1[x], pa2[x] - pb2[x]));
+  }
+  if (v.empty()) return false;
+  out = meanF32(v);
+  return true;
+}
+
+// "%.2f" of Python (cand_details writes med_along with :.2f), parsed back: the value p3_final.py:28 compares.
+double roundLag(double v) {
+  const int digits = static_cast<int>(std::lround(-std::log10(limits::kLagRoundingPx)));
+  char buf[400];
+  std::snprintf(buf, sizeof buf, "%.*f", digits, v);
+  return std::strtod(buf, nullptr);
+}
+
+std::string num(double v, int digits) {
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%.*f", digits, v);
+  return buf;
+}
+
+// Everything the second pass knows about one uncertain row.
+struct Plan {
+  int t = -1, posT = -1;
+  int tL = -1, kL = -1, tR = -1, kR = -1;
+  int mi = -1;                 // index into the moving-tiles list
+  std::vector<int> cands;      // ascending, unique files
+  int dL = -1, dR = -1;        // distances in real-row positions
+  bool eApplicable = false;
+};
+
+// Read-only data of Part E, built before any worker starts.
+struct EShared {
+  const Frames* frames = nullptr;
+  const std::vector<int>* real = nullptr;
+  const std::vector<int>* realPos = nullptr;
+  const std::vector<int>* certFile = nullptr;  // file of every certain row, -1 otherwise
+  cv::Mat gridX, gridY;                        // meshgrid of the picture (n10_verify.py:709)
+};
+
+using SideKey = std::tuple<int, int, char, int>;  // (tL, tR, side, step) as the script's side_ref_cache
+
+// get_side_ref (n10_verify.py:1000-1060): how well the neighbour's own AI picture is predicted from the certain row `step`
+// real positions beyond it, over the gap's timing tiles. NaN when unavailable. Pure function of its inputs.
+double sideRef(const EShared& e, char side, int tN, int kN, int step, const cv::Mat& gapPix, const Grad& gN) {
+  const std::vector<int>& real = *e.real;
+  const int posN = (*e.realPos)[static_cast<std::size_t>(tN)];
+  const int posO = side == 'L' ? posN - step : posN + step;
+  if (posO < 0 || posO >= static_cast<int>(real.size())) return kNaN;
+  const int tO = real[static_cast<std::size_t>(posO)];
+  const int kO = (*e.certFile)[static_cast<std::size_t>(tO)];
+  if (kO < 0) return kNaN;  // only a certain row serves as reference
+  (void)kN;
+  std::vector<int> seq;  // from the neighbour outwards
+  if (side == 'L')
+    for (int p = posN; p >= posO; --p) seq.push_back(real[static_cast<std::size_t>(p)]);
+  else
+    for (int p = posN; p <= posO; ++p) seq.push_back(real[static_cast<std::size_t>(p)]);
+  const std::vector<int> back(seq.rbegin(), seq.rend());
+  cv::Mat fx, fy, bx, by;
+  chainFlow(*e.frames, seq, e.gridX, e.gridY, fx, fy);
+  chainFlow(*e.frames, back, e.gridX, e.gridY, bx, by);
+  cv::Mat fb = fbValid(fx, fy, bx, by, e.gridX, e.gridY);
+  cv::Mat pred;
+  cv::remap(e.frames->ai(kO), pred, fx, fy, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+  const Grad gp = gradXY(pred, limits::kPartEGradSigma);
+  cv::bitwise_and(fb, gapPix, fb);
+  double v = kNaN;
+  if (!maskedMean(gN.gx, gN.gy, gp.gx, gp.gy, fb, v)) return kNaN;
+  return v;
+}
+
+}  // namespace
+
+SecondPassResult runSecondPass(const Frames& frames, Tiles& tiles, const FirstPassResult& first, double filesPerRow,
+                               const std::map<int, int>& manual, const std::function<std::string(int)>& rowName, RowPool& pool,
+                               const LookHooks* hooks) {
+  const int n = static_cast<int>(first.rows.size());
+  if (n <= 0) perf::refuse("There are no plate frames.");
+  auto nameOf = [&](int t) { return rowName ? rowName(t) : std::to_string(t); };
+  const int nPictures = frames.pictureCount();
+  if (nPictures <= 0) perf::refuse("There are no AI frames.");
+  const int aiFiles = frames.lastFile(nPictures - 1) + 1;
+  const std::vector<int>& real = frames.realRows();
+  std::vector<int> realPos(static_cast<std::size_t>(n), -1);
+  for (std::size_t i = 0; i < real.size(); ++i) {
+    if (real[i] < 0 || real[i] >= n) perf::refuse("The plate frame lists do not agree.");
+    realPos[static_cast<std::size_t>(real[i])] = static_cast<int>(i);
+  }
+  beginStage(hooks);
+  const StepSpan span{hooks, 0.0, 1.0};
+
+  // Certain rows: first pass Keep with a file (n10_verify.py:111) and manual rows with the user's file (plan M6b). A manual row
+  // on a frozen row is no neighbour (it only goes to the key builder).
+  std::vector<int> certFile(static_cast<std::size_t>(n), -1);
+  std::vector<char> isManual(static_cast<std::size_t>(n), 0);
+  for (int r : real) {
+    const FirstRow& fr = first.rows[static_cast<std::size_t>(r)];
+    if (fr.certain() && fr.file >= 0) certFile[static_cast<std::size_t>(r)] = fr.file;
+  }
+  for (const auto& m : manual) {
+    if (m.first < 0 || m.first >= n) perf::refuse("A manual match names a plate frame that does not exist.");
+    if (m.second < 0 || m.second >= aiFiles)
+      perf::refuse("The manual match on plate " + nameOf(m.first) + " names an AI frame that does not exist.");
+    isManual[static_cast<std::size_t>(m.first)] = 1;
+    certFile[static_cast<std::size_t>(m.first)] = realPos[static_cast<std::size_t>(m.first)] >= 0 ? m.second : -1;
+  }
+
+  // Nearest certain row before and after every row (n10_verify.py:120-121, :132-133).
+  std::vector<int> prevCertain(static_cast<std::size_t>(n), -1), nextCertain(static_cast<std::size_t>(n), -1);
+  for (int r = 0, last = -1; r < n; ++r) {
+    prevCertain[static_cast<std::size_t>(r)] = last;
+    if (certFile[static_cast<std::size_t>(r)] >= 0) last = r;
+  }
+  for (int r = n - 1, next = -1; r >= 0; --r) {
+    nextCertain[static_cast<std::size_t>(r)] = next;
+    if (certFile[static_cast<std::size_t>(r)] >= 0) next = r;
+  }
+
+  // 1. Uncertain rows and their candidates (n10_verify.py:112, :128-151).
+  std::vector<Plan> plans;
+  for (int t : real) {
+    const FirstRow& fr = first.rows[static_cast<std::size_t>(t)];
+    if (certFile[static_cast<std::size_t>(t)] >= 0 || isManual[static_cast<std::size_t>(t)] || fr.action == FirstAction::NoAiFrame)
+      continue;
+    Plan p;
+    p.t = t;
+    p.posT = realPos[static_cast<std::size_t>(t)];
+    p.tL = prevCertain[static_cast<std::size_t>(t)];
+    p.tR = nextCertain[static_cast<std::size_t>(t)];
+    p.kL = p.tL >= 0 ? certFile[static_cast<std::size_t>(p.tL)] : -1;
+    p.kR = p.tR >= 0 ? certFile[static_cast<std::size_t>(p.tR)] : -1;
+    std::set<int> g;
+    if (p.kL >= 0 && p.kR >= 0) {
+      const int gL = frames.groupOfFile(p.kL), gR = frames.groupOfFile(p.kR);
+      for (int q = std::min(gL, gR); q <= std::max(gL, gR); ++q) g.insert(q);
+    } else if (p.kL >= 0) {
+      const int gL = frames.groupOfFile(p.kL);
+      for (int q = gL; q < std::min(nPictures, gL + limits::kOpenSidePictures); ++q) g.insert(q);
+    } else if (p.kR >= 0) {
+      const int gR = frames.groupOfFile(p.kR);
+      for (int q = std::max(0, gR - (limits::kOpenSidePictures - 1)); q <= gR; ++q) g.insert(q);
+    }
+    if (fr.file >= 0) g.insert(frames.groupOfFile(fr.file));
+    for (int q : g) {
+      const int f = frames.firstFile(q);
+      if (!frames.rawFile(f)) p.cands.push_back(f);
+    }
+    if (p.tL >= 0) p.dL = p.posT - realPos[static_cast<std::size_t>(p.tL)];
+    if (p.tR >= 0) p.dR = realPos[static_cast<std::size_t>(p.tR)] - p.posT;
+    plans.push_back(std::move(p));
+  }
+
+  SecondPassResult result;
+  result.rows.assign(static_cast<std::size_t>(n), SecondPassRow());
+
+  // 2. Part A for every uncertain row in one call, Part B and the per-tile test for every (row, candidate) pair in one call.
+  std::vector<TileJob> jobs;
+  jobs.reserve(plans.size());
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    plans[i].mi = static_cast<int>(i);
+    jobs.push_back(TileJob{plans[i].t, plans[i].tL, plans[i].kL, plans[i].tR, plans[i].kR});
+  }
+  std::vector<MovingTiles> moving = tiles.movingTiles(jobs, span.part(0, 3));
+  std::vector<std::pair<int, int>> pairs;
+  std::vector<const MovingTiles*> movingPtrs;
+  std::vector<std::size_t> pairStart(plans.size() + 1, 0);
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    pairStart[i] = pairs.size();
+    for (int k : plans[i].cands) {
+      pairs.push_back(std::make_pair(plans[i].t, k));
+      movingPtrs.push_back(&moving[i]);
+    }
+  }
+  pairStart[plans.size()] = pairs.size();
+  const std::vector<PairCheck> checks = tiles.check(pairs, movingPtrs, span.part(1, 3));
+  pool.poll();
+
+  // 3. Silence, lag and block share per candidate (n10_verify.py:820-925). H of the lag limit is the picture height.
+  const int canvasH = tiles.canvas().height;
+  const double lagPx = limits::kLagMaxPx1080 * limits::pixelScale1080(canvasH);
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    const Plan& p = plans[i];
+    const MovingTiles& mt = moving[i];
+    std::vector<CandidateResult>& out = result.rows[static_cast<std::size_t>(p.t)].candidates;
+    out.assign(p.cands.size(), CandidateResult());
+    for (std::size_t j = 0; j < p.cands.size(); ++j) {
+      const PairCheck& pc = checks[pairStart[i] + j];
+      CandidateResult& cr = out[j];
+      cr.file = p.cands[j];
+      cr.timingTiles = mt.count;
+      cr.blockShare = blockShare(mt, pc);  // p3_final.py:11-12 shares(); 0 without moving tiles
+      // Valid TA tiles: |along| and the share of the local motion, float32 (n10_verify.py:849-851, :913-916).
+      std::vector<float> absAlong, frac;
+      for (int gy = 0; gy < pc.validTa.rows; ++gy)
+        for (int gx = 0; gx < pc.validTa.cols; ++gx)
+          if (pc.validTa.at<unsigned char>(gy, gx)) {
+            absAlong.push_back(std::fabs(pc.alongTa.at<float>(gy, gx)));
+            frac.push_back(pc.fracTa.at<float>(gy, gx));
+          }
+      cr.usableTa = static_cast<int>(absAlong.size());
+      if (!absAlong.empty()) {
+        cr.medAlongPx = static_cast<double>(medianOf(absAlong));
+        cr.medAlongFrac = static_cast<double>(medianOf(frac));
+      }
+      if (cr.timingTiles > 0) {
+        cr.usableShare = static_cast<double>(cr.usableTa) / static_cast<double>(cr.timingTiles);  // :893
+        cr.silence = cr.usableShare < limits::kMinUsableFrac;                                    // :907
+        cr.lag = std::isfinite(cr.medAlongPx) && std::isfinite(cr.medAlongFrac) && cr.medAlongFrac > limits::kLagMaxFrac &&
+                 cr.medAlongPx > lagPx;                                                          // :912-917
+      }
+    }
+  }
+
+  // 4. Part E (n10_verify.py:980-1185).
+  EShared es;
+  es.frames = &frames;
+  es.real = &real;
+  es.realPos = &realPos;
+  es.certFile = &certFile;
+  const cv::Size canvas = tiles.canvas();
+  es.gridX = cv::Mat(canvas, CV_32F);
+  es.gridY = cv::Mat(canvas, CV_32F);
+  for (int y = 0; y < canvas.height; ++y) {
+    float* gx = es.gridX.ptr<float>(y);
+    float* gy = es.gridY.ptr<float>(y);
+    for (int x = 0; x < canvas.width; ++x) {
+      gx[x] = static_cast<float>(x);
+      gy[x] = static_cast<float>(y);
+    }
+  }
+  const TileGrid& grid = tiles.grid();
+
+  // Union of the moving tiles of every uncertain row per gap (n10_verify.py:1000-1008), at tile level (small).
+  std::map<std::pair<int, int>, cv::Mat> gapTiles;
+  for (const Plan& p : plans) {
+    const std::pair<int, int> key(p.tL, p.tR);
+    auto it = gapTiles.find(key);
+    if (it == gapTiles.end())
+      gapTiles.emplace(key, moving[static_cast<std::size_t>(p.mi)].timing.clone());
+    else
+      cv::bitwise_or(it->second, moving[static_cast<std::size_t>(p.mi)].timing, it->second);
+  }
+
+  // Skip rules (n10_verify.py:1075-1083); a skipped row passes with "not applicable".
+  std::vector<std::size_t> appl;  // rows that run Part E and have candidates
+  for (std::size_t i = 0; i < plans.size(); ++i) {
+    Plan& p = plans[i];
+    const bool hasL = p.tL >= 0, hasR = p.tR >= 0;
+    const int gap = hasL && hasR ? p.tR - p.tL : 999;
+    const bool skip = moving[i].count == 0 || (!hasL && !hasR) || (hasL && hasR && gap > limits::kPartEMaxGap) ||
+                      (hasL && !hasR && p.dL > limits::kPartEMaxGap) || (hasR && !hasL && p.dR > limits::kPartEMaxGap);
+    p.eApplicable = !skip;
+    if (!skip && !p.cands.empty()) appl.push_back(i);
+  }
+
+  StepTicker eTicker(span.part(2, 3), static_cast<int>(appl.size()));
+  std::map<int, Grad> gradCache;       // candidate and neighbour gradients, kept while the next batch still needs them
+  std::map<SideKey, double> refCache;  // side references, computed once
+  const std::size_t batchRows = static_cast<std::size_t>(std::max(1, pool.threads()));
+  auto sameGap = [&](const Plan& a, const Plan& b) { return a.tL == b.tL && a.tR == b.tR; };
+  for (std::size_t b = 0; b < appl.size();) {
+    // A batch is whole gaps, at least one worker's worth of rows: peak memory follows the batch, not the shot.
+    std::size_t e = b;
+    while (e < appl.size() && e - b < batchRows) {
+      std::size_t g = e;
+      while (g < appl.size() && sameGap(plans[appl[g]], plans[appl[e]])) ++g;
+      e = g;
+    }
+    // Pixel mask of the gap union (n10_verify.py:1010-1013).
+    std::map<std::pair<int, int>, cv::Mat> gapPix;
+    std::set<int> need;
+    for (std::size_t q = b; q < e; ++q) {
+      const Plan& p = plans[appl[q]];
+      const std::pair<int, int> key(p.tL, p.tR);
+      if (!gapPix.count(key)) gapPix.emplace(key, tilePixels(gapTiles.at(key), grid, canvas));
+      need.insert(p.cands.begin(), p.cands.end());
+      if (p.kL >= 0) need.insert(p.kL);
+      if (p.kR >= 0) need.insert(p.kR);
+    }
+    // Gradients of the files this batch uses (get_a_grad, :991-995); missing ones in one parallelFor, one element each.
+    for (auto it = gradCache.begin(); it != gradCache.end();) it = need.count(it->first) ? std::next(it) : gradCache.erase(it);
+    std::vector<int> missing;
+    for (int f : need)
+      if (!gradCache.count(f)) missing.push_back(f);
+    std::vector<Grad> made(missing.size());
+    pool.parallelFor(static_cast<int>(missing.size()), [&](int i, int) {
+      made[static_cast<std::size_t>(i)] = gradXY(frames.ai(missing[static_cast<std::size_t>(i)]), limits::kPartEGradSigma);
+    });
+    for (std::size_t i = 0; i < missing.size(); ++i) gradCache.emplace(missing[i], std::move(made[i]));
+
+    // Side references not seen yet (:1115-1116 get_side_ref), one parallelFor, one double each.
+    struct RefJob {
+      SideKey key;
+      int tN, kN, step;
+    };
+    std::vector<RefJob> refJobs;
+    std::set<SideKey> queued;
+    for (std::size_t q = b; q < e; ++q) {
+      const Plan& p = plans[appl[q]];
+      if (p.tL >= 0) {
+        const SideKey k(p.tL, p.tR, 'L', p.dL);
+        if (!refCache.count(k) && queued.insert(k).second) refJobs.push_back(RefJob{k, p.tL, p.kL, p.dL});
+      }
+      if (p.tR >= 0) {
+        const SideKey k(p.tL, p.tR, 'R', p.dR);
+        if (!refCache.count(k) && queued.insert(k).second) refJobs.push_back(RefJob{k, p.tR, p.kR, p.dR});
+      }
+    }
+    std::vector<double> refVals(refJobs.size(), kNaN);
+    pool.parallelFor(static_cast<int>(refJobs.size()), [&](int i, int) {
+      const RefJob& rj = refJobs[static_cast<std::size_t>(i)];
+      refVals[static_cast<std::size_t>(i)] = sideRef(es, std::get<2>(rj.key), rj.tN, rj.kN, rj.step,
+                                                     gapPix.at(std::make_pair(std::get<0>(rj.key), std::get<1>(rj.key))),
+                                                     gradCache.at(rj.kN));
+    });
+    for (std::size_t i = 0; i < refJobs.size(); ++i) refCache.emplace(refJobs[i].key, refVals[i]);
+
+    // The rows of the batch side by side; each writes only the candidates of its own row.
+    pool.parallelFor(static_cast<int>(e - b), [&](int i, int) {
+      const Plan& p = plans[appl[b + static_cast<std::size_t>(i)]];
+      std::vector<CandidateResult>& out = result.rows[static_cast<std::size_t>(p.t)].candidates;
+      const bool hasL = p.tL >= 0, hasR = p.tR >= 0;
+      const double refL = hasL ? refCache.at(SideKey(p.tL, p.tR, 'L', p.dL)) : kNaN;
+      const double refR = hasR ? refCache.at(SideKey(p.tL, p.tR, 'R', p.dR)) : kNaN;
+
+      // Broken-side rule (:1095-1108): a side whose reference is more than kPartEBrokenRatio x the other's is skipped.
+      bool leftBroken = false, rightBroken = false;
+      char brokenSide = '-';
+      if (std::isfinite(refL) && std::isfinite(refR)) {
+        if (refL > limits::kPartEBrokenRatio * refR) {
+          leftBroken = true;
+          brokenSide = 'L';
+        } else if (refR > limits::kPartEBrokenRatio * refL) {
+          rightBroken = true;
+          brokenSide = 'R';
+        }
+      }
+      const bool useL = std::isfinite(refL) && !leftBroken;
+      const bool useR = std::isfinite(refR) && !rightBroken;
+
+      // The neighbour's AI picture warped to this row (:1110-1138), its gradient, and the valid mask.
+      Grad gpL, gpR;
+      cv::Mat mL, mR;
+      if (useL) {
+        std::vector<int> seqLt;
+        for (int q = realPos[static_cast<std::size_t>(p.tL)]; q <= p.posT; ++q) seqLt.push_back(real[static_cast<std::size_t>(q)]);
+        const std::vector<int> seqtL(seqLt.rbegin(), seqLt.rend());
+        cv::Mat ax, ay, bx, by;
+        chainFlow(frames, seqtL, es.gridX, es.gridY, ax, ay);
+        chainFlow(frames, seqLt, es.gridX, es.gridY, bx, by);
+        mL = fbValid(ax, ay, bx, by, es.gridX, es.gridY);
+        cv::Mat pred;
+        cv::remap(frames.ai(p.kL), pred, ax, ay, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        gpL = gradXY(pred, limits::kPartEGradSigma);
+      }
+      if (useR) {
+        std::vector<int> seqtR;
+        for (int q = p.posT; q <= realPos[static_cast<std::size_t>(p.tR)]; ++q) seqtR.push_back(real[static_cast<std::size_t>(q)]);
+        const std::vector<int> seqRt(seqtR.rbegin(), seqtR.rend());
+        cv::Mat ax, ay, bx, by;
+        chainFlow(frames, seqtR, es.gridX, es.gridY, ax, ay);
+        chainFlow(frames, seqRt, es.gridX, es.gridY, bx, by);
+        mR = fbValid(ax, ay, bx, by, es.gridX, es.gridY);
+        cv::Mat pred;
+        cv::remap(frames.ai(p.kR), pred, ax, ay, cv::INTER_LINEAR, cv::BORDER_REPLICATE);
+        gpR = gradXY(pred, limits::kPartEGradSigma);
+      }
+      // Evaluation area: the row's own moving tiles AND the valid mask (:1141-1143).
+      const cv::Mat timingPix = tilePixels(moving[static_cast<std::size_t>(p.mi)].timing, grid, canvas);
+      cv::Mat evalL, evalR;
+      bool hasEvalL = false, hasEvalR = false;
+      if (useL) {
+        cv::bitwise_and(timingPix, mL, evalL);
+        hasEvalL = cv::countNonZero(evalL) > 0;
+      }
+      if (useR) {
+        cv::bitwise_and(timingPix, mR, evalR);
+        hasEvalR = cv::countNonZero(evalR) > 0;
+      }
+
+      for (std::size_t j = 0; j < p.cands.size(); ++j) {
+        CandidateResult& cr = out[j];
+        const Grad& gk = gradCache.at(p.cands[j]);
+        struct Side {
+          char name;
+          double score, ref, ratio;
+        };
+        std::vector<Side> active;
+        double ratioL = kNaN, ratioR = kNaN;
+        if (hasEvalL) {
+          double sc = 0;
+          maskedMean(gk.gx, gk.gy, gpL.gx, gpL.gy, evalL, sc);
+          ratioL = sc / std::max(refL, limits::kPartEGuard);
+          active.push_back(Side{'L', sc, refL, ratioL});
+        }
+        if (hasEvalR) {
+          double sc = 0;
+          maskedMean(gk.gx, gk.gy, gpR.gx, gpR.gy, evalR, sc);
+          ratioR = sc / std::max(refR, limits::kPartEGuard);
+          active.push_back(Side{'R', sc, refR, ratioR});
+        }
+        cr.partEBroken = brokenSide;
+        cr.partERatioL = ratioL;
+        cr.partERatioR = ratioR;
+        if (active.empty()) {
+          cr.partE = PartEState::NotApplicable;  // :1156-1162 passes
+        } else {
+          const Side* best = &active[0];
+          bool pass = false;
+          for (const Side& sd : active) {
+            if (sd.ratio < best->ratio) best = &sd;
+            if (sd.score <= limits::kPartERefMult * sd.ref) pass = true;  // :1162
+          }
+          cr.partE = pass ? PartEState::Pass : PartEState::Fail;
+          cr.partESide = best->name;
+          cr.partEScore = best->score;
+          cr.partERef = best->ref;
+          cr.partERatio = best->ratio;
+        }
+      }
+      eTicker.tick();
+    });
+    pool.poll();
+    b = e;
+  }
+  eTicker.finish();
+
+  // 5. The decision (p3_final.py:28-33, :39 is buildKeys): per candidate, then the passing one with the smallest median |along|.
+  const int lagDigits = static_cast<int>(std::lround(-std::log10(limits::kLagRoundingPx)));
+  for (const Plan& p : plans) {
+    SecondPassRow& row = result.rows[static_cast<std::size_t>(p.t)];
+    row.source = RowSource::SecondPass;
+    int win = -1;
+    double winLag = 0;
+    int nPassed = 0;
+    for (std::size_t j = 0; j < row.candidates.size(); ++j) {
+      CandidateResult& c = row.candidates[j];
+      c.passed = !c.silence && !c.lag && c.partE != PartEState::Fail && c.blockShare <= limits::kBlockCut;  // :32
+      if (!c.passed) continue;
+      ++nPassed;
+      // Lag value for ranking (:31): a candidate without a usable median ranks with kNoTimingLag.
+      const double lagValue = roundLag(std::isfinite(c.medAlongPx) ? c.medAlongPx : limits::kNoTimingLag);
+      if (win < 0 || lagValue < winLag) {  // ascending files: a tie keeps the lower file (:33)
+        win = static_cast<int>(j);
+        winLag = lagValue;
+      }
+    }
+    if (win >= 0) row.file = row.candidates[static_cast<std::size_t>(win)].file;
+
+    // Reason text for the report.
+    if (row.candidates.empty()) {
+      row.reason = "no candidate AI frame";
+    } else if (win >= 0) {
+      const CandidateResult& c = row.candidates[static_cast<std::size_t>(win)];
+      row.reason = "AI " + std::to_string(c.file) + " passed";
+      if (c.timingTiles == 0) {
+        row.reason += " (no moving area)";
+      } else {
+        row.reason += " (usable " + num(c.usableShare * 100.0, 0) + "%, lag " + num(c.medAlongPx, lagDigits) + " px, block " +
+                      num(c.blockShare, 2);
+        if (c.partE != PartEState::NotApplicable)
+          row.reason += ", warp " + std::string(1, c.partESide) + " " + num(c.partERatio, 2) + "x";
+        row.reason += ")";
+      }
+      if (nPassed > 1) row.reason += "; " + std::to_string(nPassed) + " passed";
+    } else {
+      row.reason = "no candidate passed [";
+      for (std::size_t j = 0; j < row.candidates.size(); ++j) {
+        const CandidateResult& c = row.candidates[j];
+        std::string why;
+        auto add = [&](const std::string& w) { why += (why.empty() ? "" : " + ") + w; };
+        if (c.silence) add("silence " + num(c.usableShare * 100.0, 0) + "%");
+        if (c.lag) add("lag " + num(c.medAlongPx, lagDigits) + " px");
+        if (c.partE == PartEState::Fail) add("warp " + std::string(1, c.partESide) + " " + num(c.partERatio, 2) + "x");
+        if (c.blockShare > limits::kBlockCut) add("block " + num(c.blockShare, 2));
+        row.reason += (j ? "; " : "") + std::to_string(c.file) + ": " + why;
+      }
+      row.reason += "]";
+    }
+  }
+
+  // 6. Keys (M6): certain rows keep their first-pass file, uncertain rows the winner or none, manual rows the user's file.
+  KeyInput ki;
+  ki.filesPerRow = filesPerRow;
+  ki.rowName = rowName;
+  ki.edge = [&first](int row, int file) { return first.edge(row, file); };
+  ki.rows.assign(static_cast<std::size_t>(n), KeyInput::Row());
+  ki.groupOfFile.resize(static_cast<std::size_t>(aiFiles));
+  ki.rawFile.resize(static_cast<std::size_t>(aiFiles));
+  for (int f = 0; f < aiFiles; ++f) {
+    ki.groupOfFile[static_cast<std::size_t>(f)] = frames.groupOfFile(f);
+    ki.rawFile[static_cast<std::size_t>(f)] = frames.rawFile(f);
+  }
+  for (int t = 0; t < n; ++t) {
+    KeyInput::Row& kr = ki.rows[static_cast<std::size_t>(t)];
+    SecondPassRow& row = result.rows[static_cast<std::size_t>(t)];
+    kr.frozen = frames.frozen(t);
+    if (isManual[static_cast<std::size_t>(t)]) {
+      kr.manual = true;
+      kr.file = manual.at(t);
+      row.source = RowSource::Manual;
+      row.file = kr.file;
+      row.reason = "manual match";
+    } else if (certFile[static_cast<std::size_t>(t)] >= 0) {
+      kr.file = certFile[static_cast<std::size_t>(t)];
+      row.source = RowSource::Certain;
+      row.file = kr.file;
+      row.reason = "kept by the first pass";
+    } else if (row.source == RowSource::SecondPass) {
+      kr.file = row.file;
+    } else {
+      row.source = RowSource::None;
+      row.reason = kr.frozen ? "frozen copy of the frame before" : "no AI frame";
+    }
+  }
+  result.keys = buildKeys(ki);
+  return result;
 }
 
 }  // namespace shiftloom::ma::twopass
