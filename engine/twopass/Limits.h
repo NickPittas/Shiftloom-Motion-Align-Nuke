@@ -369,10 +369,10 @@ inline constexpr float kRefineMotionThr = 12.0f;
 inline constexpr int kRefineMotionDilate = 25;
 // refine.py:12
 inline constexpr int kRefineMinPixels = 800;
-// Gradient blur of the luma and Sobel aperture of the fine-tune. refine.py:7 (default 1.5), refine.py:8 (Sobel 5)
+// Gradient blur of the luma and Sobel aperture of the fine-tune. refine.py:7 (default 1.5), refine.py:8 (Sobel aperture 3: the 5 is the CV_32F depth argument)
 inline constexpr double kRefineGradBlur = 1.5;
 // refine.py:8
-inline constexpr int kRefineSobelKsize = 5;
+inline constexpr int kRefineSobelKsize = 3;
 // Best of the AI frames within +-kRefineAiNeighbours of the frame. refine.py:14, :19
 inline constexpr int kRefineAiNeighbours = 2;
 // Start grid of the search: size in percent, then x and y shifts in pixels. refine.py:22-24

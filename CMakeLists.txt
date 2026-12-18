@@ -60,7 +60,9 @@ add_library(shiftloom_ma_engine STATIC
   engine/twopass/Frames.cpp
   engine/twopass/Oc.cpp
   engine/twopass/Keys.cpp
-  engine/twopass/FirstPass.cpp)
+  engine/twopass/FirstPass.cpp
+  engine/twopass/LineUp.cpp
+  engine/twopass/SecondPass.cpp)
 set_target_properties(shiftloom_ma_engine PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   CXX_VISIBILITY_PRESET hidden
