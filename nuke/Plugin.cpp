@@ -404,6 +404,9 @@ public:
     Enumeration_knob(f, &_maskChannel, maskChannels, "mask_channel", "Mask channel");
     SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Tooltip(f, "Custom Mask only: read the mask's alpha or its luma as the matte.");
+    Bool_knob(f, &_lineUp, "line_up", "Line up by body tracking");
+    SetFlags(f, Knob::STARTLINE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
+    Tooltip(f, "Use when the AI video has a different size, framing or start than the plate. Changes timing only.");
     Bool_knob(f, &_analysisSet, "analysis_set", "Analysis set");
     SetFlags(f, Knob::INVISIBLE | Knob::NO_ANIMATION | Knob::NO_RERENDER);
     Int_knob(f, &_lastExplicit, "analysis_last", "Last explicit analysis");  // saved: the last explicit mode (1..5), 0 = none yet
@@ -563,6 +566,7 @@ public:
     knob("hold_enabled")->visible(faceOrLips);
     knob("hold_frame")->visible(faceOrLips);
     knob("mask_channel")->visible(mode == ma::perf::AnalysisMode::CustomMask);
+    knob("line_up")->enable(mode == ma::perf::AnalysisMode::General || mode == ma::perf::AnalysisMode::CustomMask);
   }
 
   // Maps the beginExecuting snapshot onto the engine settings. Call after matchMask is known. A legacy instance keeps the
@@ -571,6 +575,7 @@ public:
     s.analysisExplicit = _runAnalysis > 0;
     s.analysis = _runAnalysis > 0 ? modeOf(_runAnalysis) : ma::perf::deriveAnalysis(s, s.matchMask);
     s.maskChannel = _runMaskChannel == 1 ? ma::perf::MaskChannel::Luma : ma::perf::MaskChannel::Alpha;
+    s.lineUp = _runLineUp && (s.analysis == ma::perf::AnalysisMode::General || s.analysis == ma::perf::AnalysisMode::CustomMask);
   }
 #endif
 
@@ -629,6 +634,7 @@ public:
         const bool follow = live<bool>("follow_performance");
         _runAnalysis = live<int>("analysis");
         _runMaskChannel = live<int>("mask_channel");
+        _runLineUp = live<bool>("line_up");
         bool sampled = false;
         int engine = 2;  // no engine knob: Warp / blend
 #ifdef SHIFTLOOM_NUKE_REPAIR_RESULTS
@@ -1016,7 +1022,7 @@ private:
                              "engine",
 #endif
                              "follow_performance","priority","hold_enabled","hold_frame",
-                             "analysis","mask_channel","analysis_set"}) {
+                             "analysis","mask_channel","analysis_set","line_up"}) {
       const auto* control=node.knob(name);
       if (!control) throw mn::HostAcquireError("Missing Follow controls.");
       settings.append(control->editVersionHash());
@@ -1496,7 +1502,7 @@ private:
         canvas.mask.push_back(m);
       }
     }
-    if (settings.analysis == ma::perf::AnalysisMode::People)
+    if (settings.analysis == ma::perf::AnalysisMode::People || settings.lineUp)
       req.pose = mn::poseProvision(mn::storageFolder(owner(), false));
     req.expectedOpenCvDir = mn::loadedModuleDirectory();
     const auto ram = shiftloom::fr::availableRam();
@@ -1752,9 +1758,11 @@ private:
   bool _follow=false, _hold=false;
   int _priority=0, _holdFrame=1;
   int _analysisChoice=0, _maskChannel=0;  // knob indices: 0 Use saved settings, 1 General .. 5 Custom Mask; 0 Alpha, 1 Luma
+  bool _lineUp = false;
   bool _analysisSet=false;                // saved knob "analysis_set": true after a deliberate analysis choice
   int _lastExplicit=0;                    // saved knob "analysis_last": last explicit analysis index (1..5), restores the mode when Use saved settings is chosen
   int _runAnalysis=0, _runMaskChannel=0;  // snapshot taken at beginExecuting
+  bool _runLineUp = false;  // snapshot taken at beginExecuting
   mn::FollowCapture _clip;
   ma::perf::Settings _settings;
 #endif

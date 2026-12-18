@@ -443,7 +443,7 @@ class Dock(W.QScrollArea):
             output_row = 4
             if node.knob("analysis"):
                 # Analysis mode (T13e). The legacy follow/priority knobs stay in the script but are not shown.
-                output_row = 5
+                output_row = 6
                 self.analysis = W.QComboBox()
                 self.analysis.addItems(node["analysis"].values())
                 self.analysis.setAccessibleName("Analysis")
@@ -455,13 +455,16 @@ class Dock(W.QScrollArea):
                 selector.addWidget(self.analysis_active)
                 form.addWidget(label("Analysis"), 2, 0)
                 form.addLayout(selector, 2, 1)
+                line_up = self.control("line_up", "Line up by body tracking")
+                if line_up is not None:
+                    form.addWidget(line_up, 3, 1)
                 self.mask_channel = self.control("mask_channel", "Mask channel")
                 if self.mask_channel is not None:
                     self.mask_label = label("Mask channel")
-                    form.addWidget(self.mask_label, 3, 0)
-                    form.addWidget(self.mask_channel, 3, 1)
-                form.addWidget(self.control("hold_enabled", "Hold after"), 4, 0)
-                form.addWidget(self.control("hold_frame", "Target frame"), 4, 1, Qt.AlignLeft)
+                    form.addWidget(self.mask_label, 4, 0)
+                    form.addWidget(self.mask_channel, 4, 1)
+                form.addWidget(self.control("hold_enabled", "Hold after"), 5, 0)
+                form.addWidget(self.control("hold_frame", "Target frame"), 5, 1, Qt.AlignLeft)
             else:
                 follow = self.control("follow_performance", "Follow performance")
                 if follow:
@@ -636,6 +639,8 @@ class Dock(W.QScrollArea):
         for key in ("hold_enabled", "hold_frame"):
             self.controls[key].setVisible(mode in (3, 4))
         self.controls["hold_frame"].setEnabled(bool(n["hold_enabled"].value()))
+        if "line_up" in self.controls:
+            self.controls["line_up"].setEnabled(mode in (1, 5))
 
     def change(self, remove):
         a, b = self.a.value(), self.b.value()
