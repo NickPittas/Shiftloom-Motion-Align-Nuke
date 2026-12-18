@@ -678,6 +678,8 @@ PF_Err paramsSetup(PF_InData* in, PF_OutData* out) {
   std::memset(&def, 0, sizeof def);
   def.param_type = PF_Param_GROUP_END;
   add(def, ma2::kParamPairGroupEnd);
+  // 46: Line up by body tracking, default off. Read by Analyse for General and Custom Mask only.
+  checkbox("Line up by body tracking", ma2::kParamLineUp);
 
   // Custom UI for the drawn Status and Results rows (PF_PUI_CONTROL): Effect Controls window only. The PF_Cmd_EVENT /
   // PF_Event_DRAW handler captures the applied instance identity from the draw, which supervised Analyse uses to identify the effect.
@@ -792,10 +794,12 @@ struct Options {
   A_long analysisChoice = ma2::kAnalysisGeneral, maskChannel = ma2::kMaskAlpha;
   bool analysisExplicit = true;
   AEGP_LayerIDVal maskLayerId = AEGP_LayerIDVal_NONE;
+  bool lineUp = false;  // Line up by body tracking (parameter 46); in effect for General and Custom Mask only (lineUpActive)
 };
 
 Options readOptions(PF_ParamDef* params[]) {
   Options o;
+  o.lineUp = params[ma2::kParamLineUp]->u.bd.value != 0;
   o.detectCuts = params[ma2::kParamDetectCuts]->u.bd.value != 0;
   o.keepWhole = params[ma2::kParamKeepWhole]->u.bd.value != 0;
   o.followPerformance = params[ma2::kParamFollow]->u.bd.value != 0;
@@ -831,6 +835,11 @@ perf::AnalysisMode effectiveMode(const Options& o) {
   if (!o.analysisExplicit) return legacyMode(o.followPerformance, o.priority);
   const A_long m = o.analysisChoice - ma2::kAnalysisGeneral;
   return m < 0 || m > 4 ? perf::AnalysisMode::General : static_cast<perf::AnalysisMode>(m);
+}
+// Line up by body tracking is in effect only for General and Custom Mask (the engine's lineUp setting).
+bool lineUpActive(const Options& o) {
+  const perf::AnalysisMode mode = effectiveMode(o);
+  return o.lineUp && (mode == perf::AnalysisMode::General || mode == perf::AnalysisMode::CustomMask);
 }
 const char* analysisLabel(perf::AnalysisMode m) {
   switch (m) {
@@ -942,6 +951,8 @@ store::Settings settingsOf(const Options& o) {
       s.emplace_back("mask_layer", std::to_string(o.maskLayerId));
     }
   }
+  // Only when on: an off box adds nothing, so results saved before this option stay current.
+  if (lineUpActive(o)) s.emplace_back("lineUp", "1");
   return s;
 }
 
@@ -961,6 +972,7 @@ void applyAnalysisVisibility(SPBasicSuite* basic, AEGP_EffectRefH eff, const Opt
   } rows[] = {
       {ma2::kParamHoldEnable, !faceOrLips}, {ma2::kParamHoldFrame, !faceOrLips},
       {ma2::kParamMaskLayer, !customMask},  {ma2::kParamMaskChannel, !customMask},
+      {ma2::kParamLineUp, !(mode == perf::AnalysisMode::General || customMask)},
   };
   for (const auto& row : rows) {
     AEGP_StreamRefH st = nullptr;
@@ -1120,15 +1132,16 @@ Options drawOptions(PF_InData* in) {
       refuse("the current settings could not be read (host error " + std::to_string(static_cast<int>(e)) + ")");
     gp.n = i + 1;
   }
-  // The Analysis popup and channel are read the same way; the mask layer id comes from its stream in fillMaskLayer.
-  constexpr int kAnalysisCount = 2;
-  const int analysisIndex[kAnalysisCount] = {ma2::kParamAnalysis, ma2::kParamMaskChannel};
+  // The Analysis popup, channel and Line up checkbox are read the same way; the mask layer id comes from its stream in fillMaskLayer.
+  constexpr int kAnalysisCount = 3;
+  const int analysisIndex[kAnalysisCount] = {ma2::kParamAnalysis, ma2::kParamMaskChannel, ma2::kParamLineUp};
   PF_ParamDef adefs[kAnalysisCount];
   std::memset(adefs, 0, sizeof adefs);
   DrawCheckout ga(in, adefs);
   for (int i = 0; i < kAnalysisCount; ++i) {
     if (dock::active) {
-      adefs[i].u.pd.value = dock::number(analysisIndex[i]);
+      if (analysisIndex[i] == ma2::kParamLineUp) adefs[i].u.bd.value = dock::number(analysisIndex[i]) != 0;
+      else adefs[i].u.pd.value = dock::number(analysisIndex[i]);
       continue;
     }
     const PF_Err e = PF_CHECKOUT_PARAM(in, analysisIndex[i], in->current_time, in->time_step, in->time_scale, &adefs[i]);
@@ -1141,6 +1154,7 @@ Options drawOptions(PF_InData* in) {
   for (int i = 0; i < kPairParams; ++i) ptrs[ma2::kParamPairFirst + i] = &pdefs[i];
   ptrs[ma2::kParamAnalysis] = &adefs[0];
   ptrs[ma2::kParamMaskChannel] = &adefs[1];
+  ptrs[ma2::kParamLineUp] = &adefs[2];
   Options o = readOptions(ptrs);
   fillMaskLayer(in, o);
   return o;
@@ -2596,6 +2610,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     refuse("Choose Face or Lips before analysing performance.");
   request.settings.performance.priority = opt.priority == ma2::kPriorityLips ? perf::Priority::Lips : perf::Priority::Face;
   applyAnalysisMode(request.settings, opt);
+  request.settings.lineUp = lineUpActive(opt);
   // C11: the pin Target value is a Target layer native frame; it maps to the FIRST comp tick that shows it. None: the
   // engine's existing refusal text. Hold (param 11) keeps its meaning and maps to the LAST tick showing that frame.
   for (const auto& p : opt.pairs) {
@@ -2627,7 +2642,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   const std::string tools = toolsDirectory();
   if (opt.followPerformance && !tools.empty())
     request.face = perf::appFaceProvision(shiftloom::fr::defaultDataDir().u8string(), tools, folders.scratch.empty()?tempDirectory():folders.scratch);
-  if (analysisMode == perf::AnalysisMode::People && !tools.empty())
+  if ((analysisMode == perf::AnalysisMode::People || lineUpActive(opt)) && !tools.empty())
     request.pose = perf::appPoseProvision(shiftloom::fr::defaultDataDir().u8string(), tools, folders.scratch.empty()?tempDirectory():folders.scratch);
 
   // Reserve the last quarter for independent input verification and the switch. The new modes read no input again

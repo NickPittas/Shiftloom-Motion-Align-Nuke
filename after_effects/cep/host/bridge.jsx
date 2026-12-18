@@ -142,6 +142,8 @@
             state.targets.push([x.id,i+". "+x.name]);if(i===f(1).value)state.target=x.id;
         }
         state.whole=!!f(6).value;
+        // Line up by body tracking: read by name, not index (the Pairs group changes how indexes count). Missing reads false.
+        var lineUp=f.property("Line up by body tracking");state.lineUp=!!(lineUp&&lineUp.value);
         state.hold=!!f(10).value;state.at=f(11).value;
         for(k=0;k<8;k++)if(pairProp(f,3*k).value)state.pins.push([pairProp(f,3*k+1).value,pairProp(f,3*k+2).value]);
         // Analysis readback (T14d). Raw 1 is "Use saved settings": it stays selectable only while the analysis-set flag
@@ -194,6 +196,8 @@
         if(a&&input.target){var idx=targetIndex(l);if(f(1).value!==idx)f(1).setValue(idx);}
         f(a?9:1).setValue(input.engine);f(a?5:7).setValue(+input.cuts);
         if(a)f(6).setValue(+input.whole);
+        // Missing property: write nothing.
+        if(a){var lu=f.property("Line up by body tracking");if(lu)lu.setValue(input.lineUp?1:0);}
         settings(l,f);
     }
     function queue(l,f,id,targetId,mask){

@@ -114,6 +114,8 @@ function visibility() {
   $("engine").disabled = tab === 0 && $("whole").checked;
   $("analysisSaved").hidden = tab !== 0 || mode !== 1;
   $("maskRow").hidden = tab !== 0 || mode !== 6;
+  // Line up by body tracking: General, Custom Mask, or a saved entry that derives General.
+  $("lineUp").disabled = !(mode === 2 || mode === 6 || (mode === 1 && state.savedLabel === "General"));
 }
 function selectTab(index) {
   tab = index;
@@ -212,7 +214,7 @@ function render(data,action) {
       if(data[id]!==undefined)$(id).value=data[id];
     // A plug-in-made Retimer follows the Engine choice; a Retimer added by hand does not.
     $("retimerUses").textContent=data.retimerOwn?"Retimer: "+(["RIFE","GIMM-VFI","BiM-VFI"][data.interp-1]||""):"";
-    for(const id of ["cuts","whole","hold"])$(id).checked=!!data[id];
+    for(const id of ["cuts","whole","hold","lineUp"])$(id).checked=!!data[id];
     $("pins").textContent=(data.pins||[]).map(([a,b])=>a+" → "+b).join("    ·    ")||"No manual matches";
     visibility();
   }
@@ -305,7 +307,7 @@ function invoke(action,time){
   try{
     if(["analyse","apply","generate","extend"].includes(action)){
       input.target=number("target"); input.engine=number("engine");
-      for(const id of ["cuts","whole","hold"])input[id]=$(id).checked;
+      for(const id of ["cuts","whole","hold","lineUp"])input[id]=$(id).checked;
       if(tab===0&&input.hold)input.at=number("at");
       if(tab===0&&["analyse","apply"].includes(action)){
         // Analysis mode and mask picker; the bridge validates them against the live effect.
@@ -362,7 +364,7 @@ document.querySelectorAll("[data-tab]").forEach(el=>el.onclick=()=>{
   selectTab(Number(el.dataset.tab));invoke("inspect");
 });
 // Controls write to the effect as soon as they change: Engine and Interpolator at once, the rest after a short pause.
-const autoApply=["target","analysis","maskLayer","maskChannel","cuts","whole","hold","at"];
+const autoApply=["target","analysis","maskLayer","maskChannel","cuts","whole","hold","lineUp","at"];
 $("controls").onchange=e=>{
   visibility();
   const id=e&&e.target&&e.target.id;

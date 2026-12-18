@@ -48,7 +48,8 @@ enum ParamIndex : int {
   kParamPairGroupStart = 20,  // topic group "Manual matches (Pairs)", starts collapsed
   kParamPairFirst = 21,       // 8 pairs x (enable, Target frame, Source frame), 21..44
   kParamPairGroupEnd = 45,    // end of the Pairs group
-  kParamCount = 46
+  kParamLineUp = 46,          // checkbox, default off: Line up by body tracking (General and Custom Mask only)
+  kParamCount = 47
 };
 
 constexpr int kPairCount = 8;
