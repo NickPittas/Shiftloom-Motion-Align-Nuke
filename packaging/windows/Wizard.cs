@@ -12,6 +12,8 @@ internal sealed class Wizard : Form {
     readonly TextBox logBox = new TextBox();
     readonly List<string> pendingLines = new List<string>();
     readonly object pendingLock = new object();
+    string pendingStep;
+    int pendingPercent;
     readonly System.Windows.Forms.Timer logTimer = new System.Windows.Forms.Timer();
     readonly BackgroundWorker worker = new BackgroundWorker();
     readonly string logPath;
@@ -43,7 +45,7 @@ internal sealed class Wizard : Form {
         target.Text=folder;
         detail.SetBounds(28,181,664,80);
         detail.Text=check?"Check effects, the extension, FFmpeg and the bundled AI runtime.":
-            "Motion Align 2, Frame Repair, Shiftloom Retimer and the Shiftloom extension\n\nClose After Effects first. Setup includes FFmpeg and downloads up to 3.1 GB of AI tools. Allow 15 GB of free space.";
+            "Motion Align 2, Frame Repair, Shiftloom Retimer and the Shiftloom extension\n\nClose After Effects first. Setup includes FFmpeg and downloads up to 7 GB of AI tools. Allow 25 GB of free space.";
         bar.Style=ProgressBarStyle.Blocks;
         bar.Minimum=0;
         bar.Maximum=100;
@@ -80,12 +82,12 @@ internal sealed class Wizard : Form {
         AcceptButton=next;
         CancelButton=close;
         logTimer.Interval=100;
-        logTimer.Tick+=delegate {FlushLog();};
+        logTimer.Tick+=delegate {Flush();};
         logTimer.Start();
         worker.DoWork+=delegate {run();};
         worker.RunWorkerCompleted+=delegate(object sender,RunWorkerCompletedEventArgs e) {
             result=e.Error==null?0:1;
-            FlushLog();
+            Flush();
             if(result==0) {
                 bar.Value=100;
                 pct.Text="100%";
@@ -119,25 +121,28 @@ internal sealed class Wizard : Form {
         string line=(text??"").Replace("\r\n","\n").Replace("\n",Environment.NewLine);
         lock(pendingLock) pendingLines.Add(line);
     }
-    void FlushLog() {
-        string chunk=null;
+    void Flush() {
+        string chunk=null, text;
+        int percent;
         lock(pendingLock) {
+            text=pendingStep;
+            percent=pendingPercent;
+            pendingStep=null;
             if(pendingLines.Count>0) {
                 chunk=String.Join(Environment.NewLine,pendingLines.ToArray())+Environment.NewLine;
                 pendingLines.Clear();
             }
         }
         if(chunk!=null) logBox.AppendText(chunk);
+        if(text==null) return;
+        detail.Text=text;
+        int value=Math.Max(bar.Value,Math.Min(100,percent));
+        bar.Value=value;
+        pct.Text=value+"%";
     }
+    // Keeps only the latest step; the timer shows it, so fast steps cannot flood the window.
     internal void UpdateStep(string text,int percent) {
-        BeginInvoke((Action)delegate {
-            detail.Text=text;
-            if(percent>=0) {
-                int value=Math.Max(bar.Value,Math.Min(100,Math.Max(0,percent)));
-                bar.Value=value;
-                pct.Text=value+"%";
-            }
-        });
+        lock(pendingLock) { pendingStep=text; pendingPercent=Math.Max(pendingPercent,percent); }
     }
     protected override void Dispose(bool disposing) {
         if(disposing) logTimer.Dispose();
