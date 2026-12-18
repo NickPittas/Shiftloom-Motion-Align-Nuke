@@ -59,6 +59,7 @@ add_library(shiftloom_ma_engine STATIC
   engine/Reconstruction.cpp
   engine/twopass/Frames.cpp
   engine/twopass/Oc.cpp
+  engine/twopass/Fft.cpp
   engine/twopass/Keys.cpp
   engine/twopass/FirstPass.cpp
   engine/twopass/LineUp.cpp

@@ -1,8 +1,10 @@
 // Oc.h: window correlation of the MA2 two-pass method on the processor (plan r4 D2, Appendix D9): r10gpu.score() for one
-// window, the FFT replaced by cv::matchTemplate. Each function names its script line in Oc.cpp.
+// window, the correlations done by shared Fourier transforms (Fft.h). Each function names its script line in Oc.cpp.
 #pragma once
 
 #include <opencv2/core.hpp>
+
+#include "engine/twopass/Fft.h"
 
 namespace shiftloom::ma::twopass {
 
@@ -17,7 +19,7 @@ struct OcResult {
 };
 
 // Scores windows of one size, for one thread. The working pictures are kept between calls, so a call allocates nothing
-// outside OpenCV's own functions.
+// outside OpenCV's and the transform library's own functions.
 class OcScorer {
  public:
   // w, N and sig of r10gpu.score(): window side, search radius, Gaussian sigma.
@@ -44,8 +46,10 @@ class OcScorer {
   cv::Mat toCut_, toBlur_, toGx_, toGy_, ax_, ay_, ea_;
   // The mask before and after its 5x5 maximum (w x w), and the kernel of the maximum.
   cv::Mat mask_, maskMax_, maskKernel_;
-  // The correlations ((2N+1) x (2N+1)): C (the x part of dot until C is formed), the y part of dot, and na.
-  cv::Mat c_, dotY_, na_;
+  // The correlations ((2N+1) x (2N+1)): dot (which becomes C once C is formed) and na.
+  cv::Mat c_, na_;
+  // Computes dot and na from the six pictures above.
+  TileCorrelator correlator_;
 };
 
 }  // namespace shiftloom::ma::twopass

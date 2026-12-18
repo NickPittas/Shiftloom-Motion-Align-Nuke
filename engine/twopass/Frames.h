@@ -20,7 +20,7 @@
 
 namespace shiftloom::ma::twopass {
 
-// Thread pool shared by every step. Workers: max(1, min(limits::kRowWorkerLimit, hardware threads / 2)) unless the caller
+// Thread pool shared by every step. Workers: max(1, min(limits::kRowWorkerLimit, hardware threads * 3 / 4)) unless the caller
 // gives a count. The calling thread never runs an item; it waits in steps of about 30 ms and calls the pump between them.
 // While the pool lives OpenCV's own threads are 1; the old count is restored after the workers are joined. The pool must
 // outlive every Frames built on it. `cancel` is called from several threads and must be safe for that.

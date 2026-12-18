@@ -421,8 +421,8 @@ inline constexpr double kLineUpUsableFollow = 0.80;
 inline constexpr double kLineUpUsableSkip = 0.30;
 
 // ---- Speed and live picture (plan D10, D12, D13) ---------------------------------------------------------------------
-// Rows run side by side: min(physical cores, kRowWorkerLimit). plan D13.2
-inline constexpr int kRowWorkerLimit = 16;
+// Rows run side by side: min(3/4 of the hardware threads, kRowWorkerLimit). plan D13.2
+inline constexpr int kRowWorkerLimit = 24;
 // Tracker pool: N = clamp(logical cores / kTrackerCoresPerWorker, kTrackerPoolMin, kTrackerPoolMax). plan D10
 inline constexpr int kTrackerPoolMin = 1;
 // plan D10

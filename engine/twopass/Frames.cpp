@@ -87,7 +87,7 @@ RowPool::RowPool(perf::CancelFn cancel, int threads) : cancel_(std::move(cancel)
   int count = threads;
   if (count <= 0) {
     const unsigned hardware = std::thread::hardware_concurrency();
-    count = std::max(1, std::min(lim::kRowWorkerLimit, static_cast<int>(hardware / 2)));
+    count = std::max(1, std::min(lim::kRowWorkerLimit, static_cast<int>(hardware * 3 / 4)));
   }
   try {
     workers_.reserve(static_cast<std::size_t>(count));

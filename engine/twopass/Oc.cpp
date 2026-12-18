@@ -31,7 +31,7 @@ float parabola(float a, float b, float cc) {
 }  // namespace
 
 OcScorer::OcScorer(int window, int searchRadius, double sigma)
-    : window_(window), searchRadius_(searchRadius), sigma_(sigma) {
+    : window_(window), searchRadius_(searchRadius), sigma_(sigma), correlator_(window, searchRadius) {
   if (window < 1 || searchRadius < 0) {
     perf::refuse("OcScorer: the window needs at least 1 pixel and the search radius at least 0.");
   }
@@ -59,7 +59,6 @@ OcScorer::OcScorer(int window, int searchRadius, double sigma)
   // r10gpu.py:44: the square kernel of the maximum.
   maskKernel_ = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(lim::kOcMaskPool, lim::kOcMaskPool));
   c_.create(side, side, CV_32F);
-  dotY_.create(side, side, CV_32F);
   na_.create(side, side, CV_32F);
 }
 
@@ -97,22 +96,19 @@ OcResult OcScorer::score(const cv::Mat& from, const cv::Mat& to, int cx, int cy)
   to(cv::Rect(cx - hA, cy - hA, sA, sA)).convertTo(toCut_, CV_32F);
   field(toCut_, toBlur_, toGx_, toGy_, ax_, ay_, ea_);
 
-  // r10gpu.py:45-47: the three correlations, (2N+1) x (2N+1) each. dot is the sum of the first two (line 46), na the
-  // energy of `to` under the mask (line 47).
-  cv::matchTemplate(ax_, tx_, c_, cv::TM_CCORR);
-  cv::matchTemplate(ay_, ty_, dotY_, cv::TM_CCORR);
-  cv::matchTemplate(ea_, maskMax_, na_, cv::TM_CCORR);
+  // r10gpu.py:45-47: the correlations, (2N+1) x (2N+1) each. dot is the sum of the x and the y part (line 46), na the
+  // energy of `to` under the mask (line 47). One call, the transforms are shared (Fft.cpp); dot goes into c_.
+  correlator_.run(ax_, ay_, ea_, tx_, ty_, maskMax_, c_, na_);
 
   // r10gpu.py:48: C = dot / sqrt(nt * (na + 0.05 nt)), limited to -1..1; the maximum only removes rounding noise below
-  // zero. C replaces the x part of dot.
+  // zero. C replaces dot.
   const int side = 2 * searchRadius_ + 1;
   const float regularised = lim::kOcRegulariser * nt;
   for (int y = 0; y < side; ++y) {
-    const float* dotY = dotY_.ptr<float>(y);
     const float* na = na_.ptr<float>(y);
     float* c = c_.ptr<float>(y);
     for (int x = 0; x < side; ++x) {
-      const float value = (c[x] + dotY[x]) / std::sqrt(nt * (std::max(na[x], 0.0f) + regularised));
+      const float value = c[x] / std::sqrt(nt * (std::max(na[x], 0.0f) + regularised));
       c[x] = std::min(std::max(value, -1.0f), 1.0f);
     }
   }
