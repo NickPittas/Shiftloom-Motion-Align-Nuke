@@ -41,6 +41,8 @@ set_target_properties(shiftloom_ma_perf PROPERTIES
   VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(shiftloom_ma_perf PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(shiftloom_ma_perf PUBLIC shiftloom_ma_engine Threads::Threads shiftloom_memory shiftloom_bridge)
+# Dispatch.cpp calls the two-pass method (engine/twopass); its headers use OpenCV types. The libraries come through the engine.
+target_include_directories(shiftloom_ma_perf SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
 shiftloom_ma_apply_policy(shiftloom_ma_perf)
 
 # Fractional sampling uses the shared strict RIFE client (included before this file when enabled).

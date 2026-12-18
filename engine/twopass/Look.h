@@ -82,6 +82,9 @@ struct LookHooks {
   std::function<void(double)> progress;
   LookSink* look = nullptr;
   std::atomic<double>* fraction = nullptr;
+  // Number of the running timed step of run(): 0 frames finish, 1 line-up, 2 first pass, 3 check, 4 second pass. run() sets it at
+  // the start of each step (the fraction goes back to 0 there), so the host's pump can map the fraction onto its own progress.
+  std::atomic<int>* stage = nullptr;
 };
 
 // Start of a stage (first pass, check, second pass): the shared fraction goes back to 0. Calling thread.

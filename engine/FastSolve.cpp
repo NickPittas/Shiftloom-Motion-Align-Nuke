@@ -1871,6 +1871,46 @@ FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& sour
   }
 }
 
+FastSolveResult::Status fastShotSpans(const std::uint8_t* targetQ, int targetFrames, const std::uint8_t* sourceQ, int sourceFrames,
+                                      const std::function<bool()>& cancelRequested, std::vector<ShotSpan>& targetShots,
+                                      std::vector<ShotSpan>& sourceShots, std::string& message) {
+  using Status = FastSolveResult::Status;
+  message.clear();
+  if (targetQ == nullptr || sourceQ == nullptr || targetFrames < 1 || sourceFrames < 1) {
+    message = "invalid role input";
+    return Status::InvalidInput;
+  }
+  FastSolveOptions options;
+  options.cancelRequested = cancelRequested;
+  Ctx ctx(options);
+  try {
+    std::vector<double> changeT, changeS;
+    computeChanges(ctx, RoleView{targetQ, targetFrames}, changeT);
+    computeChanges(ctx, RoleView{sourceQ, sourceFrames}, changeS);
+    std::vector<ShotSpan> t = shotsFromChanges(changeT, targetFrames, kShotCut), s = shotsFromChanges(changeS, sourceFrames, kShotCut);
+    if (t.size() != s.size()) {
+      message = "Shot-count mismatch: Target " + std::to_string(t.size()) + " vs Source " + std::to_string(s.size());
+      return Status::Refused;
+    }
+    targetShots = std::move(t);
+    sourceShots = std::move(s);
+    return Status::Ok;
+  } catch (const Aborted&) {
+    if (!ctx.cancelled && !ctx.err.empty()) {
+      message = ctx.err;
+      return Status::Failed;
+    }
+  } catch (const std::bad_alloc&) {
+    message = "out of memory";
+    return Status::Failed;
+  } catch (const std::exception& e) {
+    message = e.what();
+    return Status::Failed;
+  }
+  message = "cancelled";
+  return Status::Cancelled;
+}
+
 
 // ---- host render seam -------------------------------------------------------------------------------------------
 

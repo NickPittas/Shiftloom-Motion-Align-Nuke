@@ -22,6 +22,8 @@ struct Settings {
   AnalysisMode analysis = AnalysisMode::General;
   MaskChannel maskChannel = MaskChannel::Alpha;
   bool analysisExplicit = false;  // false: a loaded legacy instance whose mode is derived, never written back
+  // Record v3 (two-pass method): General and Custom Mask line the AI picture up with the plate on a person (People always does).
+  bool lineUp = false;
 };
 
 // The mode of settings with analysisExplicit == false, from the legacy fields (follow on: priority Face/Lips; follow off:
@@ -38,6 +40,10 @@ struct Recipe {
   Digest fieldDigest[2]{};
   bool flagged = false, guided = false, held = false;
   std::uint8_t tier = 0;  // FastTimingTier numbering
+  // Record v3 only: the retime curve. keyTime is the AI time of this row as a donor-table position (fractions allowed); it is a
+  // Retimer key only when `keyed`.
+  bool keyed = false;
+  double keyTime = 0;
 };
 
 struct Analysis {
@@ -54,7 +60,7 @@ struct Analysis {
   bool sampled = false;
   SamplesData samples;  // valid when sampled
 
-  // Record v2 only (plan R4 C9). recordVersion 1 serialises the v1 bytes unchanged and ignores the fields below.
+  // Record v2 only (plan R4 C9). recordVersion 1 serialises the v1 bytes unchanged and ignores the fields below; 3 adds Settings::lineUp, kept, filled and the keys of the recipes.
   std::uint8_t recordVersion = 1;
   AnalysisCanvas canvas;
   MaskBinding maskBinding;
@@ -63,6 +69,9 @@ struct Analysis {
   std::string timingKeySha256;           // 64 lowercase hex or empty
   std::string poseModelSha256;           // People only
   std::vector<RefineReport> refineReports;  // at most one per shot
+
+  // Record v3 only (two-pass method): rows kept and rows filled in between, summed over the shots.
+  std::uint32_t kept = 0, filled = 0;
 };
 
 // Bounded, whole-frame Follow records for the native Nuke adapter.
@@ -72,10 +81,10 @@ bool parseWholeAnalysis(const std::string& text, Analysis& out, std::string& err
 // Same allocation limits for Nuke's sampled movie records.
 bool parseSampledAnalysis(const std::string& text, Analysis& out, std::string& error);
 
-// Parse of the evaluated-fast payload: a v2 record of a non-Follow mode only (no record size limit).
+// Parse of the evaluated-fast payload: a v2 or v3 record of a non-Follow mode only (no record size limit).
 bool parseFastAnalysis(const std::string& text, Analysis& out, std::string& error);
 
-// Deterministic text; floats and doubles are stored as their bit patterns. recordVersion selects the v1 or v2 layout.
+// Deterministic text; floats and doubles are stored as their bit patterns. recordVersion selects the v1, v2 or v3 layout.
 std::string serializeAnalysis(const Analysis& analysis);
 // Strict parse and structural validation; `out` is untouched on failure.
 bool parseAnalysis(const std::string& text, Analysis& out, std::string& error);

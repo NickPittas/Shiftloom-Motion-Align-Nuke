@@ -11,6 +11,7 @@ namespace {
 
 const char* const kFormat = "shiftloom.motion_alignment.performance v1";
 const char* const kFormat2 = "shiftloom.motion_alignment.performance v2";
+const char* const kFormat3 = "shiftloom.motion_alignment.performance v3";
 constexpr std::size_t kMaxItems = 1u << 20;
 constexpr double kMaxReal = 1e7;                  // v2 canvas, placement and report values
 constexpr std::uint64_t kMaxCanvasPixels = 1u << 28;
@@ -266,8 +267,16 @@ void ioV2(Archive& a, Analysis& v) {
   }
   for (RefineReport& r : v.refineReports) io(a, r, rows);
 }
+// v3: exactly the v2 fields, then the line-up setting, the row counts and one key flag and key time per row.
+void ioV3(Archive& a, Analysis& v) {
+  ioV2(a, v);
+  io(a, v.settings.lineUp), io(a, v.kept), io(a, v.filled);
+  for (Recipe& r : v.recipes) io(a, r.keyed);
+  for (Recipe& r : v.recipes) ioReal(a, r.keyTime);
+}
 void io(Archive& a, Analysis& v) {
-  if (v.recordVersion == 2) ioV2(a, v);
+  if (v.recordVersion == 3) ioV3(a, v);
+  else if (v.recordVersion == 2) ioV2(a, v);
   else ioV1(a, v);
 }
 
@@ -329,9 +338,27 @@ void validateV2(const Analysis& a) {
   }
 }
 
+// Record v3 only: the two-pass result is a plain whole-frame curve with at least one key and rising keys.
+void validateV3(const Analysis& a) {
+  const std::size_t n = a.recipes.size(), m = a.donorFrames.size();
+  if (a.settings.followPerformance || a.sampled || a.settings.performance.sampling != Sampling::Whole) refuse("a v3 record is not a Fast whole-frame record");
+  bool any = false;
+  double last = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const Recipe& r = a.recipes[i];
+    if (r.method != 0) refuse("a v3 recipe is not direct");
+    if (!std::isfinite(r.keyTime) || r.keyTime < 0.0 || r.keyTime > static_cast<double>(m - 1)) refuse("a key time is out of range");
+    if (!r.keyed) continue;
+    if (any && !(r.keyTime > last)) refuse("the key times do not rise");
+    any = true;
+    last = r.keyTime;
+  }
+  if (!any) refuse("a v3 record has no key");
+}
+
 void validate(const Analysis& a) {
   const std::size_t n = a.recipes.size(), m = a.donorFrames.size();
-  const bool v2 = a.recordVersion == 2;
+  const bool v2 = a.recordVersion >= 2;
   if (n == 0 || m == 0) refuse("empty analysis");
   if (!a.targetWidth || !a.targetHeight || !a.sourceWidth || !a.sourceHeight) refuse("bad format");
   for (std::size_t i = 1; i < m; ++i)
@@ -342,6 +369,7 @@ void validate(const Analysis& a) {
     if (r.method > 2 || r.donorIndex[0] >= m || r.donorIndex[1] >= m) refuse("recipe donor out of range");
   }
   if (v2) validateV2(a);
+  if (a.recordVersion == 3) validateV3(a);
   if (!a.settings.followPerformance && !a.sampled) {
     // v1: an unsampled Fast record has no shots; a v2 one may carry them (evaluated restore and per-shot reports).
     if (!a.decisions.empty() || a.sampled || (!v2 && !a.shots.empty())) refuse("unexpected performance data");
@@ -507,8 +535,8 @@ AnalysisMode deriveAnalysis(const Settings& settings, bool maskConnected) {
 
 namespace {
 std::string headerOf(const Analysis& analysis) {
-  if (analysis.recordVersion != 1 && analysis.recordVersion != 2) refuse("unknown analysis record version");
-  return std::string(analysis.recordVersion == 2 ? kFormat2 : kFormat) + "\n";
+  if (analysis.recordVersion < 1 || analysis.recordVersion > 3) refuse("unknown analysis record version");
+  return std::string(analysis.recordVersion == 3 ? kFormat3 : analysis.recordVersion == 2 ? kFormat2 : kFormat) + "\n";
 }
 }  // namespace
 
@@ -534,17 +562,18 @@ enum class Parse : std::uint8_t { Any, Whole, FastOnly };
 
 static bool parseRecord(const std::string& text, Analysis& out, std::string& error, bool bounded, Parse kind = Parse::Any) {
   try {
-    const std::string head1 = std::string(kFormat) + "\n", head2 = std::string(kFormat2) + "\n";
-    const bool v2 = text.compare(0, head2.size(), head2) == 0;
+    const std::string head1 = std::string(kFormat) + "\n", head2 = std::string(kFormat2) + "\n", head3 = std::string(kFormat3) + "\n";
+    const bool v3 = text.compare(0, head3.size(), head3) == 0;
+    const bool v2 = v3 || text.compare(0, head2.size(), head2) == 0;  // v2 or v3: the canvas layout
     if (!v2 && text.compare(0, head1.size(), head1) != 0) refuse("unsupported analysis format");
     if (kind == Parse::FastOnly && !v2) refuse("unsupported analysis format");
     Archive a;
     a.bounded=bounded;
     a.writing = false;
     a.text = text;
-    a.at = v2 ? head2.size() : head1.size();
+    a.at = v3 ? head3.size() : v2 ? head2.size() : head1.size();
     Analysis parsed;
-    parsed.recordVersion = v2 ? 2 : 1;
+    parsed.recordVersion = v3 ? 3 : v2 ? 2 : 1;
     io(a, parsed);
     if (a.at != text.size()) refuse("trailing data");
     if (!v2) {

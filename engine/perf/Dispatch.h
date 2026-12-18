@@ -5,6 +5,7 @@
 // Rendering always uses a saved Analysis (and its own Settings), so pending setting edits keep the active result.
 #pragma once
 
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -35,6 +36,17 @@ struct Request {
   std::function<void()> verifyDirectSource;
   TimingKeyInputs timingKeyInputs;  // host-reread inputs of the v2 timing key (Reuse.h); filled into timingKeySha256
   bool sampleFast = false;  // Adapter opts into fractional sampling outside Follow Performance.
+  // Whether the host's pictures are linear light. The analysis then looks at them through the sRGB curve; without it a plain
+  // 0..1 scale. The hosts set it in a later task.
+  bool linearInput = true;
+};
+
+// One live picture for the host to show: the difference of a plate frame and an AI frame as placed, RGB 8 bit, tightly packed rows
+// (width * height * 3 bytes), at most 480 pixels wide.
+struct LivePicture {
+  std::vector<std::uint8_t> rgb;
+  std::uint32_t width = 0, height = 0;
+  std::int64_t targetFrame = 0, sourceFrame = 0;
 };
 
 struct Hooks {
@@ -52,6 +64,9 @@ struct Hooks {
   // Optional user-visible notices of a successful analysis (People/Custom Mask frames that used General, Automatic using
   // whole Source frames). Invoked synchronously on the analyse() thread just before it returns Ok; texts are final.
   std::function<void(const std::string&)> notice;
+  // Optional live picture while the two-pass method works. Called only on the thread that entered analyse(), never after
+  // analyse() returned; the result is the same without it. An exception of this hook is swallowed.
+  std::function<void(const LivePicture&)> look;
 };
 
 // Per-shot Custom Mask absence (plan R4 C7, corrections D6), shared by the Fast path and the Nuke Warp/blend path.

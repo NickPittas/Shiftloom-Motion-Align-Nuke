@@ -239,6 +239,13 @@ struct FastSolveResult {
 // InvalidInput: bad arguments or fast policy not initialized.
 FastSolveResult fastSolve(const FastRoleInput& target, const FastRoleInput& source, const FastSolveOptions& options);
 
+// The Target and Source shot spans fastSolve measures (mean change between neighbouring 640x360 planes above 20), without
+// solving. Ok; Cancelled; Refused with "Shot-count mismatch: ..." in `message` when the counts differ; Failed. Needs no
+// initialized policy. Both roles need at least one plane.
+FastSolveResult::Status fastShotSpans(const std::uint8_t* targetQ, int targetFrames, const std::uint8_t* sourceQ, int sourceFrames,
+                                      const std::function<bool()>& cancelRequested, std::vector<ShotSpan>& targetShots,
+                                      std::vector<ShotSpan>& sourceShots, std::string& message);
+
 // ---- host render seam: top-down fast fields -> renderDecision's bottom-up host sampling --------------------------------
 //
 // Fast fields are DIS PRESET_MEDIUM calc(targetQ, donorQ) on TOP-DOWN 640x360 Q planes: kFieldFloats floats, interleaved

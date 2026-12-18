@@ -15,6 +15,13 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double secondsSince(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
 
+// Start of timed step `n` (the host's pump reads it with the shared fraction).
+void markStep(const LookHooks* hooks, int n) {
+  if (!hooks) return;
+  if (hooks->stage) hooks->stage->store(n);
+  beginStage(hooks);
+}
+
 std::vector<PersonBox> boxesOf(const perf::TrackedPeople& people) {
   std::vector<PersonBox> out;
   for (const perf::TrackedPerson& p : people) out.push_back(PersonBox{p.x0, p.y0, p.x1, p.y1});
@@ -34,11 +41,13 @@ RunResult run(Frames& frames, const RunInput& in, RowPool& pool, const LookHooks
   const double rowsPerFile = 1.0 / in.filesPerRow;
 
   // a. Every picture is in.
+  markStep(hooks, 0);
   auto t0 = Clock::now();
   frames.finish();
   res.secondsFinish = secondsSince(t0);
 
   // b. Line-up (M7) and the person area (M2b).
+  markStep(hooks, 1);
   t0 = Clock::now();
   LineUpTrack track;
   bool lining = false;
@@ -83,6 +92,7 @@ RunResult run(Frames& frames, const RunInput& in, RowPool& pool, const LookHooks
   res.secondsLineUp = secondsSince(t0);
 
   // d. First pass; with a line-up the joint choice follows before the check.
+  markStep(hooks, 2);
   t0 = Clock::now();
   FirstPassInput fin;
   fin.filesPerRow = in.filesPerRow;
@@ -102,11 +112,13 @@ RunResult run(Frames& frames, const RunInput& in, RowPool& pool, const LookHooks
   res.first = first;
 
   // e. Check of the certain rows, then the second pass and the keys.
+  markStep(hooks, 3);
   t0 = Clock::now();
   Tiles tiles(frames, pool, in.canvas, in.tileArea);
   res.checks = checkCertainRows(tiles, first, in.manual, hooks);
   res.checked = first;
   res.secondsCheck = secondsSince(t0);
+  markStep(hooks, 4);
   t0 = Clock::now();
   res.second = runSecondPass(frames, tiles, first, in.filesPerRow, in.manual, in.rowName, pool, hooks);
   res.secondsSecond = secondsSince(t0);

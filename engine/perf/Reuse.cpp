@@ -102,7 +102,8 @@ std::string timingKey(const Analysis& a, const TimingKeyInputs& in) {
     if (followMode(mode) && s.performance.sampling != Sampling::Whole)
       put(t, "rustGroup", std::string(s.performance.sampling == Sampling::RifeCpu ? "cpu" : "cuda"));
   }
-  put(t, "pose", mode == AnalysisMode::People ? a.poseModelSha256 : std::string());
+  if (s.lineUp) put(t, "lineUp", std::string("1"));  // two-pass records only; older keys keep their text
+  put(t, "pose", mode == AnalysisMode::People || s.lineUp ? a.poseModelSha256 : std::string());
   put(t, "timingRevision", static_cast<std::uint64_t>(a.timingRevision));
   return sha256Hex(t.data(), t.size());
 }
