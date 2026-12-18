@@ -915,7 +915,7 @@
         var c=l.containingComp,fd=c.frameDuration,r=shownRetimer(l),mix=mixProperty(r),src=l.source,main=c.frameRate;
         var st=[l.startTime,l.inPoint,l.outPoint],own=1/src.frameDuration,need=l.outPoint-l.startTime;
         var first=Math.max(0,Math.ceil(l.inPoint/fd-0.000001)),last=Math.ceil(Math.min(l.outPoint,c.duration)/fd-0.000001)-1;
-        var P=[],v=[],rm={},nrm=0,rep=0,fresh=0,i,k,o,x,cc=null,count,g,fx,method=null,adjust=null,n,fps0;
+        var P=[],v=[],rm={},nrm=0,rep=0,fresh=0,i,k,o,x,cc=null,count,g,fx,method=null,adjust=null,n,fps0,lk;
         for(i=first;i<=last;i++){
             o=nativePos(l,r,mix,i,own);P.push(o);
             if(!o.m)fresh++;
@@ -959,7 +959,7 @@
             if(fresh>0){
                 if(!ctx.pm[c.id]){
                     ctx.pm[c.id]=true;
-                    if(!c.frameBlending)for(k=1;k<=c.numLayers;k++)if(c.layer(k).frameBlending)c.layer(k).frameBlendingType=FrameBlendingType.NO_FRAME_BLEND;
+                    if(!c.frameBlending)for(k=1;k<=c.numLayers;k++)if(c.layer(k).frameBlending){lk=c.layer(k).locked;c.layer(k).locked=false;c.layer(k).frameBlendingType=FrameBlendingType.NO_FRAME_BLEND;c.layer(k).locked=lk;}
                     c.frameBlending=true;
                 }
                 l.frameBlendingType=FrameBlendingType.PIXEL_MOTION;

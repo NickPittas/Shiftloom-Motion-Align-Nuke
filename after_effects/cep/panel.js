@@ -230,7 +230,7 @@ function render(data,action) {
   // A failed action's error stays until the next action or a layer change; refresh renders keep it.
   if(data.error&&action!=="inspect")kept=data.error;
   else if(data.layer!==lastLayer)kept="";
-  if(action==="native"&&!data.error)keptNote=data.message;
+  if(action==="native"&&!data.error&&/^(Made |No layers converted)/.test(String(data.message)))keptNote=data.message;
   if(action==="inspect"&&!data.error&&!data.notice&&kept)message(kept,true);
   else if(action==="inspect"&&!data.error&&!data.notice&&keptNote)message(keptNote);
   else message(data.error||data.notice||data.message||"Ready",!!data.error);
