@@ -106,11 +106,8 @@ function measure(then) {
 function visibility() {
   // Analysis (T14d): the saved entry names the mode it uses; the mask controls exist only for Custom Mask.
   const mode = Number($("analysis").value);
-  // Hold applies only in Face or Lips. Use saved settings shows the mode it derives in the Saved label.
-  const faceLips = mode === 1 ? ["Face", "Lips"].includes(state.savedLabel) : mode === 4 || mode === 5;
-  $("holdRow").hidden = tab !== 0 || !faceLips;
-  $("hold").disabled = !faceLips;
-  $("at").disabled = !faceLips || !$("hold").checked;
+  // Hold after frame is hidden in every mode.
+  $("holdRow").hidden = true;
   $("engine").disabled = tab === 0 && $("whole").checked;
   $("analysisSaved").hidden = tab !== 0 || mode !== 1;
   $("maskRow").hidden = tab !== 0 || mode !== 6;
