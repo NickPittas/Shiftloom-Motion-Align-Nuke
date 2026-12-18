@@ -556,10 +556,9 @@
         // On only so that AE lets the layer run past the end of its footage; AE's two default keys keep every frame at its own time.
         if(l.timeRemapEnabled!==on)l.timeRemapEnabled=on;
         l.startTime=from-a*k1;
-        if(l.inPoint>from)l.inPoint=from;
+        // In first, out last: AE moves the out point whenever a script sets the in point.
+        l.inPoint=from;
         l.outPoint=from+Math.max(1,Math.round(len*k1/fd))*fd;
-        // AE moves the out point when the in point is set to the value it already has.
-        if(Math.abs(l.inPoint-from)>1e-6)l.inPoint=from;
         return n;
     }
     // Leaving FPS mode gives the layer its own length back. Applied FPS (parameter 10) above 0 means FPS mode is in use.
@@ -646,9 +645,9 @@
                     var gr=retimerOf(p,false);
                     if(gr&&!gr.enabled)gr.enabled=true;
                 }
-                // The new out point is always later than the layer's current in point, so out first, then in.
+                // In first, out last: AE moves the out point whenever a script sets the in point.
+                p.inPoint=s.f1*fd;
                 p.outPoint=(s.f2+1)*fd;
-                if(Math.abs(p.inPoint-s.f1*fd)>1e-6)p.inPoint=s.f1*fd;  // see conformFPS
                 var a=s.f1-first+1,b=s.f2-first+1;
                 p.name=l.name+" "+(a===b?a:a+"-"+b)+(s.plain?"":" Retimer");
                 // Each later piece goes directly above the original, below the earlier ones.

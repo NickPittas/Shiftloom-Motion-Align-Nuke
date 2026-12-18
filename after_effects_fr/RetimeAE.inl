@@ -374,10 +374,9 @@ function conformFPS(l,used,F){
     // On only so that AE lets the layer run past the end of its footage; AE's two default keys keep every frame at its own time.
     if(l.timeRemapEnabled!==on)l.timeRemapEnabled=on;
     l.startTime=from-a*k1;
-    if(l.inPoint>from)l.inPoint=from;
+    // In first, out last: AE moves the out point whenever a script sets the in point.
+    l.inPoint=from;
     l.outPoint=from+Math.max(1,Math.round(len*k1/fd))*fd;
-    // AE moves the out point when the in point is set to the value it already has.
-    if(Math.abs(l.inPoint-from)>1e-6)l.inPoint=from;
     return n;
 }
 app.beginUndoGroup("Shiftloom FPS");

@@ -34,10 +34,9 @@ function conformFPS(l,used,F){
     // On only so that AE lets the layer run past the end of its footage; AE's two default keys keep every frame at its own time.
     if(l.timeRemapEnabled!==on)l.timeRemapEnabled=on;
     l.startTime=from-a*k1;
-    if(l.inPoint>from)l.inPoint=from;
+    // In first, out last: AE moves the out point whenever a script sets the in point.
+    l.inPoint=from;
     l.outPoint=from+Math.max(1,Math.round(len*k1/fd))*fd;
-    // AE moves the out point when the in point is set to the value it already has.
-    if(Math.abs(l.inPoint-from)>1e-6)l.inPoint=from;
     return n;
 }
 ```
@@ -58,7 +57,7 @@ The first visible picture stays the same and stays at the same place. The caller
 
 **S3 Layers.** The original layer stays, with Motion Align 2, its analysis and its Retimer, switched off (the layer's eye, `enabled=false`; its effects untouched), at the bottom. Above it, in time order, one layer per section:
 - Gap: a copy without Motion Align 2, Retimer and its keys kept, trimmed to the gap's frames.
-- Plain: a copy without Motion Align 2 and without the plug-in-made Retimer, trimmed to the section, with Time Remap: value `(v + 0.5)/rate` at each comp frame time of the section's first and last frame, linear (one key for a one-frame section), `rate` = parameter 4. The half frame keeps AE from landing on a neighbouring frame, and the remap shows one AI frame per comp frame for a 24 fps clip in a 25 fps comp. Order: copy, remove the effects, turn Time Remap on, set the one or two keys, then remove every other key, linear, then out point, then in point.
+- Plain: a copy without Motion Align 2 and without the plug-in-made Retimer, trimmed to the section, with Time Remap: value `(v + 0.5)/rate` at each comp frame time of the section's first and last frame, linear (one key for a one-frame section), `rate` = parameter 4. The half frame keeps AE from landing on a neighbouring frame, and the remap shows one AI frame per comp frame for a 24 fps clip in a 25 fps comp. Order: copy, remove the effects, turn Time Remap on, set the one or two keys, then remove every other key, linear, then in point, then out point.
 - In and out points are whole comp frames: the next section starts exactly where the last one ends. `startTime` is never changed, so other animated properties, masks and effects stay in place.
 - Names: `<layer> 1-10` for plain, `<layer> 11-12 Retimer` for gaps (comp frame numbers from the layer's first visible frame, counted from 1). Frame Blending off on the plain layers.
 - To copy fast: copy the original once, remove Motion Align 2, and make the gap copies from that; make the plain copies from one copy without the Retimer.
