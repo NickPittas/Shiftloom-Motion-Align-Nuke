@@ -22,6 +22,7 @@ add_library(shiftloom_ma_perf STATIC
   engine/perf/Coverage.cpp
   engine/perf/Dispatch.cpp
   engine/perf/Face.cpp
+  engine/perf/FaceArea.cpp
   engine/perf/Follow.cpp
   engine/perf/Images.cpp
   engine/perf/Json.cpp

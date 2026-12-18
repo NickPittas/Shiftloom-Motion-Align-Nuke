@@ -86,6 +86,10 @@ class FaceTracker {
   ~FaceTracker();
   // Queues one picture; its conversion, digest and worker call run on a pool thread. Waits (pump) while the queue is full.
   void submit(const FaceKey& key, std::shared_ptr<const Picture> picture, std::shared_ptr<FaceResult> result);
+  // As submit, for a picture that is already the 8-bit RGB bytes the worker sees (top row first, width * height * 3). The answer
+  // keeps only the faces: its rgb and valid are dropped before it is ready.
+  void submitPlaced(const FaceKey& key, std::vector<std::uint8_t> rgb, std::uint32_t width, std::uint32_t height,
+                    std::shared_ptr<FaceResult> result);
   // Waits for every picture and ends the workers. Throws on failure or cancel.
   void finish();
   // Stops and joins every worker; throws the unconfirmed worker exit if there was one. Safe after any error.

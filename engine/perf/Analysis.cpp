@@ -308,7 +308,9 @@ void validateV2(const Analysis& a) {
   const std::size_t n = a.recipes.size(), m = a.donorFrames.size();
   if (s.analysis > AnalysisMode::CustomMask || s.maskChannel > MaskChannel::Luma) refuse("unknown analysis setting");
   const bool follows = s.analysis == AnalysisMode::Face || s.analysis == AnalysisMode::Lips;
-  if (follows != s.followPerformance) refuse("the analysis mode does not match the Follow setting");
+  // From record version 3 Face and Lips run the two-pass method: explicit, with the flag off. Version 2 had the flag on.
+  if (a.recordVersion >= 3 ? (s.followPerformance || (follows && !s.analysisExplicit)) : follows != s.followPerformance)
+    refuse("the analysis mode does not match the Follow setting");
   if (follows && s.performance.priority != (s.analysis == AnalysisMode::Face ? Priority::Face : Priority::Lips))
     refuse("the analysis mode does not match the Follow priority");
   if (s.analysis == AnalysisMode::CustomMask && !s.matchMask) refuse("Custom Mask needs its mask");

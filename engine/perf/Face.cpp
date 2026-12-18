@@ -228,8 +228,10 @@ class LazyFace {
  public:
   LazyFace(FaceProvision provision, CancelFn cancelled) : provision_(std::move(provision)), cancelled_(std::move(cancelled)) {}
   Measurement measure(const FaceKey& key, const Picture& picture) {
+    return answer(FaceSession::prepare(key, picture));
+  }
+  Measurement answer(Measurement m) {
     checkCancel(cancelled_);
-    Measurement m = FaceSession::prepare(key, picture);
     const std::string kept = sha256Hex(m.rgb.data(), m.rgb.size()) + ":" + std::to_string(m.width) + "x" +
                              std::to_string(m.height) + ":" + kModelSha;
     if (keptFaces().find(kept, m.faces)) return m;
@@ -271,6 +273,21 @@ void FaceTracker::submit(const FaceKey& key, std::shared_ptr<const Picture> pict
   impl_->pool.submit([key, picture = std::move(picture), result = std::move(result)](LazyFace& session) mutable {
     result->measurement = session.measure(key, *picture);
     picture.reset();
+    result->ready.store(true, std::memory_order_release);
+  });
+}
+
+void FaceTracker::submitPlaced(const FaceKey& key, std::vector<std::uint8_t> rgb, std::uint32_t width, std::uint32_t height,
+                               std::shared_ptr<FaceResult> result) {
+  impl_->pool.submit([key, rgb = std::move(rgb), width, height, result = std::move(result)](LazyFace& session) mutable {
+    Measurement m;
+    m.key = key;
+    m.width = width;
+    m.height = height;
+    m.rgb = std::move(rgb);
+    result->measurement = session.answer(std::move(m));
+    std::vector<std::uint8_t>().swap(result->measurement.rgb);
+    std::vector<std::uint8_t>().swap(result->measurement.valid);
     result->ready.store(true, std::memory_order_release);
   });
 }

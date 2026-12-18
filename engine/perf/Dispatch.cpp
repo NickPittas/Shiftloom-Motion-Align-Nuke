@@ -1,6 +1,7 @@
 #include "engine/perf/Follow.h"
 #include "engine/perf/Dispatch.h"
 #include "engine/perf/Face.h"
+#include "engine/perf/FaceArea.h"
 
 #include <algorithm>
 #include <array>
@@ -315,6 +316,8 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       request.settings.analysisExplicit ? request.settings.analysis : deriveAnalysis(request.settings, mask);
   const bool customMask = mode == AnalysisMode::CustomMask;
   const bool people = mode == AnalysisMode::People;
+  const bool lips = mode == AnalysisMode::Lips;
+  const bool faceMode = mode == AnalysisMode::Face || lips;  // the face or mouth area of the plate, plan ma2-face-lips-two-pass r2
   const bool canvasActive = !legacy;
   const bool tracking = people || request.settings.lineUp;  // People always; General and Custom Mask with the line-up option
   const std::vector<std::int64_t> donors = legacyDonors(source).frames;
@@ -359,9 +362,10 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   // Memory: the cache of derived pictures gets the budget, less the half the pose workers may use. No limit = 8 GiB.
   const std::uint64_t budget = request.fastBudgetBytes;
   const bool unlimited = budget == ~std::uint64_t(0);
+  const bool workers = tracking || faceMode;  // pose or face workers share the budget
   const std::uint64_t trackBytes = unlimited ? budget : budget / 2;
-  const std::uint64_t cacheBytes = unlimited ? kDefaultCacheBytes : tracking ? budget - trackBytes : budget;
-  const Shares& shares = tracking ? kTrackedShares : kPlainShares;
+  const std::uint64_t cacheBytes = unlimited ? kDefaultCacheBytes : workers ? budget - trackBytes : budget;
+  const Shares& shares = workers ? kTrackedShares : kPlainShares;
 
   // ---- everything that runs side by side. Declaration order is destruction order backwards: the Frames go before the pool.
   tp::RowPool pool(cancel);
@@ -371,6 +375,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   std::atomic<bool> trackerStop{false};  // also read by the pose sessions
   const CancelFn trackerCancel = [&trackerStop, &cancel]() { return trackerStop.load() || cancel(); };
   std::unique_ptr<PeopleTracker> tracker;
+  std::unique_ptr<FaceTracker> faceTracker;  // Face and Lips: the plate pictures only
   std::unique_ptr<tp::Frames> shared;  // the one Frames of a run without cuts
 
   // Progress: one number that never goes back.
@@ -409,6 +414,10 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
     tracker = std::make_unique<PeopleTracker>(
         static_cast<std::size_t>(trackerCount(trackBytes)),
         [&request](const CancelFn& c) { return openPoseSession(request.pose, c); }, trackerCancel, pump);
+  if (faceMode) {
+    verifyFaceProvision(request.face);  // refused here, before any frame is read
+    faceTracker = std::make_unique<FaceTracker>(request.face, static_cast<std::size_t>(trackerCount(trackBytes)), trackerCancel, pump);
+  }
 
   // ---- the result of the work below
   std::vector<Shot> shots;
@@ -416,6 +425,8 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   std::vector<std::uint8_t> maskAbsent(nT, 0);          // per-row mask-absent flags (C7, D6)
   std::vector<std::string> maskSha(customMask ? nT : 0);  // digest of each present row's post-channel proxy plane
   std::vector<Recipe> recipes(nT);
+  std::vector<std::shared_ptr<FaceResult>> faceResults(faceMode ? nT : 0);  // answers, until their hulls are taken
+  std::vector<AreaHulls> faceHulls(faceMode ? nT : 0);                        // per plate row; empty = no face
   std::uint32_t kept = 0, filled = 0;
 
   const auto work = [&]() {
@@ -433,7 +444,7 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
     }
     // One picture is done: to the tracker (as placed on the canvas), then to the Frames or to the shot search.
     const auto submit = [&](bool ai, std::size_t index, cv::Mat rgb, const Placement& placement, bool formatIsCanvas) {
-      if (tracker) {
+      if (tracker || (faceTracker && !ai)) {
         cv::Mat placed;
         if (isIdentityPlacement(placement) && placement.m.tx == 0.0 && placement.m.ty == 0.0 && formatIsCanvas) {
           placed = rgb;
@@ -445,8 +456,14 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
           broke("the placed picture is not RGB 8 bit");
         if (!placed.isContinuous()) placed = placed.clone();
         const std::int64_t frame = ai ? donors[index] : target.start + static_cast<std::int64_t>(index);
-        tracker->submit(ai ? index : nS + index, ai ? Role::Source : Role::Target, frame, cw, ch,
-                        std::vector<std::uint8_t>(placed.data, placed.data + placed.total() * placed.elemSize()));
+        std::vector<std::uint8_t> bytes(placed.data, placed.data + placed.total() * placed.elemSize());
+        if (tracker)
+          tracker->submit(ai ? index : nS + index, ai ? Role::Source : Role::Target, frame, cw, ch,
+                          faceTracker && !ai ? std::vector<std::uint8_t>(bytes) : std::move(bytes));
+        if (faceTracker && !ai) {
+          faceResults[index] = std::make_shared<FaceResult>();
+          faceTracker->submitPlaced(FaceKey{index, Stream::Target, frame}, std::move(bytes), cw, ch, faceResults[index]);
+        }
       }
       if (shared) {
         if (ai)
@@ -580,6 +597,20 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       cp.rethrow();
     }
 
+    // ---- the face workers finish; the hulls are taken before the shots use them
+    if (faceTracker) {
+      phase = 1;
+      pump();
+      faceTracker->finish();
+      for (std::size_t i = 0; i < nT; ++i) {
+        if (!faceResults[i]->ready.load(std::memory_order_acquire)) broke("the face analysis did not deliver every frame");
+        faceHulls[i] = faceAreaHulls(faceResults[i]->measurement.faces, lips);
+      }
+      std::vector<std::shared_ptr<FaceResult>>().swap(faceResults);
+      cp.tick();
+      cp.rethrow();
+    }
+
     // ---- the shots
     if (cuts) {
       std::vector<ShotSpan> ts, ss;
@@ -672,6 +703,13 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
         in.firstPassArea = [areaOf, begin](int row) { return areaOf(begin + static_cast<std::size_t>(row)); };
         in.tileArea = in.firstPassArea;
       }
+      if (faceMode) {
+        const std::uint32_t begin = shot.targetBegin;
+        in.firstPassArea = [&faceHulls, begin, cw, ch](int row) {
+          return faceAreaPlane(faceHulls[begin + static_cast<std::size_t>(row)], static_cast<int>(cw), static_cast<int>(ch));
+        };
+        in.tileArea = in.firstPassArea;
+      }
       for (const Pin& pin : pins)
         if (pin.row >= shot.targetBegin && pin.row < shot.targetEnd)
           in.manual[static_cast<int>(pin.row - shot.targetBegin)] = static_cast<int>(pin.donor - shot.sourceBegin);
@@ -722,6 +760,15 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
       } catch (...) {
       }
     }
+    if (faceTracker) {
+      trackerStop.store(true);
+      try {
+        faceTracker->finish();
+      } catch (const WorkerExitUnconfirmed&) {
+        throw;
+      } catch (...) {
+      }
+    }
     std::rethrow_exception(original);
   }
 
@@ -737,6 +784,12 @@ void solveFast(const Request& request, Hooks& hooks, Analysis& out, const std::f
   out.recordVersion = 3;
   out.canvas = canvas;
   out.settings.analysis = mode;
+  if (faceMode) {  // the record names Face or Lips explicitly; the Follow flag stays off (it belongs to the old route)
+    out.settings.followPerformance = false;
+    out.settings.analysisExplicit = true;
+    out.settings.performance.priority = lips ? Priority::Lips : Priority::Face;
+    out.settings.performance.holdAfter.reset();
+  }
   out.settings.performance.sampling = Sampling::Whole;
   out.sampled = false;
   out.samples = SamplesData();
@@ -895,18 +948,16 @@ Status analyse(const Request& request, Hooks& hooks, Analysis& out, Failure& fai
     next.sourceHeight = source.formatHeight;
     next.originX = target.originX;
     next.originY = target.originY;
-    // Face and Lips run Follow Performance (P); General, People and Custom Mask run Fast (F). Explicit settings must agree.
+    // Every mode runs the two-pass method. Explicit Face and Lips may carry the Follow flag either way, but their priority must
+    // match; any other explicit mode must not carry it.
     if (request.settings.analysisExplicit) {
       const AnalysisMode mode = request.settings.analysis;
       const bool follows = mode == AnalysisMode::Face || mode == AnalysisMode::Lips;
-      if (follows != request.settings.followPerformance ||
-          (follows && request.settings.performance.priority != (mode == AnalysisMode::Face ? Priority::Face : Priority::Lips)))
+      if (follows ? request.settings.performance.priority != (mode == AnalysisMode::Face ? Priority::Face : Priority::Lips)
+                  : request.settings.followPerformance)
         refuse("the analysis mode does not match the Follow settings");
     }
-    if (request.settings.followPerformance)
-      solvePerformance(request, hooks, next, progress, cp);
-    else
-      solveFast(request, hooks, next, progress, cp);
+    solveFast(request, hooks, next, progress, cp);
     cp.tick();
     cp.rethrow();
     checkCancel(hooks.cancelled);
