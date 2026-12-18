@@ -233,7 +233,7 @@
     // playhead has not moved since the previous stamp call, so scrubbing and playback never change the stamp.
     function range(a,b,out){for(var i=a;i<=b;i++)out.push(i);return out;}
     var maIdx=range(21,44,range(16,19,range(3,11,[1])));maIdx.push("Line up by body tracking");
-    var frIdx=[1,7],rtIdx=range(1,8,[]);
+    var frIdx=[1,7],rtIdx=range(1,11,[]);
     function hashText(h,text){
         for(var i=0;i<text.length;i++)h=(h*31+text.charCodeAt(i))>>>0;
         return h;
@@ -395,7 +395,7 @@
                     if(f(8).value!==iv)f(8).setValue(iv);
                     syncRetimer(l);
                 }else if(action==="apply"||action==="analyse"||action==="generate"){
-                    if(tab===0&&action==="analyse")targetIndex(l);
+                    if(tab===0&&action==="analyse"){targetIndex(l);leaveFPS(l,retimerOf(l,false));}
                     apply(l,f);
                     state.applied=true;state.message="Settings applied";
                     if(action==="generate")queue(l,f,6);
@@ -406,6 +406,8 @@
                     else if(action==="apply"&&tab===0)queue(l,f,10,input.target,wanted(l));
                 }else if(action==="extend"){extend(l);snapshot(l);}
                 else if(action==="export"){
+                    // Create Retimer on either tab rewrites the Retimer's Mode, so FPS mode is left first.
+                    leaveFPS(l,retimerOf(l,false));
                     if(tab===1)exportRepairs(l);
                     else if(state.rows.length)queue(l,f,3);
                     else{
@@ -419,7 +421,7 @@
                         state.message="Retimer added. Edit its Source frame keys or run Analyse for timing.";
                     }
                 }
-                else if(action==="resetKeys"&&tab===0)queue(l,f,11);
+                else if(action==="resetKeys"&&tab===0){leaveFPS(l,retimerOf(l,false));queue(l,f,11);}
                 else if(action==="pin"||action==="unpin"){pin(l,action==="unpin");settings(l,f);}
                 else if(action==="mark"||action==="unmark"){changeMarker(l,action==="unmark");markers(l);}
                 else if(action==="speed"||action==="key")writeTiming(l,action==="speed"?2:3,input.value);
@@ -533,22 +535,55 @@
         state.message="Created "+runs.length+" repair spans.";state.tab=2;readTiming(l,retimerOf(l,false));syncRetimer(l);
     }
     function writeTiming(l,index,value){
-        var r=needRetimer(l),t=l.containingComp.time;
+        var r=needRetimer(l);
+        leaveFPS(l,r);
+        var t=l.containingComp.time;
         if(t<l.inPoint||t>=l.outPoint)throw Error("Move the playhead inside the layer.");
         if(r(index).expressionEnabled)throw Error("Disable the expression first.");
         if(index===3||r(index).numKeys)r(index).setValueAtTime(t,value);
         else r(index).setValue(value);
         r(1).setValue(index-1);readTiming(l,r);
     }
+    // Twin of conformFPS in after_effects_fr/RetimeAE.inl; keep the two word for word.
+    function conformFPS(l,used,F){
+        var c=l.containingComp,fd=c.frameDuration,src=l.source;
+        if(!src||!src.hasVideo||!(src.frameDuration>0)||(src.mainSource&&src.mainSource.isStill))throw Error("FPS needs a video clip.");
+        if(l.stretch!==100)throw Error("Set the layer's Stretch to 100% first.");
+        if(l.timeRemapEnabled&&!(used>0))throw Error("Turn Time Remapping off first.");
+        var n=1/src.frameDuration,k0=used>0?used/n:1,k1=F>0?F/n:1;
+        var from=l.inPoint,a=(from-l.startTime)/k0,len=(l.outPoint-from)/k0,on=Math.abs(k1-1)>1e-9;
+        // On only so that AE lets the layer run past the end of its footage; AE's two default keys keep every frame at its own time.
+        if(l.timeRemapEnabled!==on)l.timeRemapEnabled=on;
+        l.startTime=from-a*k1;
+        if(l.inPoint>from)l.inPoint=from;
+        l.outPoint=from+Math.max(1,Math.round(len*k1/fd))*fd;
+        l.inPoint=from;
+        return n;
+    }
+    // Leaving FPS mode gives the layer its own length back. Applied FPS (parameter 10) above 0 means FPS mode is in use.
+    function leaveFPS(l,r){
+        if(r&&r.numProperties>=10&&r(10).value>0){
+            conformFPS(l,r(10).value,0);
+            r(10).setValue(0);
+        }
+    }
     function setFPS(l){
         var r=needRetimer(l),v=input.value;
-        if(v<0||v>1000)throw Error("Use 0 for comp rate or enter a positive fps up to 1000.");
+        if(v<0||v>1000)throw Error("Use 0 for the clip's own rate or a number up to 1000.");
+        if(r.numProperties<10)throw Error("Update the Retimer effect for the FPS mode.");
         if(r(4).expressionEnabled)throw Error("Disable the rate expression first.");
-        if(r(4).numKeys)r(4).setValueAtTime(l.containingComp.time,v);else r(4).setValue(v);
-        readTiming(l,r);
+        var n=conformFPS(l,r(10).value,v);
+        if(r(4).numKeys)r(4).setValueAtTime(l.containingComp.time,n);else r(4).setValue(n);
+        r(10).setValue(v>0?v:n);
+        r(9).setValue(v);
+        r(1).setValue(4);
+        snapshot(l);readTiming(l,r);
+        if(l.outPoint>l.containingComp.duration+0.000001)state.message+=" · the clip now ends after the comp";
     }
     function setSpan(l){
-        var a=integer(input.left),b=integer(input.right),r=needRetimer(l),fps=r(4).value||l.containingComp.frameRate;
+        var a=integer(input.left),b=integer(input.right),r=needRetimer(l);
+        leaveFPS(l,r);
+        var fps=r(4).value||l.containingComp.frameRate;
         if(l.timeRemapEnabled||l.stretch!==100||a<0||b<=a+1||b>=l.source.duration*fps-0.000001)
             throw Error("Choose two good Source frames surrounding the damage.");
         var t=l.startTime+(a+1)/fps,c=l.containingComp;
@@ -594,9 +629,12 @@
         readTiming(l,r);
     }
     function readTiming(l,r){
-        var mix=mixProperty(r),points=[],mode=r(1).value,p=r(mode===3?5:mode===2?3:2),i,v;
+        var mix=mixProperty(r),points=[],mode=r(1).value,p=r(mode===4?9:mode===3?5:mode===2?3:2),i,v;
+        // The clip's own rate. FPS 0 in the Retimer means this rate.
+        var own=l.source&&l.source.frameDuration>0?1/l.source.frameDuration:0;
         state.left=r(5).value;state.right=r(6).value;
-        state.speed=r(2).value;state.position=r(3).value;state.fps=r(4).value;
+        state.speed=r(2).value;state.position=r(3).value;
+        state.fps=r.numProperties>=10?(r(9).value||own):r(4).value;
         // Plot the evaluated source time, including constant speed with no keys.
         var c=l.containingComp,fd=c.frameDuration,first=Math.max(0,Math.ceil(l.inPoint/fd-0.000001));
         var last=Math.ceil(Math.min(l.outPoint,c.duration)/fd-0.000001)-1;
@@ -606,6 +644,8 @@
             v=p.valueAtTime(t,false);
             var repairing=false,percent=0,automatic=false;
             if(mode===1)v=now*v/100;
+            // FPS mode: the clip plays as if shot at F and shown at its own rate (F 0 = the clip's own rate).
+            if(mode===4)v=now*fps/(r(9).value>0?r(9).value:fps);
             if(mode===3){
                 var frame=Math.floor(now+0.0000001);
                 var end=r(6).valueAtTime(t,false);
@@ -621,7 +661,8 @@
             if(i<last&&i+step>last)i=last-step;
         }
         state.rows=points;state.mode=mode;state.keys=p.numKeys;
-        state.message="Source rate "+(r(4).value||c.frameRate).toFixed(3)+" fps"+(r(4).value?"":" (comp)");
+        if(mode===4)state.message="FPS "+state.fps.toFixed(3)+" · "+(own>0?state.fps/own:1).toFixed(2)+"× length";
+        else state.message="Source rate "+(r(4).value||c.frameRate).toFixed(3)+" fps"+(r(4).value?"":" (comp)");
     }
     function removeKey(l){
         var r=needRetimer(l),p=r(3),t=l.containingComp.time,k=p.numKeys?p.nearestKeyIndex(t):0;

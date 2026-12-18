@@ -225,7 +225,7 @@ function render(data,action) {
     points=markers.map(t=>[t,0,2]).concat(points.map(([t,ok])=>[t,1,ok?0:3]));
   }else if(tab===0){
     $("count").textContent=points.length+" saved · "+points.filter(p=>p[2]===1).length+" interpolated";
-  }else $("count").textContent=data.mode?["Speed","Source frame","Repair spans"][data.mode-1]+" · "+data.keys+" keys":"";
+  }else $("count").textContent=data.mode?["Speed","Source frame","Repair spans","FPS"][data.mode-1]+" · "+data.keys+" keys":"";
   draw();
   $("sample").textContent="Select a footage layer with a Shiftloom effect";
   sample(data.time,false);
