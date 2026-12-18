@@ -3,20 +3,19 @@
 // transformed once, the two parts of dot are added in the frequency domain and two inverse transforms give dot and na.
 #pragma once
 
-#include <complex>
-#include <cstddef>
-#include <vector>
+#include <memory>
 
 #include <opencv2/core.hpp>
 
 namespace shiftloom::ma::twopass {
 
-// Correlates the pictures of one window size, for one thread. All buffers are made by the constructor; run() allocates
-// nothing in this code (the transform library keeps its own plans).
+// Correlates the pictures of one window size, for one thread. Plans and buffers are made once by the constructor. Eight rows or
+// columns are transformed side by side in one AVX register.
 class TileCorrelator {
  public:
   // window: side w of the template pictures. searchRadius: N, so the outputs have side 2N+1.
   TileCorrelator(int window, int searchRadius);
+  ~TileCorrelator();
   TileCorrelator(const TileCorrelator&) = delete;
   TileCorrelator& operator=(const TileCorrelator&) = delete;
 
@@ -29,28 +28,8 @@ class TileCorrelator {
            cv::Mat& dot, cv::Mat& na);
 
  private:
-  using Complex = std::complex<float>;
-
-  // Real-to-complex transform of `picture` zero-padded to length x length, into `spectrum` (length x (length/2+1)).
-  void forward(const cv::Mat& picture, std::vector<Complex>& spectrum);
-  // Inverse of a spectrum, scaled; the first `outSide` rows and columns of the result go to `out`.
-  void inverse(std::vector<Complex>& spectrum, cv::Mat& out);
-
-  const int window_;
-  const int wide_;     // w + 2N, side of the pictures a*
-  const int side_;     // 2N + 1, side of the outputs
-  int length_ = 0;     // transform length L: the next size >= w + 2N that the transform library does fast
-  int columns_ = 0;    // L / 2 + 1, columns of a spectrum of a real picture
-
-  std::vector<float> padded_;     // one zero-padded picture, L x L reals
-  std::vector<float> result_;     // one inverse result, L x L reals
-  // Spectra of ax, ay, ea, tx, ty, m, in this order, then the two products that become dot and na.
-  std::vector<Complex> spectra_[6];
-  std::vector<Complex> dotSpectrum_, naSpectrum_;
-
-  // Shape of a whole spectrum and the byte strides of a real and of a complex picture, for the transform library (built once).
-  std::vector<std::size_t> fullShape_;
-  std::vector<std::ptrdiff_t> realStride_, complexStride_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace shiftloom::ma::twopass

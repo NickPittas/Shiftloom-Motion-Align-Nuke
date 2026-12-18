@@ -125,7 +125,11 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define SHIFTLOOM_MSVC_SSE
 #endif
 #ifdef SHIFTLOOM_MSVC_SSE
+#ifdef __AVX__
+#include <immintrin.h>
+#else
 #include <emmintrin.h>
+#endif
 #endif
 
 namespace POCKETFFT_NAMESPACE {
@@ -174,7 +178,11 @@ template<typename T> struct VLEN { static constexpr size_t val=1; };
 #ifndef POCKETFFT_NO_VECTORS
 #if defined(SHIFTLOOM_MSVC_SSE)
 // SHIFTLOOM: float only; double stays scalar (VLEN 1).
+#ifdef __AVX__
+template<> struct VLEN<float> { static constexpr size_t val=8; };
+#else
 template<> struct VLEN<float> { static constexpr size_t val=4; };
+#endif
 #elif (defined(__AVX512F__))
 template<> struct VLEN<float> { static constexpr size_t val=16; };
 template<> struct VLEN<double> { static constexpr size_t val=8; };
@@ -3251,6 +3259,33 @@ template<typename T> struct VTYPE {};
 template <typename T> using vtype_t = typename VTYPE<T>::type;
 
 #if defined(SHIFTLOOM_MSVC_SSE)
+#ifdef __AVX__
+// SHIFTLOOM: eight floats in one AVX register, with the operators and the element access the library uses on vtype_t.
+struct shiftloom_v8f
+  {
+  __m256 v;
+  shiftloom_v8f() = default;
+  explicit shiftloom_v8f(float x) : v(_mm256_set1_ps(x)) {}
+  explicit shiftloom_v8f(__m256 x) : v(x) {}
+  float &operator[](size_t j) { return reinterpret_cast<float *>(&v)[j]; }
+  const float &operator[](size_t j) const { return reinterpret_cast<const float *>(&v)[j]; }
+  shiftloom_v8f operator-() const { return shiftloom_v8f(_mm256_sub_ps(_mm256_setzero_ps(), v)); }
+  shiftloom_v8f &operator+=(const shiftloom_v8f &o) { v=_mm256_add_ps(v, o.v); return *this; }
+  shiftloom_v8f &operator-=(const shiftloom_v8f &o) { v=_mm256_sub_ps(v, o.v); return *this; }
+  shiftloom_v8f &operator*=(const shiftloom_v8f &o) { v=_mm256_mul_ps(v, o.v); return *this; }
+  shiftloom_v8f &operator*=(float f) { v=_mm256_mul_ps(v, _mm256_set1_ps(f)); return *this; }
+  friend shiftloom_v8f operator+(const shiftloom_v8f &a, const shiftloom_v8f &b) { return shiftloom_v8f(_mm256_add_ps(a.v, b.v)); }
+  friend shiftloom_v8f operator-(const shiftloom_v8f &a, const shiftloom_v8f &b) { return shiftloom_v8f(_mm256_sub_ps(a.v, b.v)); }
+  friend shiftloom_v8f operator*(const shiftloom_v8f &a, const shiftloom_v8f &b) { return shiftloom_v8f(_mm256_mul_ps(a.v, b.v)); }
+  friend shiftloom_v8f operator*(const shiftloom_v8f &a, float f) { return shiftloom_v8f(_mm256_mul_ps(a.v, _mm256_set1_ps(f))); }
+  friend shiftloom_v8f operator*(float f, const shiftloom_v8f &a) { return shiftloom_v8f(_mm256_mul_ps(_mm256_set1_ps(f), a.v)); }
+  friend shiftloom_v8f operator+(const shiftloom_v8f &a, float f) { return shiftloom_v8f(_mm256_add_ps(a.v, _mm256_set1_ps(f))); }
+  friend shiftloom_v8f operator+(float f, const shiftloom_v8f &a) { return shiftloom_v8f(_mm256_add_ps(_mm256_set1_ps(f), a.v)); }
+  friend shiftloom_v8f operator-(const shiftloom_v8f &a, float f) { return shiftloom_v8f(_mm256_sub_ps(a.v, _mm256_set1_ps(f))); }
+  friend shiftloom_v8f operator-(float f, const shiftloom_v8f &a) { return shiftloom_v8f(_mm256_sub_ps(_mm256_set1_ps(f), a.v)); }
+  };
+using shiftloom_vf = shiftloom_v8f;
+#else
 // SHIFTLOOM: four floats in one SSE register, with the operators and the element access the library uses on vtype_t.
 struct shiftloom_v4f
   {
@@ -3275,9 +3310,11 @@ struct shiftloom_v4f
   friend shiftloom_v4f operator-(const shiftloom_v4f &a, float f) { return shiftloom_v4f(_mm_sub_ps(a.v, _mm_set1_ps(f))); }
   friend shiftloom_v4f operator-(float f, const shiftloom_v4f &a) { return shiftloom_v4f(_mm_sub_ps(_mm_set1_ps(f), a.v)); }
   };
+using shiftloom_vf = shiftloom_v4f;
+#endif
 template<> struct VTYPE<float>
   {
-  using type = shiftloom_v4f;
+  using type = shiftloom_vf;
   };
 template<> struct VTYPE<double> { using type = double; };
 template<> struct VTYPE<long double> { using type = long double; };

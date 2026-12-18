@@ -15,6 +15,19 @@
 #include <unistd.h>
 #endif
 
+// The SHA instructions of x86-64 processors, chosen at run time. Same digest, several times faster than the portable rounds.
+#if defined(_M_X64) && defined(_MSC_VER)
+#define SHIFTLOOM_SHA_NI
+#define SHIFTLOOM_SHA_TARGET
+#include <immintrin.h>
+#include <intrin.h>
+#elif defined(__x86_64__) && defined(__GNUC__)
+#define SHIFTLOOM_SHA_NI
+#define SHIFTLOOM_SHA_TARGET __attribute__((target("sha,sse4.1,ssse3")))
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
+
 namespace shiftloom::ma {
 namespace {
 
@@ -29,6 +42,62 @@ constexpr std::uint32_t kK[64] = {
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
 
 inline std::uint32_t rotr(std::uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+#ifdef SHIFTLOOM_SHA_NI
+bool haveShaInstructions() {
+  static const bool have = [] {
+    unsigned leaf1c = 0, leaf7b = 0;
+#if defined(_MSC_VER)
+    int r[4];
+    __cpuid(r, 0);
+    if (r[0] < 7) return false;
+    __cpuid(r, 1);
+    leaf1c = static_cast<unsigned>(r[2]);
+    __cpuidex(r, 7, 0);
+    leaf7b = static_cast<unsigned>(r[1]);
+#else
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+    leaf1c = c;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
+    leaf7b = b;
+#endif
+    return (leaf1c >> 9 & 1u) && (leaf1c >> 19 & 1u) && (leaf7b >> 29 & 1u);  // SSSE3, SSE4.1, SHA
+  }();
+  return have;
+}
+
+SHIFTLOOM_SHA_TARGET void shaBlocks(std::uint32_t* h, const std::uint8_t* p, std::size_t count) {
+  const __m128i bytes = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
+  // The instructions keep the state as ABEF and CDGH.
+  __m128i low = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h)), 0xB1);       // CDAB
+  __m128i high = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(h + 4)), 0x1B);  // EFGH
+  __m128i abef = _mm_alignr_epi8(low, high, 8), cdgh = _mm_blend_epi16(high, low, 0xF0);
+  for (; count > 0; --count, p += 64) {
+    const __m128i abefIn = abef, cdghIn = cdgh;
+    __m128i w[4];
+    for (int i = 0; i < 16; ++i) {  // four rounds each
+      __m128i& now = w[i & 3];
+      if (i < 4) {
+        now = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16 * i)), bytes);
+      } else {
+        const __m128i last = w[(i + 3) & 3];
+        now = _mm_sha256msg2_epu32(
+            _mm_add_epi32(_mm_sha256msg1_epu32(now, w[(i + 1) & 3]), _mm_alignr_epi8(last, w[(i + 2) & 3], 4)), last);
+      }
+      const __m128i k = _mm_add_epi32(now, _mm_loadu_si128(reinterpret_cast<const __m128i*>(kK + 4 * i)));
+      cdgh = _mm_sha256rnds2_epu32(cdgh, abef, k);
+      abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(k, 0x0E));
+    }
+    abef = _mm_add_epi32(abef, abefIn);
+    cdgh = _mm_add_epi32(cdgh, cdghIn);
+  }
+  low = _mm_shuffle_epi32(abef, 0x1B);   // FEBA
+  high = _mm_shuffle_epi32(cdgh, 0xB1);  // DCHG
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(h), _mm_blend_epi16(low, high, 0xF0));
+  _mm_storeu_si128(reinterpret_cast<__m128i*>(h + 4), _mm_alignr_epi8(high, low, 8));
+}
+#endif
 
 // Canonical record writer: fixed widths, little-endian.
 template <class Sink>
@@ -128,6 +197,16 @@ void Sha256::block(const std::uint8_t* p) {
   h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d; h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
 }
 
+void Sha256::blocks(const std::uint8_t* p, std::size_t count) {
+#ifdef SHIFTLOOM_SHA_NI
+  if (haveShaInstructions()) {
+    shaBlocks(h_, p, count);
+    return;
+  }
+#endif
+  for (; count > 0; --count, p += 64) block(p);
+}
+
 void Sha256::update(const void* data, std::size_t size) {
   const auto* p = static_cast<const std::uint8_t*>(data);
   total_ += size;
@@ -135,9 +214,14 @@ void Sha256::update(const void* data, std::size_t size) {
     std::size_t take = std::min<std::size_t>(64 - fill_, size);
     std::memcpy(buf_ + fill_, p, take);
     fill_ += take; p += take; size -= take;
-    if (fill_ == 64) { block(buf_); fill_ = 0; }
+    if (fill_ == 64) { blocks(buf_, 1); fill_ = 0; }
   }
-  while (size >= 64) { block(p); p += 64; size -= 64; }
+  if (size >= 64) {
+    const std::size_t whole = size / 64;
+    blocks(p, whole);
+    p += whole * 64;
+    size -= whole * 64;
+  }
   if (size != 0) { std::memcpy(buf_, p, size); fill_ = size; }
 }
 

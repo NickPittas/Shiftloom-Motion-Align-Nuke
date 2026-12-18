@@ -31,6 +31,7 @@ public:
   Digest finish();
 
 private:
+  void blocks(const std::uint8_t* chunk, std::size_t count);  // count blocks of 64 bytes
   void block(const std::uint8_t* chunk);
   std::uint32_t h_[8];
   std::uint8_t buf_[64];

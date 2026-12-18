@@ -32,6 +32,7 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <emmintrin.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1726,28 +1727,29 @@ void worldToPicture(AEGP_WorldType type, const void* base, std::int64_t rowbytes
   out.originY = 0;
   out.alpha = perf::Alpha::Premultiplied;
   out.rgba.assign(static_cast<std::size_t>(w) * h * 4, 0.0f);
+  // One pixel is four lanes: ARGB in the host, RGBA here (SSE2, part of every x64 processor).
+  const __m128i zero = _mm_setzero_si128();
+  const __m128 white8 = _mm_set1_ps(255.0f), white16 = _mm_set1_ps(32768.0f);
   for (std::uint32_t y = 0; y < h; ++y) {
     const std::uint8_t* row = static_cast<const std::uint8_t*>(base) + static_cast<std::ptrdiff_t>(y) * rowbytes;
-    for (std::uint32_t x = 0; x < w; ++x) {
-      float* o = &out.rgba[(static_cast<std::size_t>(y) * w + x) * 4];
-      if (type == AEGP_WorldType_8) {
-        const PF_Pixel8* p = reinterpret_cast<const PF_Pixel8*>(row) + x;
-        o[0] = p->red / 255.0f;
-        o[1] = p->green / 255.0f;
-        o[2] = p->blue / 255.0f;
-        o[3] = p->alpha / 255.0f;
-      } else if (type == AEGP_WorldType_16) {
-        const PF_Pixel16* p = reinterpret_cast<const PF_Pixel16*>(row) + x;
-        o[0] = p->red / 32768.0f;
-        o[1] = p->green / 32768.0f;
-        o[2] = p->blue / 32768.0f;
-        o[3] = p->alpha / 32768.0f;
-      } else {
-        const PF_PixelFloat* p = reinterpret_cast<const PF_PixelFloat*>(row) + x;
-        o[0] = p->red;
-        o[1] = p->green;
-        o[2] = p->blue;
-        o[3] = p->alpha;
+    float* o = out.rgba.data() + static_cast<std::size_t>(y) * w * 4;
+    if (type == AEGP_WorldType_8) {
+      for (std::uint32_t x = 0; x < w; ++x, o += 4) {
+        int argb;
+        std::memcpy(&argb, row + static_cast<std::size_t>(x) * 4, 4);
+        const __m128i v = _mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128(argb), zero), zero);
+        _mm_storeu_ps(o, _mm_div_ps(_mm_cvtepi32_ps(_mm_shuffle_epi32(v, _MM_SHUFFLE(0, 3, 2, 1))), white8));
+      }
+    } else if (type == AEGP_WorldType_16) {
+      for (std::uint32_t x = 0; x < w; ++x, o += 4) {
+        const __m128i v = _mm_unpacklo_epi16(
+            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + static_cast<std::size_t>(x) * 8)), zero);
+        _mm_storeu_ps(o, _mm_div_ps(_mm_cvtepi32_ps(_mm_shuffle_epi32(v, _MM_SHUFFLE(0, 3, 2, 1))), white16));
+      }
+    } else {
+      for (std::uint32_t x = 0; x < w; ++x, o += 4) {
+        const __m128 v = _mm_loadu_ps(reinterpret_cast<const float*>(row + static_cast<std::size_t>(x) * 16));
+        _mm_storeu_ps(o, _mm_shuffle_ps(v, v, _MM_SHUFFLE(0, 3, 2, 1)));
       }
     }
   }

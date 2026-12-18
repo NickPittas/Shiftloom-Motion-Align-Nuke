@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include <immintrin.h>
+
 #include <opencv2/imgproc.hpp>
 
 #include "engine/perf/Common.h"
@@ -162,7 +164,22 @@ void OcScorer::field(const cv::Mat& cut, cv::Mat& blur, cv::Mat& gx, cv::Mat& gy
     float* pux = ux.ptr<float>(y);
     float* puy = uy.ptr<float>(y);
     float* pen = en.ptr<float>(y);
-    for (int x = 0; x < ux.cols; ++x) {
+    int x = 0;
+    // Eight pixels at a time, the same operations as the loop below.
+    for (; x + 8 <= ux.cols; x += 8) {
+      const __m256 gxx = _mm256_loadu_ps(pgx + x), gyy = _mm256_loadu_ps(pgy + x);
+      const __m256 gxx2 = _mm256_mul_ps(gxx, gxx), gyy2 = _mm256_mul_ps(gyy, gyy);
+      const __m256 m2 = _mm256_add_ps(gxx2, gyy2);
+      const __m256 m = _mm256_sqrt_ps(m2);
+      const __m256 weight = _mm256_div_ps(m, _mm256_add_ps(m, _mm256_set1_ps(lim::kOcEps)));
+      const __m256 inv = _mm256_div_ps(weight, _mm256_max_ps(m2, _mm256_set1_ps(guard)));
+      const __m256 a = _mm256_mul_ps(_mm256_sub_ps(gxx2, gyy2), inv);
+      const __m256 b = _mm256_mul_ps(_mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(2.0f), gxx), gyy), inv);
+      _mm256_storeu_ps(pux + x, a);
+      _mm256_storeu_ps(puy + x, b);
+      _mm256_storeu_ps(pen + x, _mm256_add_ps(_mm256_mul_ps(a, a), _mm256_mul_ps(b, b)));
+    }
+    for (; x < ux.cols; ++x) {
       const float gxx = pgx[x], gyy = pgy[x];
       const float gxx2 = gxx * gxx, gyy2 = gyy * gyy;
       const float m2 = gxx2 + gyy2;

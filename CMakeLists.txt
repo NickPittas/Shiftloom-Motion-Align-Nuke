@@ -74,6 +74,13 @@ target_include_directories(shiftloom_ma_engine SYSTEM PRIVATE ${OpenCV_INCLUDE_D
 target_link_libraries(shiftloom_ma_engine PRIVATE ${OpenCV_LIBS} ${CMAKE_DL_LIBS})
 target_link_libraries(shiftloom_ma_engine PRIVATE Threads::Threads)
 shiftloom_ma_apply_policy(shiftloom_ma_engine)
+# The tile correlation (plan r4 D2) is most of the analysis time. Its two files use 8-float registers. Every lane does the
+# same single operations as before, without contraction, so the scores do not change.
+if(MSVC)
+  set_source_files_properties(engine/twopass/Fft.cpp engine/twopass/Oc.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise;/arch:AVX")
+else()
+  set_source_files_properties(engine/twopass/Fft.cpp engine/twopass/Oc.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
+endif()
 
 if(SHIFTLOOM_MA_BUILD_CLI)
   add_executable(shiftloom_motion_align
