@@ -61,6 +61,7 @@ typedef unsigned short DRAWBOT_UTF16Char;
 #include "engine/perf/Analysis.h"
 #include "engine/perf/Coverage.h"
 #include "engine/perf/Dispatch.h"
+#include "engine/perf/LiveFile.h"
 #include "engine/Proxy.h"
 #include "engine/perf/Canvas.h"
 #include "engine/perf/Face.h"
@@ -2302,6 +2303,8 @@ struct AnalyseOutcome {
   bool uncertain = false;
   std::string notice;  // engine notices of a successful analysis (Hooks.notice), shown to the user
   std::string timingKey;  // first 12 hex digits of the timing key; empty when the record has none
+  bool keys = false;      // a version 3 (two-pass) record: the message is the kept/filled counts
+  std::uint32_t kept = 0, filled = 0;
 };
 
 // The AE effect instance name that marks the Retimer the plug-ins made (D1). A Retimer the user adds by hand keeps AE's
@@ -2743,6 +2746,29 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   hooks.callerCheckpoint = pollCancel;
   std::vector<std::string> notices;
   hooks.notice = [&notices](const std::string& text) { notices.push_back(text); };
+  // Live picture for the host panel (the new modes, while the dock is open). The picture file exists only between the
+  // engine call and this function's exit. Any failure here means no picture; the analysis never depends on it.
+  std::filesystem::path livePath;
+  auto lastLook = std::chrono::steady_clock::time_point{};
+  bool lookedOnce = false;
+  Defer removeLive([&livePath] { perf::removeLiveFile(livePath); });
+  if (!opt.followPerformance && dock::active) {
+    try {
+      const std::string answer = storage::script(in, "$.global.shiftloomDock.picturePath()");
+      if (!answer.empty()) livePath = std::filesystem::u8path(answer);
+    } catch (...) {
+      livePath.clear();
+    }
+    if (!livePath.empty()) {
+      hooks.look = [&livePath, &lastLook, &lookedOnce](const perf::LivePicture& picture) {
+        const auto now = std::chrono::steady_clock::now();
+        if (lookedOnce && now - lastLook < std::chrono::milliseconds(250)) return;
+        lookedOnce = true;
+        lastLook = now;
+        perf::writeLiveFile(picture, livePath);
+      };
+    }
+  }
 
   perf::Analysis analysis;
   // T14c. A v1 sampled record keeps TODAY's exact eligibility (engineOnly + the full native reread + the structural
@@ -3050,6 +3076,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     diag("analyseNow: engine start");
     const perf::Status status = perf::analyse(request, hooks, analysis, failure);
     diag("analyseNow: engine return status=" + std::to_string(static_cast<int>(status)));
+    perf::removeLiveFile(livePath);
     if (failure.workerExitUnconfirmed) refuse(failure.message);
     if (cancelFlag.load() || status == perf::Status::Cancelled) throw Aborted();
     if (status != perf::Status::Ok) refuse(failure.message.empty() ? std::string("the analysis failed") : failure.message);
@@ -3082,6 +3109,21 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   snapshot.maskConnected = false;
   if (analysis.sampled && analysis.samples.rows.size() != analysis.recipes.size())
     refuse("internal: the analysis sample rows do not match the Target rows");
+  // The AE media frame number of an AI time (a donor-table position): it interpolates between the two donor frames it lies
+  // between, and a whole position takes that frame. Shared by the Retimer key (key=) and the filled rows (filled=).
+  const auto mediaFrameOf = [&analysis](double p) -> double {
+    if (!(p >= 0)) refuse("internal: the key time is not a donor position");
+    const double lo = std::floor(p), f = p - lo;
+    const std::size_t n = analysis.donorFrames.size();
+    if (lo >= double(n)) refuse("internal: the key time is out of the donor range");
+    const std::size_t li = static_cast<std::size_t>(lo);
+    double media = double(analysis.donorFrames[li]);
+    if (f != 0) {
+      if (li + 1 >= n) refuse("internal: the key time is out of the donor range");
+      media = double(analysis.donorFrames[li]) + f * double(analysis.donorFrames[li + 1] - analysis.donorFrames[li]);
+    }
+    return media;
+  };
   for (std::size_t i = 0; i < analysis.recipes.size(); ++i) {
     const perf::Recipe& r = analysis.recipes[i];
     store::OutputRecord rec;
@@ -3157,20 +3199,9 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
     }
     // Record v3 keyed row: the AE media frame number of its AI time (the Retimer key). keyTime is a position in the donor
     // table, so the number interpolates between the two donor frames it lies between; a whole position takes that frame.
-    if (analysis.recordVersion == 3 && r.keyed) {
-      const double p = r.keyTime;
-      if (!(p >= 0)) refuse("internal: the key time is not a donor position");
-      const double lo = std::floor(p), f = p - lo;
-      const std::size_t n = analysis.donorFrames.size();
-      if (lo >= double(n)) refuse("internal: the key time is out of the donor range");
-      const std::size_t li = static_cast<std::size_t>(lo);
-      double media = double(analysis.donorFrames[li]);
-      if (f != 0) {
-        if (li + 1 >= n) refuse("internal: the key time is out of the donor range");
-        media = double(analysis.donorFrames[li]) + f * double(analysis.donorFrames[li + 1] - analysis.donorFrames[li]);
-      }
-      recipe << "key=" << media << "\n";
-    }
+    if (analysis.recordVersion == 3 && r.keyed) recipe << "key=" << mediaFrameOf(r.keyTime) << "\n";
+    // Record v3 filled row (tier 4): the same AI media frame, which the panel maps as an interpolated row.
+    if (analysis.recordVersion == 3 && r.tier == 4) recipe << "filled=" << mediaFrameOf(r.keyTime) << "\n";
     // This row's payloads: the analysis first, then only the saved slot(s) this row renders from, each under its
     // original engine slot index. A Direct row (including a held row resolving to one) carries no slot payload.
     rec.files.push_back("analysis.txt");
@@ -3350,7 +3381,14 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   progress.finish();
 
   AnalyseOutcome out;
-  out.message = "Analysed " + std::to_string(analysis.recipes.size()) + " Target frame(s)";
+  out.keys = analysis.recordVersion == 3;
+  if (out.keys) {
+    out.kept = analysis.kept;
+    out.filled = analysis.filled;
+    out.message = std::to_string(out.kept) + " kept, " + std::to_string(out.filled) + " filled in";
+  } else {
+    out.message = "Analysed " + std::to_string(analysis.recipes.size()) + " Target frame(s)";
+  }
   for (const std::string& n : notices) {
     out.notice += (out.notice.empty() ? "" : " ") + n;
     // "Automatic used whole Source frames ..." is information; the others name frames that fell back to General.
@@ -3359,7 +3397,7 @@ AnalyseOutcome analyseNow(PF_InData* in, PF_ParamDef* params[], const UiIdentity
   if (!out.notice.empty()) out.message += ". " + out.notice;
   if (analysis.timingKeySha256.size() >= 12) {
     out.timingKey = analysis.timingKeySha256.substr(0, 12);
-    out.message += " (timing key " + out.timingKey + ")";
+    if (!out.keys) out.message += " (timing key " + out.timingKey + ")";
   }
   for (const std::string& line : perf::formatRefineReports(analysis)) diag(line);
   retimerGuard.armed = false;  // success: the caller's exportRetime updates and re-enables the Retimer

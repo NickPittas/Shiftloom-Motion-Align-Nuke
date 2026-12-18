@@ -150,6 +150,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
     bool analysed = false;
     std::string text;  // saved result read once after a successful Analyse
     bool cancelled = false;  // set on Cancel; the dock then restores the Retimer it switched
+    bool keys = false;       // a two-pass record: the status line is its kept/filled counts (closing holds that line)
     if (job.action == 2) {
       SuiteRef<AEGP_StreamSuite6> streams(in->pica_basicP, kAEGPStreamSuite, kAEGPStreamSuiteVersion6);
       SuiteRef<AEGP_LayerSuite9> layers(in->pica_basicP, kAEGPLayerSuite, kAEGPLayerSuiteVersion9);
@@ -212,6 +213,10 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         const AnalyseOutcome outcome = analyseNow(in, nullptr, ui);
         analysed = !outcome.timingKey.empty() && job.action == 2;
         if (analysed) closing = outcome.timingKey;
+        if (outcome.keys) {
+          keys = true;
+          closing = std::to_string(outcome.kept) + " kept, " + std::to_string(outcome.filled) + " filled in";
+        }
         if (job.action == 2) {
           // The plug-in-made Retimer is added or updated with the analysed keys.
           text = stateTextForDraw(in);
@@ -260,8 +265,17 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         parseRecipe(row, begin, end, meta, donors);
         if (donors.empty()) continue;
         double v = static_cast<double>(donors[0].ordinal);
-        if (donors.size() == 2) {
-          std::string recipe(row.recipe.begin(), row.recipe.end());
+        const std::string recipe(row.recipe.begin(), row.recipe.end());
+        // A filled row (two-pass record, tier 4) maps to the AI media frame written as filled=; it is interpolated (kind 1).
+        const auto filledAt = recipe.find("\nfilled=");
+        const bool filled = filledAt != std::string::npos;
+        if (filled) {
+          std::istringstream number(recipe.substr(filledAt + 8));
+          number.imbue(std::locale::classic());
+          double media = 0;
+          if (!(number >> media) || !std::isfinite(media) || media < 0) refuse("Invalid mapping.");
+          v = media;
+        } else if (donors.size() == 2) {
           auto pos = recipe.find("\nfraction=");
           if (pos == std::string::npos) refuse("Reanalyse to read saved fractional timing.");
           double fraction = std::stod(recipe.substr(pos + 10));
@@ -275,6 +289,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
         ++rows;
         data << "[" << double(begin.n) / begin.d << "," << v << ","
              << (pin                                         ? 2
+                 : filled                                    ? 1
                  : row.state != store::OutputState::Resolved ? 3
                  : donors.size() == 2                        ? 1
                                                              : 0)
@@ -284,7 +299,7 @@ PF_Err panelAction(PF_InData* in, void* extra) {
     data << "]);'ok'";
     storage::script(in, data.str());
     if (!closing.empty()) {
-      const std::string line = analysed ? std::to_string(rows) + " Target frames solved (timing key " + closing + ")" : closing;
+      const std::string line = analysed && !keys ? std::to_string(rows) + " Target frames solved (timing key " + closing + ")" : closing;
       storage::script(in, "$.global.shiftloomDock.summary(" + dockJsString(line) + (cancelled ? ", true" : "") + ");'ok'");
     }
   });

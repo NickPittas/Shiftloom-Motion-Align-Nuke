@@ -329,6 +329,7 @@ function invoke(action,time){
   locked=true;endInterpolating();$("controls").disabled=true;
   const bridge="$.global.shiftloomDock";
   let monitor=null;
+  let shownPicture="";  // the last live picture data shown for this job
   function reply(raw){
     try{
       const data=JSON.parse(raw);
@@ -341,6 +342,17 @@ function invoke(action,time){
               const n=Number(result.data.trim());
               if(n<=100 && n>$("monitor").querySelector("progress").value)progress(n);
             }
+            // The live difference picture (BMP with a 48 byte caption trailer). Its errors never touch the percentage.
+            try{
+              const picture=window.cep.fs.readFile(data.cancelPath+".difference",window.cep.encoding.Base64);
+              if(!picture.err && picture.data && picture.data!==shownPicture){
+                shownPicture=picture.data;
+                const tail=atob(picture.data.slice(-68)).slice(-48).trim();
+                $("liveImage").src="data:image/bmp;base64,"+picture.data;
+                $("liveText").textContent=tail.startsWith("Plate")?tail.replace(" - AI "," \u00B7 AI "):"";
+                $("live").hidden=false;
+              }
+            }catch(ignored){}
           },250);
         }
         progress(data.percent);message(data.message+"   ·   Esc to cancel");
@@ -350,7 +362,9 @@ function invoke(action,time){
       render(data,action);
     }catch(e){message("After Effects could not return the action result. "+String(raw).slice(0,160),true);}
     clearInterval(monitor);
-    $("monitor").hidden=true;$("controls").disabled=false;$("cancel").disabled=false;locked=false;
+    $("monitor").hidden=true;
+    $("live").hidden=true;$("liveImage").removeAttribute("src");$("liveText").textContent="";
+    $("controls").disabled=false;$("cancel").disabled=false;locked=false;
   }
   // All arguments are fixed command names, bounded numbers and booleans.
   const go=()=>host.evalScript(bridge+".call("+JSON.stringify(action)+","+tab+","+JSON.stringify(input)+")",reply);

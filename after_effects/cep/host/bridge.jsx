@@ -226,7 +226,7 @@
     // Retimer's name, and each property's key count and plain value. A keyed property's value counts only while the
     // playhead has not moved since the previous stamp call, so scrubbing and playback never change the stamp.
     function range(a,b,out){for(var i=a;i<=b;i++)out.push(i);return out;}
-    var maIdx=range(21,44,range(16,19,range(3,11,[1])));
+    var maIdx=range(21,44,range(16,19,range(3,11,[1])));maIdx.push("Line up by body tracking");
     var frIdx=[1,7],rtIdx=range(1,8,[]);
     function hashText(h,text){
         for(var i=0;i<text.length;i++)h=(h*31+text.charCodeAt(i))>>>0;
@@ -279,6 +279,8 @@
         timeout:function(n){if(job&&job.serial===n&&!job.started)this.finish("AE did not receive the panel command.");},
 
         running:function(){return !!job;},
+        // The live difference picture the native action writes beside the progress file (see finish).
+        picturePath:function(){return job?job.file.fsName+".difference":"";},
         progress:function(n){
             if(!job||job.file.exists)return "cancel";
             // CEP events can be held until AE returns from the native command.
@@ -321,6 +323,8 @@
             }
             try{if(job.file.exists)job.file.remove();}catch(ignored){}
             try{if(job.progressFile.exists)job.progressFile.remove();}catch(ignored){}
+            try{var picture=new File(job.file.fsName+".difference");if(picture.exists)picture.remove();}catch(ignored){}
+            try{var pictureTmp=new File(job.file.fsName+".difference.tmp");if(pictureTmp.exists)pictureTmp.remove();}catch(ignored){}
             job=null;state.busy=false;state.cancelPath=null;state.stamp=stamp();notify(-1);
         },
         poll:function(){return encode(state);},
